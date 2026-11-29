@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The example profile's remote script: a Node project tested with npm. ci-broker uploads it as ~/cib/<slot>/remote.sh
 # next to its wrapper (cib-wrap.sh) and runs it on a remote resource (a Boat box, a VPS slot) for one shard:
-#   remote.sh <sha> <mode> [args...]     env: CIB_REPO CIB_SHA CIB_SLOT CIB_BASE CIB_BUNDLE (GITHUB_TOKEN if given)
+#   remote.sh <sha> <mode> [args...]     env: CIB_REPO CIB_SHA CIB_SLOT CIB_BASE CIB_BUNDLE CIB_DIRTY (GITHUB_TOKEN if given)
 #   mode: test      -> npm test
 #         unit      -> npm run test:unit
 #         int-shard -> int-shard <i/n>: npm run test:int -- --shard=<i/n>
@@ -101,7 +101,9 @@ ensure_disk
 # The box image must bring node and npm (a Boat environment, or a VPS set up by hand): their absence is infra.
 command -v node >/dev/null && command -v npm >/dev/null || { echo "node and npm must be on PATH"; exit 89; }
 
-phase "checkout $SHA${CIB_BUNDLE:+ (snapshot)}"
+# "(snapshot)" only for uncommitted changes: an unpushed clean commit also comes as a bundle (CIB_DIRTY=0)
+if [ "${CIB_DIRTY:-${CIB_BUNDLE:+1}}" = 1 ]; then phase "checkout $SHA (snapshot: uncommitted changes)"
+else phase "checkout $SHA${CIB_BUNDLE:+ (unpushed commit)}"; fi
 # The clone, its refs and the worktree list are shared by the slots: change them one slot at a time.
 exec 8>"$CIB/repos/$NAME.lock"; flock 8
 if [ ! -d "$CLONE/.git" ]; then
