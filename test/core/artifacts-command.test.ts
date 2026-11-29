@@ -49,3 +49,10 @@ test('remoteCommand: Boat runs turn fsync off (CIB_NOFSYNC=1, ); ssh runs do not
   const c = remoteCommand({ ...o, noFsync: true })
   assert.match(c, /\bCIB_NOFSYNC=1 bash "\$HOME\/cib\/0\/cib-wrap\.sh" 'abc' 'test'$/)
 })
+
+test('remoteCommand: CIB_DIRTY only when the caller knows (test-broker), so ci-broker scripts keep their bundle rule', () => {
+  const o = { slot: 0, repo: 'o/r', sha: 'abc', base: 'b', bundle: true, args: ['test'] }
+  assert.doesNotMatch(remoteCommand(o), /CIB_DIRTY/)
+  assert.match(remoteCommand({ ...o, dirty: false }), /\bCIB_DIRTY=0\b/)
+  assert.match(remoteCommand({ ...o, dirty: true }), /\bCIB_DIRTY=1\b/)
+})

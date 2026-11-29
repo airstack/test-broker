@@ -16,7 +16,7 @@ import { FakeBoat } from '../fake-boat.ts'
 import { makeOrigin, pushCommit, tmp, until } from '../harness.ts'
 
 const REMOTE = `#!/usr/bin/env bash
-echo "remote sha=$1 mode=$2 rest=\${*:3} bundle=\${CIB_BUNDLE:+yes} base=\${CIB_BASE:+yes}"
+echo "remote sha=$1 mode=$2 rest=\${*:3} bundle=\${CIB_BUNDLE:+yes} base=\${CIB_BASE:+yes} dirty=\${CIB_DIRTY:-}"
 [ -n "\${CIB_BUNDLE:-}" ] && git bundle list-heads "\$CIB_BUNDLE" | grep -q " refs/cib/snap\$" && echo "bundle has refs/cib/snap"
 case "$2" in
   fail) echo boom; exit 1 ;;
@@ -230,10 +230,34 @@ test('a run on idle and stopped boxes: snapshot bundle, each shard runs, receipt
   const out = ev.filter((e) => e.t === 'log').map((e) => (e.t === 'log' ? e.data : '')).join('')
   assert.match(out, /remote sha=[0-9a-f]{40} mode=ok rest= bundle=yes base=yes/)
   assert.match(out, /bundle has refs\/cib\/snap/)
+  assert.match(out, /dirty=1/)
   assert.match(done.t === 'done' ? done.receipt : '', /RESULT: PASS/)
+  assert.match(done.t === 'done' ? done.receipt : '', /^  tree: [0-9a-f]{12} \+ uncommitted changes \(snapshot [0-9a-f]{12}\)$/m)
   await t.runs.idle()
   assert.deepEqual(t.runs.pool.boxes().map((b) => b.state).sort(), ['idle', 'idle'])
   assert.ok(t.boat.calls.some((c) => c.startsWith('resume ')))
+})
+
+test('a clean unpushed commit goes as a bundle but is never called a snapshot (#2)', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
+  idleBoxes(t, 1)
+  await t.runs.pool.reconcile()
+  writeFileSync(join(t.work, 'new.txt'), 'committed, not pushed\n')
+  const g = (...args: string[]) => execFileSync('git', ['-C', t.work, ...args], { encoding: 'utf8' }).trim()
+  g('add', '-A')
+  g('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'local')
+  const head = g('rev-parse', 'HEAD')
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const ev = t.collect(a.run)
+  await until(() => ev.some((e) => e.t === 'done'), 'the run to end')
+  const done = ev.find((e) => e.t === 'done')!
+  const out = ev.filter((e) => e.t === 'log').map((e) => (e.t === 'log' ? e.data : '')).join('')
+  assert.match(out, new RegExp(`remote sha=${head} mode=ok rest= bundle=yes base=yes dirty=0`))
+  const receipt = done.t === 'done' ? done.receipt : ''
+  assert.match(receipt, new RegExp(`^  tree: ${head.slice(0, 12)} \\(HEAD, no uncommitted changes\\)$`, 'm'))
+  assert.doesNotMatch(receipt, /uncommitted changes \(snapshot/)
+  await t.runs.idle()
 })
 
 test('a failing shard fails the run with its reason', async () => {

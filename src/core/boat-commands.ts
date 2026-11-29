@@ -4,7 +4,7 @@ import { repoDir } from './mirror.ts'
 import { q } from './shell.ts'
 
 /** The command that runs a shard: env + the wrapper. Boat runs pass noFsync (CIB_NOFSYNC=1). */
-export function remoteCommand(o: { slot: number; repo: string; sha: string; base: string | null; bundle: boolean; args: string[]; tokenLine?: boolean; noFsync?: boolean; seed?: boolean; defaultBranch?: string; extras?: string[]; attempt?: string; fence?: string[]; share?: SlotShare }): string {
+export function remoteCommand(o: { slot: number; repo: string; sha: string; base: string | null; bundle: boolean; dirty?: boolean; args: string[]; tokenLine?: boolean; noFsync?: boolean; seed?: boolean; defaultBranch?: string; extras?: string[]; attempt?: string; fence?: string[]; share?: SlotShare }): string {
   const env = [
     // test-broker: this attempt's id, fenced by a kill so a late exec never runs
     ...(o.attempt ? [`CIB_ATTEMPT=${q(o.attempt)}`] : []),
@@ -19,6 +19,9 @@ export function remoteCommand(o: { slot: number; repo: string; sha: string; base
     ...(o.defaultBranch ? [`CIB_DEFAULT_BRANCH=${q(o.defaultBranch)}`] : []),
     `CIB_REPO=${q(o.repo)}`, `CIB_SHA=${q(o.sha)}`, `CIB_SLOT=${o.slot}`, `CIB_BASE=${q(o.base ?? '')}`,
     `CIB_BUNDLE=${o.bundle ? `"$HOME/cib/${o.slot}/snapshot.bundle"` : "''"}`, `CIB_TOKEN_LINE=${o.tokenLine ? 1 : 0}`,
+    // test-broker: 1 = the sha is a snapshot of uncommitted changes; 0 = a clean commit (an unpushed one still comes
+    // as a bundle). Unset (ci-broker): a bundle means a snapshot
+    ...(o.dirty !== undefined ? [`CIB_DIRTY=${o.dirty ? 1 : 0}`] : []),
     // Boat disks flush slowly: Boat runs turn fsync off
     `CIB_NOFSYNC=${o.noFsync ? 1 : 0}`,
   ]

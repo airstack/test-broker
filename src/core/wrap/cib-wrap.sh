@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ci-broker's generic wrapper, uploaded with the profile script to ~/cib/<slot>/ on every run.
-#   bash ~/cib/<slot>/cib-wrap.sh <sha> <args…>     env: CIB_REPO CIB_SHA CIB_SLOT CIB_BASE CIB_BUNDLE CIB_TOKEN_LINE
+#   bash ~/cib/<slot>/cib-wrap.sh <sha> <args…>     env: CIB_REPO CIB_SHA CIB_SLOT CIB_BASE CIB_BUNDLE CIB_DIRTY CIB_TOKEN_LINE
 #   bash ~/cib/<slot>/cib-wrap.sh --kill [--fence <attempt>]
 #                                                   kill this slot's process group (cancel, timeout, lost connection);
 #                                                   --fence: that attempt (CIB_ATTEMPT) never runs, even if its exec

@@ -186,7 +186,10 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   (`gh api repos/<repo>` with the dev user's login; cached 30 min, a "no" or a failed check 5 min) go to Boat. Any
   other repo runs locally, and the ask says why.
 - Code reaches a Boat box by bundle, never from GitHub: the run bundle (the snapshot; the whole history when there is
-  no base), and a **seed** when the box's clone (`~/cib/repos/<owner__name>`) lacks the base. The seed is the part
+  no base). A clean commit that is not on origin also comes as a bundle, so a bundle does not mean uncommitted
+  changes: `CIB_DIRTY` (1 = a snapshot of uncommitted changes, 0 = a clean commit) tells the remote script, and
+  each receipt names its tree (`tree: <head> (HEAD, no uncommitted changes)` or `tree: <head> + uncommitted
+  changes (snapshot <sha>)`). A **seed** goes too when the box's clone (`~/cib/repos/<owner__name>`) lacks the base. The seed is the part
   the box lacks, or the base's whole history for a box with no clone or a partial one (cached in
   `state/seeds/`, the newest 3 per repo are kept). The wrapper puts it in the clone and moves the default branch forward to
   the base. The start deadline covers only placing, starting and hydrating the boxes; a seed upload may take 600 s. State: `~/.local/state/test-broker/`. Socket: `$XDG_RUNTIME_DIR/test-broker.sock`.

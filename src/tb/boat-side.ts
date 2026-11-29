@@ -138,6 +138,15 @@ type Run = {
   logBytes: number
   /** end the run as not started (exit 3: the caller runs here); set while it runs */
   notStart: ((why: string) => void) | null
+  /** the tree the run tests, once the snapshot is made: HEAD, and the snapshot commit when the worktree had changes */
+  tree?: { head: string; commit: string; dirty: boolean }
+}
+
+/** the receipt line that names the tree a run tested: a clean HEAD is never shown as a snapshot (#2) */
+export function treeLine(t: { head: string; commit: string; dirty: boolean }): string {
+  return t.dirty
+    ? `  tree: ${t.head.slice(0, 12)} + uncommitted changes (snapshot ${t.commit.slice(0, 12)})`
+    : `  tree: ${t.head.slice(0, 12)} (HEAD, no uncommitted changes)`
 }
 
 export type BoatDeps = {
@@ -1019,16 +1028,17 @@ export class BoatRuns implements BoatSide, Runs {
     // the snapshot and the box starts go on together
     const snap = (async () => {
       const s = await buildSnapshot(o.cfg.root, { maxFileMb: MAX_SNAPSHOT_FILE_MB })
+      run.tree = { head: s.head, commit: s.commit, dirty: s.dirty }
       this.record(() => this.d.usage!.setGit(run.id, { tree: s.tree }))
       const base = await this.d.baseOf(o.cfg.root)
       const branch = await defaultBranch(o.cfg.root).catch(() => null)
       const extras = await this.extras(o.cfg.root, s.commit, o.cfg.boat!.extraRepos)
       // the commit is the base: the seed brings it (cached), and no snapshot bundle is needed
-      if (base === s.commit) return { sha: s.commit, base, bundle: null as string | null, branch, extras }
+      if (base === s.commit) return { sha: s.commit, base, bundle: null as string | null, branch, extras, dirty: s.dirty }
       // no base at all: the bundle holds the commit's whole history, so the box still needs no GitHub
       const file = join(dir, 'snapshot.bundle')
       await snapshotBundle(o.cfg.root, s.commit, base, file, join(dir, 'bundle-repo'))
-      return { sha: s.commit, base, bundle: file as string | null, branch, extras }
+      return { sha: s.commit, base, bundle: file as string | null, branch, extras, dirty: s.dirty }
     })()
     snap.catch(() => {})
     const all = Promise.all(run.shards.map((s) => this.shard(run, s, { ...o, maxSec: sb.maxSec }, snap, sb.silentSec ?? cfg.silentSec)))
@@ -1046,7 +1056,7 @@ export class BoatRuns implements BoatSide, Runs {
       return
     }
     const sum = summarize(first)
-    this.finish(run, notStarted ? 3 : sum.pass ? 0 : 1, sum.text, notStarted)
+    this.finish(run, notStarted ? 3 : sum.pass ? 0 : 1, run.tree ? `${treeLine(run.tree)}\n${sum.text}` : sum.text, notStarted)
     this.endUsage(run, notStarted ? 3 : sum.pass ? 0 : 1, notStarted ? 'not started' : 'done', first)
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1345,7 +1355,7 @@ export class BoatRuns implements BoatSide, Runs {
    * A shard on its box; when the box fails under it (s.boxFault: an I/O error in its output, or an infra exit code of
    * the repo), once more on another box. The receipt says why.
    */
-  private async shard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[] }>, silentSec: number): Promise<ShardResult> {
+  private async shard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
     const first = await this.shardOn(run, s, o, snap, silentSec)
     const fault = s.boxFault
     if (!fault || s.ac.signal.aborted) return first
@@ -1388,7 +1398,7 @@ export class BoatRuns implements BoatSide, Runs {
     return null
   }
 
-  private async shardOn(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[] }>, silentSec: number): Promise<ShardResult> {
+  private async shardOn(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
     const name = s.shard.name
     const result = (code: number | null, reason?: string): ShardResult => ({
       name, size: s.size, where: `boat:${s.box}${this.d.cfg.boat.packing ? ` slot ${s.slot}` : ''} (${s.how})`, code, secs: Math.round((this.d.now() - s.t0) / 1000), log: s.log, ...(reason ? { reason } : {}),
@@ -1459,7 +1469,7 @@ export class BoatRuns implements BoatSide, Runs {
         const share = this.d.cfg.boat.packing ? shareOf(s.slot, s.shard.units, s.shard.memMb) : undefined
         const slotKey = `${s.box}#${s.slot}`
         const fence = this.lost.get(slotKey) ?? []
-        const cmd = remoteCommand({ slot: s.slot, repo: o.repo, sha: sn.sha, base: sn.base, bundle: !!sn.bundle, args, noFsync: true, seed: seeded, extras: sn.extras.map((x) => x.name), attempt: attemptId, fence, ...(share ? { share } : {}), ...(sn.branch ? { defaultBranch: sn.branch } : {}) })
+        const cmd = remoteCommand({ slot: s.slot, repo: o.repo, sha: sn.sha, base: sn.base, bundle: !!sn.bundle, dirty: sn.dirty, args, noFsync: true, seed: seeded, extras: sn.extras.map((x) => x.name), attempt: attemptId, fence, ...(share ? { share } : {}), ...(sn.branch ? { defaultBranch: sn.branch } : {}) })
         // on any kill (deadline, maxSec, silence, cancel) stop the remote process group now, not after exec returns
         const boxId = id
         const kill = killCommand(s.slot, attemptId)
