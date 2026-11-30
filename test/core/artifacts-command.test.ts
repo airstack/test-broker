@@ -56,3 +56,13 @@ test('remoteCommand: CIB_DIRTY only when the caller knows (test-broker), so ci-b
   assert.match(remoteCommand({ ...o, dirty: false }), /\bCIB_DIRTY=0\b/)
   assert.match(remoteCommand({ ...o, dirty: true }), /\bCIB_DIRTY=1\b/)
 })
+
+test('remoteCommand: passed env vars come first, quoted; a CIB_ name or a bad name is refused (#8)', () => {
+  const o = { slot: 0, repo: 'o/r', sha: 'abc', base: null, bundle: false, args: ['test'] }
+  const c = remoteCommand({ ...o, env: { HUB_MODE: "sharded'; rm -rf /", EMPTY: '' } })
+  assert.match(c, /^HUB_MODE='sharded'\\''; rm -rf \/' EMPTY='' /)
+  const r = spawnSync('bash', ['-c', `${c.replace(/ bash "\$HOME.*$/, '')} bash -c 'printf %s "$HUB_MODE"'`], { encoding: 'utf8' })
+  assert.equal(r.stdout, "sharded'; rm -rf /")
+  assert.throws(() => remoteCommand({ ...o, env: { CIB_SHA: 'x' } }), /CIB_SHA/)
+  assert.throws(() => remoteCommand({ ...o, env: { 'A;B': 'x' } }), /A;B/)
+})

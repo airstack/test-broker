@@ -31,7 +31,8 @@ export type RepoConfig = {
   /** pool: the shared pool this repo runs in (`shared` by default). The old per-repo `environment` key is read and
    *  ignored (an old branch's config still runs, in its pool); it is refused beside `pool`. */
   /** infraExitCodes: the remote script's exit codes that mean the box failed, not the code under test (null: none set) */
-  boat: { pool: string; remoteScript: string; artifacts: string[]; extraRepos: ExtraRepo[]; maxWaitSec: number; infraExitCodes: number[] | null } | null
+  /** passEnv: env var names the caller's values of are set on the box for the remote script (an allow-list; #8) */
+  boat: { pool: string; remoteScript: string; artifacts: string[]; extraRepos: ExtraRepo[]; maxWaitSec: number; infraExitCodes: number[] | null; passEnv: string[] } | null
   suites: Record<string, Suite>
   /** the repo's advice for a steered heavy run: its own testing policy, in a few lines */
   advice: string | null
@@ -46,6 +47,19 @@ export type RepoConfig = {
 export type ExtraRepo = { name: string; repo: string; ref: { sha: string } | { file: string; key: string[] } }
 
 export class RepoConfigError extends Error {}
+
+/**
+ * The caller's env vars a Boat run passes to the box: the repo's `boat.passEnv` names that are set in `env` (an empty
+ * value is passed; an unset name is not). Anything else in `env` is dropped: the allow-list keeps secrets off the box.
+ */
+export function pickPassEnv(cfg: RepoConfig, env: Record<string, string | undefined> | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const n of cfg.boat?.passEnv ?? []) {
+    const v = env?.[n]
+    if (typeof v === 'string' && v.length <= MAX_PASS_ENV_VALUE && !v.includes('\0')) out[n] = v
+  }
+  return out
+}
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
 /** a checkout-relative artifact path: no leading slash or dash, no shell-special characters */
@@ -69,6 +83,13 @@ const GH_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/
 const SHA_RE = /^[0-9a-f]{40}$/
 const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}(\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,7}$/
 const DEFAULT_MAX_SEC = 3600
+/** a passEnv name: a plain shell variable name */
+export const PASS_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+/** names a repo may not pass: the broker's own, and those that change how the shell, git or the loader run */
+const PASS_ENV_DENY = /^(CIB_.*|TEST_BROKER_.*|PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|IFS|ENV|BASH_ENV|BASH_.*|PS[0-9]|SHELLOPTS|LD_.*|GIT_.*|SSH_.*|TMPDIR)$/
+/** the most names, and the longest value, a run passes */
+export const MAX_PASS_ENV = 32
+export const MAX_PASS_ENV_VALUE = 4096
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
 
@@ -138,7 +159,7 @@ export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_F
   let b: RepoConfig['boat'] = null
   if (doc.boat !== undefined) {
     if (!isObj(doc.boat)) throw new RepoConfigError(`${file}.boat: must be an object with remoteScript`)
-    only(doc.boat, ['pool', 'environment', 'remoteScript', 'artifacts', 'extraRepos', 'maxWaitSec', 'infraExitCodes'], `${file}.boat`)
+    only(doc.boat, ['pool', 'environment', 'remoteScript', 'artifacts', 'extraRepos', 'maxWaitSec', 'infraExitCodes', 'passEnv'], `${file}.boat`)
     const { environment, remoteScript } = doc.boat
     if (environment !== undefined && (typeof environment !== 'string' || !NAME_RE.test(environment))) throw new RepoConfigError(`${file}.boat.environment: must be a Boat environment name`)
     if (doc.boat.pool !== undefined && (typeof doc.boat.pool !== 'string' || !POOL_RE.test(doc.boat.pool))) throw new RepoConfigError(`${file}.boat.pool: must be 1-16 lowercase letters or digits`)
@@ -153,7 +174,12 @@ export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_F
     const iec = doc.boat.infraExitCodes
     if (iec !== undefined && !(Array.isArray(iec) && iec.every((x) => Number.isInteger(x) && (x as number) >= 2 && (x as number) <= 254)))
       throw new RepoConfigError(`${file}.boat.infraExitCodes: must be a list of exit codes from 2 to 254`)
-    b = { pool, remoteScript, artifacts: [...new Set(artifacts as string[])], extraRepos: extraRepos(doc.boat.extraRepos, `${file}.boat.extraRepos`), maxWaitSec, infraExitCodes: iec === undefined ? null : [...new Set(iec as number[])] }
+    const passEnv = doc.boat.passEnv ?? []
+    if (!Array.isArray(passEnv) || passEnv.length > MAX_PASS_ENV || passEnv.some((n) => typeof n !== 'string' || !PASS_ENV_RE.test(n)))
+      throw new RepoConfigError(`${file}.boat.passEnv: must be a list of at most ${MAX_PASS_ENV} env var names (letters, digits, _)`)
+    const denied = (passEnv as string[]).filter((n) => PASS_ENV_DENY.test(n))
+    if (denied.length) throw new RepoConfigError(`${file}.boat.passEnv: ${denied.join(', ')} may not be passed (the broker or the box sets it)`)
+    b = { pool, remoteScript, artifacts: [...new Set(artifacts as string[])], extraRepos: extraRepos(doc.boat.extraRepos, `${file}.boat.extraRepos`), maxWaitSec, infraExitCodes: iec === undefined ? null : [...new Set(iec as number[])], passEnv: [...new Set(passEnv as string[])] }
   }
   if (!isObj(doc.suites) || !Object.keys(doc.suites).length) throw new RepoConfigError(`${file}.suites: must name at least one suite`)
   const suites: Record<string, Suite> = {}

@@ -149,6 +149,14 @@ export function treeLine(t: { head: string; commit: string; dirty: boolean }): s
     : `  tree: ${t.head.slice(0, 12)} (HEAD, no uncommitted changes)`
 }
 
+/** the receipt line that names the env a run passed to the box (boat.passEnv): set ones with their values, and the
+ *  ones the caller left unset, so a run in a non-default mode says so (#8) */
+export function envLine(names: string[], env: Record<string, string>): string {
+  const set = names.filter((n) => n in env).map((n) => `${n}=${JSON.stringify(env[n].length > 80 ? `${env[n].slice(0, 80)}…` : env[n])}`)
+  const unset = names.filter((n) => !(n in env))
+  return `  env: ${[...set, ...(unset.length ? [`unset: ${unset.join(' ')}`] : [])].join(' ')}`
+}
+
 export type BoatDeps = {
   cfg: MachineConfig
   stateDir: string
@@ -330,7 +338,7 @@ export class BoatRuns implements BoatSide, Runs {
     return p
   }
 
-  async tryRun(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; owner: string }): Promise<BoatTry> {
+  async tryRun(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry> {
     // an agent tests in this worktree: the warm pool counts it (and refreshes its hint)
     this.activity.run(o.cfg.root, o.repo, this.envOf(o.cfg), this.d.now())
     // a slow ask makes the caller wait (and, past its timeout, run here with no lease): log where the time went
@@ -434,7 +442,7 @@ export class BoatRuns implements BoatSide, Runs {
       : g
   }
 
-  private async reserve(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; owner: string }): Promise<BoatTry> {
+  private async reserve(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry> {
     const env = this.envOf(o.cfg)
     const sizes = this.d.cfg.boat.sizes as string[]
     const packing = this.d.cfg.boat.packing
@@ -975,7 +983,7 @@ export class BoatRuns implements BoatSide, Runs {
     for (const fn of run.subs) fn(e)
   }
 
-  private async execute(run: Run, o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }) {
+  private async execute(run: Run, o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string> }) {
     try {
       await this.executeRun(run, o)
     } catch (e) {
@@ -992,7 +1000,7 @@ export class BoatRuns implements BoatSide, Runs {
     }
   }
 
-  private async executeRun(run: Run, o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }) {
+  private async executeRun(run: Run, o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string> }) {
     const cfg = this.d.cfg.boat
     const sb = o.suite.boat!
     const dir = join(this.d.stateDir, 'runs', run.id)
@@ -1056,7 +1064,8 @@ export class BoatRuns implements BoatSide, Runs {
       return
     }
     const sum = summarize(first)
-    this.finish(run, notStarted ? 3 : sum.pass ? 0 : 1, run.tree ? `${treeLine(run.tree)}\n${sum.text}` : sum.text, notStarted)
+    const head = [...(run.tree ? [treeLine(run.tree)] : []), ...(o.cfg.boat!.passEnv.length ? [envLine(o.cfg.boat!.passEnv, o.env ?? {})] : [])]
+    this.finish(run, notStarted ? 3 : sum.pass ? 0 : 1, [...head, sum.text].join('\n'), notStarted)
     this.endUsage(run, notStarted ? 3 : sum.pass ? 0 : 1, notStarted ? 'not started' : 'done', first)
     rmSync(dir, { recursive: true, force: true })
   }
@@ -1355,7 +1364,7 @@ export class BoatRuns implements BoatSide, Runs {
    * A shard on its box; when the box fails under it (s.boxFault: an I/O error in its output, or an infra exit code of
    * the repo), once more on another box. The receipt says why.
    */
-  private async shard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
+  private async shard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; env?: Record<string, string>; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
     const first = await this.shardOn(run, s, o, snap, silentSec)
     const fault = s.boxFault
     if (!fault || s.ac.signal.aborted) return first
@@ -1398,7 +1407,7 @@ export class BoatRuns implements BoatSide, Runs {
     return null
   }
 
-  private async shardOn(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
+  private async shardOn(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; env?: Record<string, string>; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
     const name = s.shard.name
     const result = (code: number | null, reason?: string): ShardResult => ({
       name, size: s.size, where: `boat:${s.box}${this.d.cfg.boat.packing ? ` slot ${s.slot}` : ''} (${s.how})`, code, secs: Math.round((this.d.now() - s.t0) / 1000), log: s.log, ...(reason ? { reason } : {}),
@@ -1469,7 +1478,7 @@ export class BoatRuns implements BoatSide, Runs {
         const share = this.d.cfg.boat.packing ? shareOf(s.slot, s.shard.units, s.shard.memMb) : undefined
         const slotKey = `${s.box}#${s.slot}`
         const fence = this.lost.get(slotKey) ?? []
-        const cmd = remoteCommand({ slot: s.slot, repo: o.repo, sha: sn.sha, base: sn.base, bundle: !!sn.bundle, dirty: sn.dirty, args, noFsync: true, seed: seeded, extras: sn.extras.map((x) => x.name), attempt: attemptId, fence, ...(share ? { share } : {}), ...(sn.branch ? { defaultBranch: sn.branch } : {}) })
+        const cmd = remoteCommand({ slot: s.slot, repo: o.repo, sha: sn.sha, base: sn.base, bundle: !!sn.bundle, dirty: sn.dirty, args, noFsync: true, seed: seeded, extras: sn.extras.map((x) => x.name), env: o.env, attempt: attemptId, fence, ...(share ? { share } : {}), ...(sn.branch ? { defaultBranch: sn.branch } : {}) })
         // on any kill (deadline, maxSec, silence, cancel) stop the remote process group now, not after exec returns
         const boxId = id
         const kill = killCommand(s.slot, attemptId)

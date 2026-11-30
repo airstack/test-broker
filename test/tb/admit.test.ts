@@ -72,7 +72,7 @@ test('repo config: errors name the key', () => {
   const arts = parseRepoConfig({ boat: { environment: 'e', remoteScript: 'r.sh', artifacts: ['e2e/test-results', 'ci-broker-logs', 'ci-broker-logs'] }, suites: { s: { local: { cpus: 2 } } } }, '/r')
   assert.deepEqual(arts.boat!.artifacts, ['e2e/test-results', 'ci-broker-logs'])
   assert.equal(parseRepoConfig({ boat: { remoteScript: 'r.sh' }, suites: { s: { local: { cpus: 2 } } } }, '/r').boat!.pool, 'shared')
-  assert.deepEqual(parseRepoConfig({ boat: { environment: 'acme', remoteScript: 'r.sh' }, suites: { s: { local: { cpus: 2 } } } }, '/r').boat, { pool: 'shared', remoteScript: 'r.sh', artifacts: [], extraRepos: [], maxWaitSec: 60, infraExitCodes: null }, 'the old environment key: read, ignored, the shared pool')
+  assert.deepEqual(parseRepoConfig({ boat: { environment: 'acme', remoteScript: 'r.sh' }, suites: { s: { local: { cpus: 2 } } } }, '/r').boat, { pool: 'shared', remoteScript: 'r.sh', artifacts: [], extraRepos: [], maxWaitSec: 60, infraExitCodes: null, passEnv: [] }, 'the old environment key: read, ignored, the shared pool')
   assert.equal(parseRepoConfig({ boat: { pool: 'acme', remoteScript: 'r.sh' }, suites: { s: { local: { cpus: 2 } } } }, '/r').boat!.pool, 'acme')
   // the queue: repo and suite maxWaitSec (0 turns it off), within 0-900
   const mw = parseRepoConfig({ boat: { remoteScript: 'r.sh', maxWaitSec: 30 }, suites: { s: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', args: [] }], maxWaitSec: 0 } } } }, '/r')
