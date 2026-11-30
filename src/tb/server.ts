@@ -28,7 +28,7 @@ export interface Runs {
 export type RunEvent = { t: 'log'; shard: string; data: string } | { t: 'state'; shard?: string; state: string; message?: string } | { t: 'done'; code: number; receipt: string; notStarted?: boolean }
 
 export type Req =
-  | { op: 'ask'; root: string; suite: string; flags?: { cpus?: number; noBoat?: boolean; forceLoad?: boolean }; pid?: number; args?: string[]; hold?: boolean }
+  | { op: 'ask'; root: string; suite: string; flags?: { cpus?: number; noBoat?: boolean; forceLoad?: boolean }; pid?: number; args?: string[]; env?: Record<string, string>; hold?: boolean }
   | { op: 'done'; lease: string; code: number }
   | { op: 'status' }
   | { op: 'logs'; run: string; follow?: boolean }
@@ -122,7 +122,7 @@ export class BrokerServer {
     switch (r.op) {
       case 'ask': {
         if (typeof r.root !== 'string' || typeof r.suite !== 'string') return send({ t: 'error', error: 'ask needs root and suite' })
-        const a = await this.broker.ask({ root: r.root, suite: r.suite, flags: r.flags ?? {}, pid: r.pid ?? null, args: r.args ?? [] }, owner, !r.hold)
+        const a = await this.broker.ask({ root: r.root, suite: r.suite, flags: r.flags ?? {}, pid: r.pid ?? null, args: r.args ?? [], env: strEnv(r.env) }, owner, !r.hold)
         if (c.destroyed || !this.conns.has(c)) {
           // the caller went away while the ask ran: what it got (a lease, a Boat run) goes with it
           this.broker.release(owner)
@@ -223,4 +223,10 @@ export function serverLog(m: string) {
     appendFileSync(logFile, line, { mode: 0o600 })
     logBytes += Buffer.byteLength(line)
   } catch {}
+}
+
+/** an ask's env: string values only (the broker keeps just the repo's passEnv names) */
+function strEnv(v: unknown): Record<string, string> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {}
+  return Object.fromEntries(Object.entries(v).filter((e): e is [string, string] => typeof e[1] === 'string'))
 }

@@ -4,8 +4,13 @@ import { repoDir } from './mirror.ts'
 import { q } from './shell.ts'
 
 /** The command that runs a shard: env + the wrapper. Boat runs pass noFsync (CIB_NOFSYNC=1). */
-export function remoteCommand(o: { slot: number; repo: string; sha: string; base: string | null; bundle: boolean; dirty?: boolean; args: string[]; tokenLine?: boolean; noFsync?: boolean; seed?: boolean; defaultBranch?: string; extras?: string[]; attempt?: string; fence?: string[]; share?: SlotShare }): string {
+export function remoteCommand(o: { slot: number; repo: string; sha: string; base: string | null; bundle: boolean; dirty?: boolean; args: string[]; tokenLine?: boolean; noFsync?: boolean; seed?: boolean; defaultBranch?: string; extras?: string[]; attempt?: string; fence?: string[]; share?: SlotShare; env?: Record<string, string> }): string {
+  const pass = Object.entries(o.env ?? {})
+  const bad = pass.find(([n]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(n) || n.startsWith('CIB_'))
+  if (bad) throw new Error(`remoteCommand: ${bad[0]} is not a name a run may pass`)
   const env = [
+    // test-broker: the caller's env vars the repo passes (boat.passEnv), first so no CIB_ variable can be overridden
+    ...pass.map(([n, v]) => `${n}=${q(v)}`),
     // test-broker: this attempt's id, fenced by a kill so a late exec never runs
     ...(o.attempt ? [`CIB_ATTEMPT=${q(o.attempt)}`] : []),
     // earlier attempts the broker lost on this slot: fenced on the box before this one starts

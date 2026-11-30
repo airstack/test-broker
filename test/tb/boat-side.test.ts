@@ -367,9 +367,50 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     assert.equal(r2.code, 0, r2.err)
     assert.match(r2.err, /Boat did not start in time; asking again without Boat/)
     assert.match(r2.out, /LOCAL cpus=2/)
+    // #3: the Boat run's not-started receipt gives no RESULT line; the run here gives it, and names the Boat run
+    assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: PASS \(local fallback; Boat run (tb-\S+) not started\)$/m)![0]])
+    assert.match(r2.out, /^Boat run tb-\S+ not started: asking again without Boat$/m)
+    // a local run that fails after the fallback still says FAIL
+    t.boat.gate.resume = new Promise(() => {})
+    for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
+    const r3 = await cli(['run', 'all', '--', 'sh', '-c', 'exit 4'])
+    assert.equal(r3.code, 4, r3.err)
+    assert.match(r3.out, /^RESULT: FAIL \(local fallback; Boat run tb-\S+ not started\)$/m)
+    assert.doesNotMatch(r3.out, /^RESULT: PASS/m)
   } finally {
     await server.close()
   }
+})
+
+test("passEnv: the caller's listed env vars reach the remote script, others do not; the receipt names them (#8)", async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }], remote: '#!/usr/bin/env bash\necho "mode=${HUB_MODE:-default} other=${OTHER_SECRET:-none} empty=${EMPTY_V-unset}"\n' })
+  const cfg = parseRepoConfig({ boat: { remoteScript: '.test-broker/remote.sh', passEnv: ['HUB_MODE', 'EMPTY_V', 'NOT_SET'] }, suites: { all: { local: { cpus: 1 }, boat: { shards: [{ name: 'a', args: ['ok'] }] } } } }, t.work)
+  idleBoxes(t, 1)
+  await t.runs.pool.reconcile()
+  const { Broker } = await import('../../src/tb/broker.ts')
+  const tried: Record<string, string>[] = []
+  const side = { tryRun: (o: Parameters<typeof t.runs.tryRun>[0]) => (tried.push(o.env ?? {}), t.runs.tryRun({ ...o, cfg })) }
+  writeFileSync(join(t.work, '.test-broker.json'), JSON.stringify({ boat: { remoteScript: '.test-broker/remote.sh', passEnv: ['HUB_MODE', 'EMPTY_V', 'NOT_SET'] }, suites: { all: { local: { cpus: 1 }, boat: { shards: [{ name: 'a', args: ['ok'] }] } } } }))
+  const broker = new Broker({ cfg: t.mc, stateDir: join(t.root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', boat: side, log: () => {} })
+  const a = await broker.ask({ root: t.work, suite: 'all', flags: {}, pid: null, args: [], env: { HUB_MODE: "sharded 'x'", EMPTY_V: '', OTHER_SECRET: 's3cret' } }, 'c1', false)
+  assert.equal(a.decision, 'boat', JSON.stringify(a))
+  assert.deepEqual(tried, [{ HUB_MODE: "sharded 'x'", EMPTY_V: '' }])
+  const run = a.decision === 'boat' ? a.boat.run : ''
+  const ev = t.collect(run)
+  await until(() => ev.some((e) => e.t === 'done'), 'done')
+  const out = ev.filter((e) => e.t === 'log').map((e) => (e.t === 'log' ? e.data : '')).join('')
+  assert.match(out, /mode=sharded 'x' other=none empty=$/m)
+  const done = ev.find((e) => e.t === 'done')!
+  assert.match(done.t === 'done' ? done.receipt : '', /^  env: HUB_MODE="sharded 'x'" EMPTY_V="" unset: NOT_SET$/m)
+  await t.runs.idle()
+})
+
+test('passEnv: names the broker or the box sets are refused', () => {
+  const doc = (passEnv: unknown) => ({ boat: { remoteScript: 'r.sh', passEnv }, suites: { all: { local: { cpus: 1 } } } })
+  for (const bad of [['CIB_SHA'], ['PATH'], ['LD_PRELOAD'], ['BASH_ENV'], ['TEST_BROKER_CPUS'], ['a-b'], 'HUB_MODE', [1]])
+    assert.throws(() => parseRepoConfig(doc(bad), '/x'), /passEnv/, JSON.stringify(bad))
+  assert.deepEqual(parseRepoConfig(doc(['HUB_MODE', 'HUB_MODE', 'vitest_pool']), '/x').boat!.passEnv, ['HUB_MODE', 'vitest_pool'])
+  assert.deepEqual(parseRepoConfig({ boat: { remoteScript: 'r.sh' }, suites: { all: { local: { cpus: 1 } } } }, '/x').boat!.passEnv, [])
 })
 
 test('suite args go to passArgs shards only', async () => {

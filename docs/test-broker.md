@@ -25,6 +25,12 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   (`~/.local/state/test-broker/extra/`), and sends it only to a box that lacks it: `~/cib/extra/<name>.bundle`
   (`refs/cib/extra`), passed to the script as `CIB_EXTRA_<NAME>` (`CIB_EXTRA_HELPER_SERVICE`). Only a private repo is
   sent; its owner need not be in `boat.owners` (the approved repo's own config names it).
+- Env vars: a Boat run does not get the caller's environment (it may hold secrets). `boat.passEnv` lists the env var
+  names whose values the caller's run passes to the remote script, for example `["HUB_MODE"]` when the test config
+  reads `HUB_MODE` to pick a mode. Only listed names that are set go (an empty value goes too; an unset one does not).
+  The receipt names them: `env: HUB_MODE="sharded" unset: OTHER`. Do not list a secret: its value is in the receipt.
+  Names the broker or the box sets (`CIB_*`, `TEST_BROKER_*`, `PATH`, `HOME`, `LD_*`, `GIT_*`, `BASH_*` and others)
+  are refused. A run here (local) has the whole environment, as before.
 - Artifacts: `boat.artifacts` lists checkout-relative paths (e.g. `["e2e/test-results", "ci-broker-logs"]`). When a
   Boat shard fails or is killed (not cancelled), they are brought back to
   `~/.local/state/test-broker/runs/<run>.artifacts/<shard>/`, and the receipt prints that path. Over
@@ -175,6 +181,9 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   and runs the suite here. Before, it ended as a failure (exit 1), so callers saw failing tests during a Boat outage
   (2026-11-23, 06:10-06:27 UTC) and wrote `--no-boat` into briefs. A failed resume charges the box like a failed
   upload: after `infraFailLimit` (3) in a row it is quarantined, and the next shard gets another box.
+- The output of such a fallback has one `RESULT:` line, from the run here: `RESULT: PASS (local fallback; Boat run
+  <run> not started)` (or `FAIL`), and the exit code is the run's. The not-started Boat receipt says
+  `Boat run <run> not started: asking again without Boat` in place of its `RESULT: FAIL`.
 - **Outage pause:** `boat.outageFails` (3) failed box starts within `boat.outageWindowMin` (5), on at least 2 boxes,
   pause Boat for `boat.outagePauseMin` (5): asks get "Boat paused until HH:MM UTC" and run here. Then the next ask
   tries Boat; if that start fails, the pause starts again at once; a start that works clears it. `test-broker status`

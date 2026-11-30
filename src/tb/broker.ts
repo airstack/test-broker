@@ -10,10 +10,11 @@ import type { RunsDb, UsageSteer } from './runs-db.ts'
 import { adviceText, judge, type SteerVerdict } from './steer.ts'
 import { buildSnapshot } from '../core/snapshot.ts'
 import type { MachineConfig } from './machine-config.ts'
-import { loadRepoConfig, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
+import { loadRepoConfig, pickPassEnv, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
 import type { BoatPeek } from './boat-side.ts'
 
-export type AskReq = { root: string; suite: string; flags: AskFlags; pid: number | null; args?: string[] }
+/** env: the caller's values of the repo's boat.passEnv names (the client sends only those; others are dropped) */
+export type AskReq = { root: string; suite: string; flags: AskFlags; pid: number | null; args?: string[]; env?: Record<string, string> }
 
 export type BoxView = { nproc: number; load1: number; leasedCpus: number; freeCpus: number; memAvailGb: number }
 
@@ -33,7 +34,7 @@ export type BoatTry = { run: string; shards: number } | { why: string }
 
 export interface BoatSide {
   /** reserve every shard's box now and start the run, or say why not; never waits for a box */
-  tryRun(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; owner: string }): Promise<BoatTry>
+  tryRun(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry>
   /** what a run would get now, with no claim and no start */
   peek?(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }): Promise<BoatPeek | { why: string }>
   /** an agent's hint for the warm pool: tests are likely soon in `root` (or `gone`: the worktree is gone) */
@@ -187,7 +188,7 @@ export class Broker {
     }
     else {
       try {
-        const t = await this.d.boat.tryRun({ repo, cfg, suite, args: req.args ?? [], owner })
+        const t = await this.d.boat.tryRun({ repo, cfg, suite, args: req.args ?? [], env: pickPassEnv(cfg, req.env), owner })
         if ('run' in t) {
           this.d.log(`ask ${repo} ${suite.name}: boat ${t.run}`)
           if (verdict) {

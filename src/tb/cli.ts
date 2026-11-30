@@ -10,6 +10,7 @@ import { socketPath, stateDir } from './machine-config.ts'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { RunsDb } from './runs-db.ts'
+import { loadRepoConfig, pickPassEnv } from './repo-config.ts'
 import { formatRuns, formatUsage, usageReport } from './usage.ts'
 import type { Answer } from './broker.ts'
 import type { BusyReason } from './admit.ts'
@@ -194,7 +195,11 @@ function runHere(cmd: string[], env: NodeJS.ProcessEnv): Promise<number> {
   })
 }
 
-async function followRun(c: Conn, run: string): Promise<{ code: number; notStarted: boolean }> {
+/**
+ * Follow a Boat run to its end. `fallback`: a run that ends not started goes on here, so its receipt has no RESULT
+ * line (the run here gives the RESULT; #3).
+ */
+async function followRun(c: Conn, run: string, fallback = false): Promise<{ code: number; notStarted: boolean }> {
   const partial = new Map<string, string>()
   const out = (shard: string, data: string) => {
     const s = (partial.get(shard) ?? '') + data
@@ -214,8 +219,10 @@ async function followRun(c: Conn, run: string): Promise<{ code: number; notStart
     else if (e.t === 'state') process.stderr.write(`test-broker: ${e.shard ? `[${e.shard}] ` : ''}${e.state}${e.message ? `: ${e.message}` : ''}\n`)
     else if (e.t === 'done') {
       for (const [shard, rest] of partial) if (rest) process.stdout.write(`[${shard}] ${rest}\n`)
-      if (e.receipt) process.stdout.write(`\n${e.receipt}\n`)
-      return { code: e.code, notStarted: !!(e as { notStarted?: boolean }).notStarted }
+      const notStarted = !!(e as { notStarted?: boolean }).notStarted
+      const receipt = notStarted && fallback ? e.receipt?.replace(/^RESULT: .*$/m, `Boat run ${run} not started: asking again without Boat`) : e.receipt
+      if (receipt) process.stdout.write(`\n${receipt}\n`)
+      return { code: e.code, notStarted }
     }
   }
 }
@@ -243,9 +250,21 @@ async function cmdRun(argv: string[]): Promise<number> {
   const c = await Conn.open()
   if (!c) return direct(`test-brokerd is not running (no answer on ${socketPath()})`)
   let noBoat = !!flags.noBoat
+  // the caller's values of the repo's boat.passEnv names go to a Boat run (#8); an unreadable config passes none (the
+  // daemon reads it too, and says why)
+  let env: Record<string, string> = {}
+  try {
+    env = pickPassEnv(loadRepoConfig(root), process.env)
+  } catch {}
+  // a Boat run that did not start: the run here gives the RESULT line, and names it (#3)
+  let notStartedRun: string | null = null
+  const result = (code: number) => {
+    if (notStartedRun) process.stdout.write(`\nRESULT: ${code === 0 ? 'PASS' : 'FAIL'} (local fallback; Boat run ${notStartedRun} not started)\n`)
+    return code
+  }
   for (;;) {
     const confirm = process.env.TEST_BROKER_CONFIRM?.trim() || undefined
-    c.send({ op: 'ask', root, suite, args, flags: { cpus: flags.cpus, noBoat, forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}) }, pid: process.pid, hold: true })
+    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, noBoat, forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}) }, pid: process.pid, hold: true })
     // the daemon answers in about a second; a slow one must not hold the dev up (closing drops what it would grant)
     const answer = c.next()
     let m = await within(answer, SLOW_ANSWER_MS)
@@ -255,13 +274,13 @@ async function cmdRun(argv: string[]): Promise<number> {
     }
     if (!m || m.t !== 'answer') {
       c.close()
-      return capped(m?.t === 'error' ? `daemon error: ${m.error}` : m ? 'unexpected reply from the daemon' : m === null ? 'test-brokerd closed the connection' : `no answer from test-brokerd within ${ANSWER_TIMEOUT_MS / 1000}s`)
+      return result(await capped(m?.t === 'error' ? `daemon error: ${m.error}` : m ? 'unexpected reply from the daemon' : m === null ? 'test-brokerd closed the connection' : `no answer from test-brokerd within ${ANSWER_TIMEOUT_MS / 1000}s`))
     }
     const a = m.answer
     if (flags.json) process.stdout.write(`${JSON.stringify(a)}\n`)
     if (a.decision === 'error') {
       c.close()
-      return capped(a.error)
+      return result(await capped(a.error))
     }
     if (a.decision === 'advise') {
       c.close()
@@ -287,13 +306,14 @@ async function cmdRun(argv: string[]): Promise<number> {
         await c.next()
       }
       c.close()
-      return code
+      return result(code)
     }
     warn(`running on Boat: ${a.boat.run} (${a.boat.shards} shard(s)); Ctrl-C cancels it`)
-    const r = await followRun(c, a.boat.run)
+    const r = await followRun(c, a.boat.run, !noBoat)
     if (r.notStarted && !noBoat) {
       warn('Boat did not start in time; asking again without Boat')
       noBoat = true
+      notStartedRun = a.boat.run
       continue
     }
     c.close()
