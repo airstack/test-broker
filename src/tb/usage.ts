@@ -57,15 +57,23 @@ export function boxHours(events: BoxEventRow[], from: number, to: number): Map<s
   return out
 }
 
+/** hours a top-up must add (between two snapshots) to count as one, not noise in Boat's figures */
+export const TOPUP_MIN_HOURS = 0.5
+
 /** today's target in plan hours: the hours left at the day's first snapshot (minus the reserve), over the days left
- *  in the period from then. Fixed for the day; buying hours raises the next day's. null: no snapshot yet. */
+ *  in the period from then. Fixed for the day, unless hours are bought: a snapshot whose hours left (plan + wallet)
+ *  rose since the one before computes it again from there (never lower). null: no snapshot yet. */
 export function dayTarget(db: RunsDb, now: number, reserveHours: number): number | null {
   const dayStart = Math.floor(now / DAY) * DAY
-  const first = db.plansSince(dayStart)[0] ?? db.lastPlan()
+  const today = db.plansSince(dayStart).filter((p) => p.t <= now)
+  const first = today[0] ?? db.lastPlan()
   if (!first?.periodEnd) return null
-  const daysLeft = Math.max(0.5, (first.periodEnd - Math.min(first.t, now)) / DAY)
   // the wallet pays once the plan's hours are used up: both count toward what is left
-  return Math.max(0, first.hoursLeft + (first.walletHours ?? 0) - reserveHours) / daysLeft
+  const left = (p: PlanRow) => p.hoursLeft + (p.walletHours ?? 0)
+  const at = (p: PlanRow) => (p.periodEnd ? Math.max(0, left(p) - reserveHours) / Math.max(0.5, (p.periodEnd - Math.min(p.t, now)) / DAY) : 0)
+  let target = at(first)
+  for (let i = 1; i < today.length; i++) if (left(today[i]) - left(today[i - 1]) >= TOPUP_MIN_HOURS) target = Math.max(target, at(today[i]))
+  return target
 }
 
 /** plan hours per repo in [from, to) from box up time */

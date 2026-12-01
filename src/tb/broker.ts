@@ -172,7 +172,7 @@ export class Broker {
     let boatWhy: string | undefined
     let boatPeek: BoatPeek | null = null
     if (!suite.boat) boatWhy = 'suite runs local only'
-    else if (req.flags.noBoat) boatWhy = '--no-boat'
+    else if (req.flags.noBoat) boatWhy = typeof req.flags.fallbackOf === 'string' ? `Boat run ${req.flags.fallbackOf} not started` : '--no-boat'
     else if (!this.d.boat) boatWhy = 'Boat is not set up on this machine'
     else if (dryRun) {
       boatPeek = null

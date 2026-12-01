@@ -45,6 +45,8 @@ const LOG_TAIL = 2_000_000
 /** done runs are forgotten (their events, not their log files) after this long */
 const KEEP_DONE_MS = 2 * 3600_000
 const MAX_SNAPSHOT_FILE_MB = 50
+/** after a box's hydrate wait ends, a late shard has this long more to be running (startDeadline) */
+export const HYDRATE_GRACE_MS = 20_000
 const MAX_REPLAY = 8_000_000
 
 /** The few settings BoatPool reads, mapped from test-broker's machine config. */
@@ -1025,12 +1027,10 @@ export class BoatRuns implements BoatSide, Runs {
       abortAll(why)
       deadline()
     }
-    run.timers.push(setTimeout(() => {
-      // the deadline covers placing, starting and hydrating the boxes; uploads (a seed can be 100 MB) have their own limit.
-      // A shard that waited for a box has its own, from when it got the box (waitForBox)
-      if (run.shards.every((s) => s.ready || s.wait || s.waitedSecs != null)) return
-      run.notStart!(`not every shard was running within ${cfg.startDeadlineSec}s`)
-    }, cfg.startDeadlineSec * 1000))
+    // the deadline covers placing and starting the boxes, and is held while a box hydrates; uploads (a seed can be
+    // 100 MB) have their own limit. A shard that waited for a box has its own, from when it got the box (waitForBox)
+    this.startDeadline(run, cfg.startDeadlineSec, () => run.shards.filter((s) => !(s.ready || s.wait || s.waitedSecs != null)),
+      () => run.notStart!(`not every shard was running within ${cfg.startDeadlineSec}s (plus any wait for a box to hydrate)`))
     // a shard's wait for a box does not come out of the suite's maxSec
     const waitMax = Math.max(0, ...run.shards.map((s) => (s.wait ? s.wait.limitSec + cfg.startDeadlineSec : 0)))
     run.timers.push(setTimeout(() => abortAll(`over the suite's maxSec (${sb.maxSec}s)`), (sb.maxSec + waitMax) * 1000))
@@ -1579,6 +1579,28 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   /**
+   * A start deadline that is held while a late shard's box hydrates: Boat's hydrate wait (up to hydrateMaxMs) can be
+   * longer than startDeadlineSec, and then every run that resumed a box missed it and ran locally. When the wait
+   * ends, the shard gets HYDRATE_GRACE_MS more to be running.
+   */
+  private startDeadline(run: Run, sec: number, late: () => ShardRun[], miss: () => void) {
+    const arm = (ms: number) => {
+      const t = setTimeout(check, ms)
+      t.unref?.()
+      run.timers.push(t)
+    }
+    const check = () => {
+      if (run.done) return
+      const ls = late()
+      if (!ls.length) return
+      const until = Math.max(0, ...ls.map((s) => this.pool.hydratingUntil(s.box) ?? 0))
+      if (until > Date.now()) return arm(until - Date.now() + HYDRATE_GRACE_MS)
+      miss()
+    }
+    arm(sec * 1000)
+  }
+
+  /**
    * The queue: wait for the claim, then the shard has its units on that box; or, given up, place it again with no wait.
    * Its own start deadline counts from then. Returns why it has no box (the run then ends as not started), or null.
    */
@@ -1592,11 +1614,8 @@ export class BoatRuns implements BoatSide, Runs {
     s.waitedSecs = Math.round((this.d.now() - s.t0) / 1000)
     s.wait = null
     // its own start deadline, from now (it covers a placing again too)
-    const t = setTimeout(() => {
-      if (!s.ready && !s.left) run.notStart?.(`${s.shard.name} was not running within ${this.d.cfg.boat.startDeadlineSec}s of the end of its wait`)
-    }, this.d.cfg.boat.startDeadlineSec * 1000)
-    t.unref?.()
-    run.timers.push(t)
+    this.startDeadline(run, this.d.cfg.boat.startDeadlineSec, () => (!s.ready && !s.left ? [s] : []),
+      () => run.notStart?.(`${s.shard.name} was not running within ${this.d.cfg.boat.startDeadlineSec}s of the end of its wait (plus any wait for its box to hydrate)`))
     if (slot != null) {
       s.slot = slot
       s.how = 'shared'
