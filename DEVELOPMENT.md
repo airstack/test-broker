@@ -220,6 +220,9 @@ The wrapper:
 2. Kills the leftover process group in `~/cib/<slot>/run.pid`.
 3. Starts `remote.sh` with `setsid` and writes its process group id to `run.pid`.
 4. When the script ends, kills what is left in its group and exits with the script's code.
+5. Then, when the checkout `~/cib/<slot>/<owner__name>` is at `<sha>`, it checks that tracked files match `<sha>`. A
+   stale file (it differs, and the run did not write it) is rewritten, and the wrapper exits 98: test-broker counts
+   that as a box fault (docs/test-broker.md, "Stale tree check"). The ci lane sees 98 as a failure.
 
 `cib-wrap.sh --kill` kills the slot's group. The daemon uses it on cancel, timeout and a lost connection.
 

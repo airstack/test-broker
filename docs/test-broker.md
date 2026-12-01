@@ -12,6 +12,16 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 
 - A repo opts in with `.test-broker.json` at its root (suites: `local` cpus/minCpus/memGb/locks, `boat` shards) and,
   for Boat, a remote script in the repo (`boat.remoteScript`).
+- Box dependencies: test-broker installs nothing for the code under test. A pool box starts from Boat's plain image
+  (it has Docker; sudo needs no password), and the repo's remote script installs what its tests need (apt packages,
+  a browser, `just`, `uv`) in a bootstrap step. Boxes are reused, stopped, resumed, and shared by the repos of a pool,
+  so the bootstrap must be idempotent, run one slot at a time (a `flock` on `~/cib/bootstrap.lock`), and decide
+  from a check of each tool whether to run. **To add a dependency, add both its install and its check**: with the
+  install only, the boxes that already ran the bootstrap never get it. A failed install exits with a code in the
+  repo's `boat.infraExitCodes` (the box failed); a failure that a branch can cause (a bad version pin) exits with a
+  code that is not in that list. Examples: airship's `.test-broker/remote.sh` (`pw_install`: Playwright's Chromium,
+  apt only when its OS libraries are missing) and llm-wiki-plugins' (`need_bootstrap`). A saved box image is not
+  built yet (issue 5).
 - Pools: `boat.pool` (default `"shared"`) names the group of boxes a repo shares with the other repos of that pool on
   this dev box. Its Boat environment is `tbx-<hostId>-<pool>`: made on first use to inject nothing (no GitHub token,
   secrets, agent or Boat credentials), and checked before every run; a pool that injects anything is refused. Boxes
@@ -169,6 +179,15 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   `state/box-flags.json`. `test-broker boxes` lists every box with its score, shards scored, slow time and drain,
   slowest first; `status` shows each box's `speed`, `slow`, `drained`. No verb pins a suite to a box: boxes come and
   go, and speed ranking already prefers the fast ones.
+- **Stale tree check** (issue 10): when the remote script ends with the slot's checkout (`~/cib/<slot>/<owner__name>`,
+  the path both example scripts use) at the commit under test, the wrapper hashes every tracked file (0.3-2 s
+  for 7,500 files) and compares it with that commit. A file that differs and that the run did not write (older than
+  the run's start) is stale: git's checkout skipped it because its cached size and times said it had not changed.
+  The wrapper names the files (`cib-wrap: box tree mismatch: …`), rewrites them from the commit for the next run, and
+  exits **98**, whatever the script's code: a pass on the wrong tree is not a pass. test-brokerd treats 98 as a box
+  fault in every repo (it charges the box and runs the shard once more on another box, below), and the receipt says
+  `box tree mismatch`. Seen 2026-12-01 on a resumed box: three typechecks of other branches compiled `mint-vault.ts`
+  from an earlier run's snapshot. A checkout at another commit (the script did not check out) is not checked.
 - **Box faults in a run**: a shard that fails with an I/O fault in its output (`Input/output error`, `EIO`,
   `Read-only file system`, `No space left on device`; a passing shard's output never counts) or with one of the
   repo's infra exit codes ran on a box that failed under it. An I/O fault quarantines the box at once (once its other

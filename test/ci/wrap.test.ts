@@ -213,3 +213,64 @@ test('--kill --fence X stops only attempt X: a late kill leaves the next attempt
   assert.equal(late.status, 97, late.stdout)
   assert.doesNotMatch(readFileSync(join(d, 'fenced'), 'utf8'), /bad/)
 })
+
+// ---- the stale tree check (#10)
+
+function checkout(d: string): { dir: string; a: string; b: string } {
+  const dir = join(d, 'me__app')
+  mkdirSync(dir)
+  const git = (...args: string[]) => spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).stdout.trim()
+  git('init', '-q')
+  writeFileSync(join(dir, 'f.ts'), 'export function f(a: string) {}\n')
+  writeFileSync(join(dir, 'g.ts'), 'g\n')
+  mkdirSync(join(dir, 'sub dir'))
+  writeFileSync(join(dir, 'sub dir', 'h.ts'), 'h\n')
+  symlinkSync('f.ts', join(dir, 'link'))
+  git('add', '-A')
+  git('commit', '-qm', 'a')
+  const a = git('rev-parse', 'HEAD')
+  writeFileSync(join(dir, 'f.ts'), 'export function f(a: string, b: string) {}\n')
+  git('commit', '-qam', 'b')
+  return { dir, a, b: git('rev-parse', 'HEAD') }
+}
+// a file left from another tree, not written by this run: old content, an old mtime
+const stale = (file: string, text: string) => {
+  writeFileSync(file, text)
+  spawnSync('touch', ['-d', '1 hour ago', file])
+}
+
+test('stale tree: a tracked file that differs from the sha and that the run did not write gives exit 98, and is rewritten', () => {
+  const d = slot(tmp(), 0, 'echo ran; exit 0\n')
+  const { dir, b } = checkout(d)
+  stale(join(dir, 'f.ts'), 'export function f(a: string) {}\n')
+  stale(join(dir, 'sub dir', 'h.ts'), 'old h\n')
+  const r = spawnSync('bash', [join(d, 'cib-wrap.sh'), b], { encoding: 'utf8', env: { ...process.env, CIB_REPO: 'me/app', CIB_SLOT: '0' } })
+  assert.equal(r.status, 98, r.stdout + r.stderr)
+  assert.match(r.stdout, /ran/)
+  assert.match(r.stdout, new RegExp(`box tree mismatch: 2 tracked file\\(s\\) in \\S+ differ from ${b.slice(0, 12)}, and this run did not write them \\(a stale checkout; the script exited 0\\): f\\.ts sub dir/h\\.ts`))
+  assert.match(r.stdout, /rewrote them/)
+  assert.equal(readFileSync(join(dir, 'f.ts'), 'utf8'), 'export function f(a: string, b: string) {}\n')
+  assert.equal(readFileSync(join(dir, 'sub dir', 'h.ts'), 'utf8'), 'h\n')
+  assert.equal(existsSync(join(d, 'run.start')), false)
+  // the next run finds the checkout clean, and the script's code passes through
+  writeFileSync(join(d, 'remote.sh'), 'exit 4\n')
+  assert.equal(spawnSync('bash', [join(d, 'cib-wrap.sh'), b], { env: { ...process.env, CIB_REPO: 'me/app' } }).status, 4)
+})
+
+test('stale tree: files the run wrote or deleted, a checkout at another sha, and no CIB_REPO are not checked', () => {
+  const d = slot(tmp(), 0, 'cd "$(dirname "$0")/me__app" && echo changed > g.ts && rm -f "sub dir/h.ts"; exit 3\n')
+  const { dir, a, b } = checkout(d)
+  const env = { ...process.env, CIB_REPO: 'me/app' }
+  let r = spawnSync('bash', [join(d, 'cib-wrap.sh'), b], { encoding: 'utf8', env })
+  assert.equal(r.status, 3, r.stdout)
+  assert.doesNotMatch(r.stdout, /mismatch/)
+  // HEAD is b, the run was for a: the script did not check out (or failed to); nothing to say
+  writeFileSync(join(d, 'remote.sh'), 'exit 5\n')
+  stale(join(dir, 'f.ts'), 'other\n')
+  r = spawnSync('bash', [join(d, 'cib-wrap.sh'), a], { encoding: 'utf8', env })
+  assert.equal(r.status, 5, r.stdout)
+  // the ci lane's runs, with no CIB_REPO
+  const { CIB_REPO: _, ...noRepo } = env
+  r = spawnSync('bash', [join(d, 'cib-wrap.sh'), b], { encoding: 'utf8', env: noRepo })
+  assert.equal(r.status, 5, r.stdout)
+})

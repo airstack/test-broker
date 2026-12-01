@@ -28,6 +28,13 @@
 # attempt before it starts or finds it in run.pid.
 # CIB_CPUSET (test-broker, boat.packing): the script runs under `taskset -c $CIB_CPUSET`, so shards that share a box
 # keep to their own CPUs. CIB_UNITS, CIB_CPUS and CIB_MEM_MB tell the script its share.
+# Stale tree check (#10): when the script ends with the slot's checkout (~/cib/<slot>/<owner__name>, the path the remote
+# scripts use) at <sha>, every tracked regular file is hashed (0.3-2 s for 7,500 files on a Boat box) and compared with <sha>.
+# A file that differs and that this run did not write (older than the run's start) is stale: git's checkout skipped
+# it because its cached stat said it had not changed. Seen on a resumed Boat box: three typechecks of other branches
+# compiled a file from an earlier run's tree. The wrapper names the files, rewrites them from <sha> for the next run,
+# and exits 98 (whatever the script's code: a pass on a wrong tree is not a pass). test-broker treats 98 as a box
+# fault: it charges the box and runs the shard again on another box.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pidf="$here/run.pid"
@@ -190,6 +197,40 @@ seed_clone() {
   return 0
 }
 
+# The tracked regular files of checkout <dir> that differ from its HEAD, which must be <sha>, and are not newer than
+# <mark> (the run wrote those: a test may change a tracked file). One path a line. Prints nothing when <dir> is not a
+# checkout at <sha>, or when hashing fails (no answer is better than a wrong one).
+stale_files() {
+  local dir="$1" sha="$2" mark="$3" head want list hashes meta p n
+  [ -n "$sha" ] && [ -e "$dir/.git" ] && [ -e "$mark" ] || return 0
+  head=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null) || return 0
+  want=$(git -C "$dir" rev-parse -q --verify "$sha^{commit}" 2>/dev/null) || return 0
+  [ "$head" = "$want" ] || return 0
+  list=$(mktemp) && hashes=$(mktemp) || return 0
+  (
+    cd "$dir" || exit 1
+    git ls-tree -r --full-tree HEAD | while IFS=$'\t' read -r meta p; do
+      case "$meta" in "100644 blob "* | "100755 blob "*) ;; *) continue ;; esac
+      # a quoted path (a tab, a newline, a non-ASCII byte under core.quotePath) is skipped
+      case "$p" in \"*) continue ;; esac
+      [ -f "$p" ] && [ ! -L "$p" ] && [ ! "$p" -nt "$mark" ] || continue
+      printf '%s\t%s\n' "${meta##* }" "$p"
+    done > "$list"
+    cut -f2- "$list" | git hash-object --stdin-paths > "$hashes" 2>/dev/null || exit 1
+    n=$(wc -l < "$list")
+    [ "$n" = "$(wc -l < "$hashes")" ] || exit 1
+    paste "$hashes" "$list" | awk -F'\t' '$1 != $2 { print $3 }'
+  )
+  rm -f "$list" "$hashes"
+}
+
+# rewrite <paths…> of checkout <dir> from its HEAD: removed first, so git cannot skip them on a stat match again
+repair_files() {
+  local dir="$1"
+  shift
+  (cd "$dir" && rm -f -- "$@" && git checkout -q HEAD -- "$@") 2>/dev/null
+}
+
 kill_group
 flock -u 7
 seed_clone
@@ -213,6 +254,9 @@ CIB_RUN=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 echo "$CIB_RUN" > "$tokf"
 if [ -n "${CIB_ATTEMPT:-}" ]; then echo "$CIB_ATTEMPT" > "$attf"; else rm -f "$attf"; fi
 export CIB_RUN
+# the run's start, for the stale tree check: a file newer than this, the run wrote
+markf="$here/run.start"
+touch "$markf"
 # Not a process group leader (no job control in a script), so setsid execs in place: $! is the new session's leader
 # and its pid is the group id.
 # fd 7 (the slot lock) is not passed on: the run must not hold the lock
@@ -226,4 +270,18 @@ wait "$child"
 rc=$?
 # whatever the script left running in its group (a dev stack, a watcher) goes with it
 kill_group
+if [ -n "${CIB_REPO:-}" ] && [ "$rc" != 97 ]; then
+  co="$here/${CIB_REPO/\//__}"
+  mapfile -t stale < <(stale_files "$co" "${1:-}" "$markf")
+  if [ "${#stale[@]}" -gt 0 ]; then
+    shown="${stale[*]:0:10}"
+    [ "${#stale[@]}" -le 10 ] || shown="$shown …"
+    echo "cib-wrap: box tree mismatch: ${#stale[@]} tracked file(s) in $co differ from ${1:0:12}, and this run did not write them (a stale checkout; the script exited $rc): $shown"
+    if repair_files "$co" "${stale[@]}"; then echo "cib-wrap: rewrote them from ${1:0:12} for the next run"
+    else echo "cib-wrap: could not rewrite them"
+    fi
+    rc=98
+  fi
+fi
+rm -f "$markf"
 exit "$rc"
