@@ -304,6 +304,23 @@ test('boxes not running within the start deadline: the run ends as not started',
   assert.ok(t.runs.pool.boxes().every((b) => b.state === 'idle' || b.state === 'stopped'), JSON.stringify(t.runs.pool.boxes()))
 })
 
+test('the start deadline is held while a resumed box hydrates: the run starts, not falls back (a hydrate wait can be longer than the deadline)', async () => {
+  const t = setup({ cfg: (c) => (c.boat.startDeadlineSec = 0.3) })
+  idleBoxes(t, 2, 'stopped')
+  await t.runs.pool.reconcile()
+  t.runs.pool.hydratePollMs = 20
+  // each box reads as loading its disk for about 0.6 s: past the 0.3 s deadline
+  for (const b of t.runs.pool.boxes()) t.boat.unhydrated.set(b.boatId!, 30)
+  const a = await t.ask()
+  assert.ok('run' in a)
+  const ev = t.collect(a.run)
+  await until(() => ev.some((e) => e.t === 'done'), 'done')
+  assert.ok(!ev.some((e) => e.t === 'state' && e.state === 'start-deadline'), JSON.stringify(ev.filter((e) => e.t === 'state')))
+  const done = ev.find((e) => e.t === 'done')!
+  assert.deepEqual(done.t === 'done' && [done.code, !!done.notStarted], [0, false])
+  await t.runs.idle()
+})
+
 test('the caller going away cancels its run', async () => {
   const t = setup({ shards: [{ name: 'a', args: ['hang'] }] })
   idleBoxes(t, 1)
@@ -338,7 +355,8 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
   const t = setup({ shards: [{ name: 'a', args: ['fail'] }], cfg: (c) => (c.boat.startDeadlineSec = 0.5) })
   idleBoxes(t, 1)
   await t.runs.pool.reconcile()
-  const broker = new Broker({ cfg: t.mc, stateDir: join(t.root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', boat: t.runs, log: () => {} })
+  const usage = new RunsDb(':memory:')
+  const broker = new Broker({ cfg: t.mc, stateDir: join(t.root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', boat: t.runs, log: () => {}, usage })
   const server = new BrokerServer(broker, t.runs, () => {})
   const sock = join(t.root, 'tb.sock')
   await server.listen(sock)
@@ -370,6 +388,9 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     // #3: the Boat run's not-started receipt gives no RESULT line; the run here gives it, and names the Boat run
     assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: PASS \(local fallback; Boat run (tb-\S+) not started\)$/m)![0]])
     assert.match(r2.out, /^Boat run tb-\S+ not started: asking again without Boat$/m)
+    // the local run is recorded as the Boat run's fallback, not as the caller's --no-boat
+    const fb = usage.runsSince(0).filter((x) => x.whereRan === 'local')
+    assert.deepEqual(fb.map((x) => x.boatWhy), [`Boat run ${r2.out.match(/Boat run (tb-\S+) not started\)/)![1]} not started`])
     // a local run that fails after the fallback still says FAIL
     t.boat.gate.resume = new Promise(() => {})
     for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')

@@ -127,6 +127,21 @@ test('the day target counts the wallet: plan hours used up, the wallet still pay
   assert.equal(usageReport(db, { now: T0 + 2 * H, days: 1 }).today.target, 20, 'the day goes by its first snapshot')
 })
 
+test('the day target rises when hours are bought during the day (not the next day), and never falls on usage', () => {
+  const db = new RunsDb(':memory:')
+  const end = T0 + 10 * 24 * H
+  db.plan({ t: T0, hoursLeft: 0, periodEnd: end, last24hHours: 50, startsUsed: 3, active: 2, walletHours: 0 })
+  assert.equal(usageReport(db, { now: T0 + H, days: 1 }).today.target, 0, 'out of hours at the day start')
+  // 6 h in, 240 wallet hours bought: 9.75 days left from then
+  db.plan({ t: T0 + 6 * H, hoursLeft: 0, periodEnd: end, last24hHours: 50, startsUsed: 3, active: 2, walletHours: 240 })
+  assert.equal(usageReport(db, { now: T0 + 7 * H, days: 1 }).today.target, Math.round((240 / 9.75) * 100) / 100)
+  // use after that lowers the hours left: the target stays
+  db.plan({ t: T0 + 8 * H, hoursLeft: 0, periodEnd: end, last24hHours: 50, startsUsed: 3, active: 2, walletHours: 200 })
+  assert.equal(usageReport(db, { now: T0 + 9 * H, days: 1 }).today.target, Math.round((240 / 9.75) * 100) / 100)
+  // a reserve comes off the bought hours too
+  assert.equal(usageReport(db, { now: T0 + 9 * H, days: 1, reserveHours: 40 }).today.target, Math.round((200 / 9.75) * 100) / 100)
+})
+
 test('runs.db v2 → v4: the plan table gains wallet_hours (old rows read with none), box_events a reason', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const file = join(tmp('tb-runsdb-'), 'runs.db')

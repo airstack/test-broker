@@ -264,7 +264,7 @@ async function cmdRun(argv: string[]): Promise<number> {
   }
   for (;;) {
     const confirm = process.env.TEST_BROKER_CONFIRM?.trim() || undefined
-    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, noBoat, forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}) }, pid: process.pid, hold: true })
+    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, noBoat, forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}), ...(notStartedRun ? { fallbackOf: notStartedRun } : {}) }, pid: process.pid, hold: true })
     // the daemon answers in about a second; a slow one must not hold the dev up (closing drops what it would grant)
     const answer = c.next()
     let m = await within(answer, SLOW_ANSWER_MS)
@@ -586,7 +586,7 @@ JSON (fields are added, never renamed; read this, not runs.db, whose schema may 
   days[]                   { day, repos: { "<owner/name>": { runs, boat, local, failed, cpuMin, shardHours, boxHours } } }
   suites[]                 { repo, suite, shape, runs, medianCpuMin, shardHours, boat, local, heavy }, costliest first
   today                    { day, boxHours, target, hoursLeft, daysLeft, boatLast24h, at }
-                           target: today's plan hours (hours left at the day's first Boat snapshot over the days left)
+                           target: today's plan hours (hours left at the day's first Boat snapshot over the days left; again from a top-up)
   steer[]                  { repo, check, advised, wouldAdvise, confirmed } per steering check (sameTree,
                            perWorktree, budget): advised = not run (exit 76); wouldAdvise = log mode, ran;
                            confirmed = ran on a TEST_BROKER_CONFIRM reason

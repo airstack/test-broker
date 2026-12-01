@@ -97,7 +97,9 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   `.test-broker.json`: its own testing policy) and how to run it anyway, `TEST_BROKER_CONFIRM="<why>"` (at least 15
   characters; recorded on the run). A peek (`ask`) never steers: it shows the checks as they would judge.
 - Budget: the daily target counts the plan's hours left **and** the wallet's (`boat limits` `packBalanceHours`), at
-  the day's first snapshot, over the days left in the period. With the plan used up, the wallet still pays.
+  the day's first snapshot, over the days left in the period. With the plan used up, the wallet still pays. Hours
+  bought during the day count at once: a snapshot whose hours left (plan + wallet) rose since the one before computes
+  the target again from there (it never falls on usage).
 - The queue (packing on). A shard that finds no free units and no idle box may **wait** for a busy box about to free,
   rather than resume or create one: when the box will have room within `min(maxWaitSec, startCost)` (with budget
   pressure, `steer.softAt` or more: within `maxWaitSec`). `startCost` is learned: what a box start adds to that
@@ -220,7 +222,11 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   changes (snapshot <sha>)`). A **seed** goes too when the box's clone (`~/cib/repos/<owner__name>`) lacks the base. The seed is the part
   the box lacks, or the base's whole history for a box with no clone or a partial one (cached in
   `state/seeds/`, the newest 3 per repo are kept). The wrapper puts it in the clone and moves the default branch forward to
-  the base. The start deadline covers only placing, starting and hydrating the boxes; a seed upload may take 600 s. State: `~/.local/state/test-broker/`. Socket: `$XDG_RUNTIME_DIR/test-broker.sock`.
+  the base. The start deadline covers only placing and starting the boxes, and is held while a box hydrates (Boat's
+  hydrate wait, up to 120 s, can be longer than the deadline; the shard then has 20 s more); a seed upload may take
+  600 s. When a Boat run does not start in time, `test-broker run` runs the command here; runs.db records that run's
+  Boat reason as `Boat run <id> not started`, not `--no-boat` (that reason is only the caller's flag).
+  State: `~/.local/state/test-broker/`. Socket: `$XDG_RUNTIME_DIR/test-broker.sock`.
 - Install or update: `scripts/install.sh` from a clean checkout (no root; a user systemd unit). Logs:
   `journalctl --user -u test-brokerd`.
 - Code: `src/tb/`, on top of the shared `src/core/` (the Boat CLI wrapper, the box pool, the remote wrapper,

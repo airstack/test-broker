@@ -117,6 +117,8 @@ export class BoatPool {
   /** how often a start polls Boat's `hydrated` flag, and for how long at most */
   hydratePollMs = 2000
   hydrateMaxMs = 120_000
+  /** box → when its hydrate wait ends (Date.now() time), while a start waits for it */
+  private hydrating = new Map<string, number>()
   constructor(d: PoolDeps) {
     this.d = d
   }
@@ -421,6 +423,21 @@ export class BoatPool {
    */
   private async waitHydrated(name: string, id: string): Promise<void> {
     const until = Date.now() + this.hydrateMaxMs
+    this.hydrating.set(name, until)
+    try {
+      await this.pollHydrated(name, id, until)
+    } finally {
+      if (this.hydrating.get(name) === until) this.hydrating.delete(name)
+    }
+  }
+
+  /** while a start waits for the box to hydrate: when that wait ends at the latest (Date.now() time); else null.
+   *  A run's start deadline does not run out in this wait (it can be longer than the deadline). */
+  hydratingUntil(name: string): number | null {
+    return this.hydrating.get(name) ?? null
+  }
+
+  private async pollHydrated(name: string, id: string, until: number): Promise<void> {
     for (;;) {
       let h: boolean | null
       try {
