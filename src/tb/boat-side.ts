@@ -82,6 +82,8 @@ type ShardRun = {
 }
 
 /** what in a failed shard's output means the box's disk or filesystem failed, not the code under test */
+/** cib-wrap.sh's exit code when the checkout held stale files of an earlier run's tree (#10): a box fault */
+export const STALE_TREE_EXIT = 98
 export const IO_FAULT_RE = /Input\/output error|\bEIO\b|Read-only file system|\bEROFS\b|No space left on device|\bENOSPC\b/
 
 /**
@@ -1539,11 +1541,21 @@ export class BoatRuns implements BoatSide, Runs {
         // an infra code of the repo's remote script: the box failed, not the code under test. Charge it, so a broken
         // box (git gone, a full disk) is quarantined after infraFailLimit in a row and gets no more shards
         const infra = o.cfg.boat!.infraExitCodes ?? this.d.cfg.boat.infraExitCodes[o.repo.toLowerCase()] ?? []
-        const boxFailed = code !== 0 && infra.includes(code)
-        const ioFault = code !== 0 && !boxFailed ? ioLine : null
+        // the wrapper's stale tree check (cib-wrap.sh, #10): the checkout held files of an earlier run's tree. A box
+        // fault in every repo: the result (pass or fail) is of the wrong tree
+        const staleTree = code === STALE_TREE_EXIT
+        const boxFailed = code !== 0 && !staleTree && infra.includes(code)
+        const ioFault = code !== 0 && !boxFailed && !staleTree ? ioLine : null
+        if (staleTree) {
+          this.pool.charge(s.box, 'box tree mismatch (exit 98): stale files in the checkout')
+          s.boxFault = 'box tree mismatch: the checkout held files of an earlier run (exit 98)'
+          const say = `test-broker: box tree mismatch on box ${s.box}: the box tested files of an earlier run's tree, not this tree; the box failed, not the code under test\n`
+          s.log += `\n${say}`
+          this.emit(run, { t: 'log', shard: name, data: say })
+        }
         // a run that got through the remote script's setup (pass or test failure) clears the box's failures, only when
         // no other shard shares it (theirs may be failing there)
-        if (!boxFailed && !ioFault && (!this.d.cfg.boat.packing || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
+        if (!boxFailed && !ioFault && !staleTree && (!this.d.cfg.boat.packing || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
         if (boxFailed) {
           this.pool.charge(s.box, `exit ${code} (an infra code of ${o.repo})`)
           s.boxFault = `exit ${code}, an infra code of ${o.repo}`

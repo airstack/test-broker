@@ -1606,6 +1606,7 @@ case "$2" in
   ioalways) echo "write failed: No space left on device"; exit 1 ;;
   ioprint) echo "a test that prints: Input/output error" ;;
   infra) if [ ! -f "$3" ]; then touch "$3"; exit 91; fi; echo passed ;;
+  stale) if [ ! -f "$3" ]; then touch "$3"; echo "cib-wrap: box tree mismatch: 1 tracked file(s) differ"; exit 98; fi; echo passed ;;
 esac
 exit 0
 `
@@ -1653,6 +1654,24 @@ test('box fault: no other box to run it again: the shard fails with the cause', 
   const r = await runToEnd(t, a.run)
   assert.equal(r.code, 1)
   assert.match(r.receipt, /box fault on \S+: I\/O fault: cat: data\/x\.db: Input\/output error; no other box to run it again/)
+})
+
+test('box fault: exit 98 (the wrapper found a stale checkout, #10) runs the shard again on another box in any repo', async () => {
+  const marker = join(tmp('tb-io-'), 'm')
+  const t = faultSetup(['stale', marker])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`after a box fault on ${first}: box tree mismatch: the checkout held files of an earlier run`))
+  assert.match(r.out, /test-broker: box tree mismatch on box \S+: the box tested files of an earlier run's tree/)
+  const box = t.runs.pool.boxes().find((b) => b.name === first)!
+  assert.equal(box.infraFails, 1)
+  assert.notEqual(box.state, 'quarantined')
 })
 
 test('box fault: an infra exit code runs the shard again on another box; I/O text in a passing shard is nothing', async () => {
