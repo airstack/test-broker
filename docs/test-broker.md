@@ -234,8 +234,10 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   clears it. No restart is needed after `boat login`. `test-broker status` shows it (`boat.auth`). A daemon that
   starts signed out keeps Boat on in this state (other start errors still turn Boat off). A 401 on a box start or
   upload in a run already placed ends it as not started with the same reason; it does not count toward the outage
-  pause and does not charge the box. A call that began before the state last changed (a long exec) does not change
-  it back.
+  pause and does not charge the box. While signed out no box is charged at all (probes and execs fail with no exit
+  status then), except for an I/O fault in a box's own output; a 401 on a box create sets no create backoff. A
+  `boat exec` that gets a 401 error frame counts as a 401. A call that began before the state last changed (a long
+  exec) does not change it back.
 - A lost Boat exec: each attempt has an id (`CIB_ATTEMPT`); the kill after a lost connection fences it, so an exec
   that reaches the box later exits 97 before it touches the slot.
 - Repo gate: only repos whose owner is in `boat.owners` (default `[]`: none) **and** that GitHub says are private

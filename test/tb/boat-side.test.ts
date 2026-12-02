@@ -1856,6 +1856,7 @@ test('steal: speed.mode off ignores steal', async () => {
   const r = await runToEnd(t, a.run)
   assert.equal(r.code, 1)
   assert.doesNotMatch(r.receipt, /box fault/)
+})
 
 test('signed out (#14): a 401 on a box resume gives the signed-out reason, starts no outage pause, and does not charge the box', async () => {
   const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
@@ -1871,4 +1872,17 @@ test('signed out (#14): a 401 on a box resume gives the signed-out reason, start
   assert.doesNotMatch(r.receipt, /"unauthorized"/)
   assert.equal(t.runs.outage.view().recentFails, 0)
   assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
+})
+
+test('signed out (#14): no box is charged (probes, execs with no status), except for its own I/O fault', async () => {
+  const t = setup()
+  const b = poolBox(t)
+  await t.runs.pool.reconcile()
+  t.boat.signedOut = true
+  await assert.rejects(t.runs.pool.reconcile())
+  t.runs.pool.charge(b.name, 'the probe exec failed (no exit status)')
+  assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
+  assert.ok(t.logs.some((l) => /not charged \(Boat signed out/.test(l)))
+  t.runs.pool.chargeHard(b.name, 'I/O fault')
+  assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.state, 'quarantined')
 })

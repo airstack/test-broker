@@ -37,3 +37,14 @@ test('flush returns a trailing partial line', () => {
   parseFrames('tail-no-newline', s)
   assert.equal(parseFrames('', s, true).out, 'tail-no-newline')
 })
+
+test('a 401 error frame marks the state unauthorized (signed out); other errors do not', () => {
+  const s = newFrameState()
+  const r = parseFrames('{"code":"unauthorized","error":"not signed in, or your session expired. run `boat login`","event":"error","status":401}\n', s)
+  assert.equal(s.unauthorized, true)
+  assert.equal(s.exitCode, undefined)
+  assert.match(r.out, /^\[boat\] not signed in/)
+  const s2 = newFrameState()
+  parseFrames('{"error":"sandbox not found","status":404}\n', s2)
+  assert.equal(s2.unauthorized, undefined)
+})

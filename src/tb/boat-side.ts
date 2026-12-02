@@ -302,6 +302,8 @@ export class BoatRuns implements BoatSide, Runs {
     const pc = poolConfig(d.cfg)
     this.pool = new BoatPool({
       db, boat: this.d.boat, cfg: pc.cfg, resource: pc.resource, now: this.d.now, log: d.log, legacyEnv: () => null, track: (p) => this.track(p),
+      // signed out: every Boat call fails, none is the box's fault (#14)
+      noCharge: () => (this.auth.why() ? 'Boat signed out on this host' : null),
       onState: (b) => {
         // a box leaving idle (placed, stopped, quarantined, deleted) stops its probe at once
         if (b.state !== 'idle') this.probing.get(b.name)?.abort()
@@ -1704,7 +1706,9 @@ export class BoatRuns implements BoatSide, Runs {
    */
   private startFailed(run: Run, s: ShardRun, why: string, result: (code: number | null, reason?: string) => ShardResult): ShardResult {
     // signed out (a 401): not an outage, and the caller gets the signed-out reason, not the raw error (#14)
-    if (isUnauthorized(why)) why = this.auth.why() ?? why
+    const signedOut = this.auth.why()
+    // (a stale 401, from a call that began before the last sign-in: not the raw text, which says to run `boat login`)
+    if (isUnauthorized(why) || signedOut) why = signedOut ?? 'Boat answered 401 (signed out on this host?): the operator must run `boat login`; agents: do not run it, run here or wait (reason: boat-auth)'
     // a box start can't be interrupted: one that fails after the run was stopped (another shard's start failed first)
     // still failed, so it counts toward the outage pause
     else this.outage.failed(s.box, why)

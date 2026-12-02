@@ -103,6 +103,8 @@ export type PoolDeps = {
   track: (p: Promise<unknown>) => void
   /** told of every box state change, after the write (usage accounting: Boat bills a box while it is up) */
   onState?: (box: BoxRow) => void
+  /** why no box is charged now (Boat signed out on this host: every call fails, none is the box's), or null */
+  noCharge?: () => string | null
 }
 
 export class BoatPool {
@@ -391,8 +393,11 @@ export class BoatPool {
       } catch (e) {
         this.gone(name)
         this.d.db.deleteBox(name)
-        const fails = (this.createBackoff.get(b.env)?.fails ?? 0) + 1
-        this.createBackoff.set(b.env, { fails, until: this.d.now() + Math.min(60_000 * 2 ** (fails - 1), 600_000) })
+        // a 401 (signed out) is not the environment's: no backoff, so creates work as soon as the operator signs in
+        if (!isUnauthorized(e)) {
+          const fails = (this.createBackoff.get(b.env)?.fails ?? 0) + 1
+          this.createBackoff.set(b.env, { fails, until: this.d.now() + Math.min(60_000 * 2 ** (fails - 1), 600_000) })
+        }
         this.d.log(`box ${name}: create failed: ${(e as Error).message}`)
         throw e
       }
@@ -467,6 +472,14 @@ export class BoatPool {
 
   /** One attributed infra failure; infraFailLimit in a row → quarantined. */
   charge(name: string, why: string) {
+    const off = this.d.noCharge?.()
+    if (off) {
+      this.d.log(`box ${name}: not charged (${off.slice(0, 80)}): ${why.slice(0, 200)}`)
+      return
+    }
+    this.add(name, why)
+  }
+  private add(name: string, why: string) {
     const b = this.d.db.box(name)
     if (!b) return
     const n = b.infraFails + 1
@@ -485,7 +498,8 @@ export class BoatPool {
     if (!b) return
     const lim = this.d.cfg.infraFailLimit
     if (b.infraFails < lim - 1) this.d.db.updateBox(name, { infraFails: lim - 1 })
-    this.charge(name, why)
+    // the box's own fault (an I/O error in its output): charged even while Boat is signed out
+    this.add(name, why)
   }
   resetFails(name: string) {
     const b = this.d.db.box(name)

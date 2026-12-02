@@ -1,7 +1,8 @@
 // `boat exec --timeout 0` (and --json) prints one JSON frame per line. Turn the frames back into the command's output
 // and remember its exit code. Lines that aren't JSON pass through unchanged.
 
-export type FrameState = { buf: string; exitCode?: number }
+/** unauthorized: Boat sent a 401 error frame (signed out on this host); the exec never ran */
+export type FrameState = { buf: string; exitCode?: number; unauthorized?: boolean }
 
 export const newFrameState = (): FrameState => ({ buf: '' })
 
@@ -22,6 +23,7 @@ function frame(line: string, s: FrameState): string {
     s.exitCode = f.exitCode
     return String(f.stdout ?? '') + String(f.stderr ?? '')
   }
+  if (f.error !== undefined && (f.code === 'unauthorized' || f.status === 401)) s.unauthorized = true
   if (f.error !== undefined) return `[boat] ${typeof f.error === 'string' ? f.error : JSON.stringify(f.error)}\n`
   return ''
 }

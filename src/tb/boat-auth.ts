@@ -85,8 +85,10 @@ export class BoatAuth {
             (x) => {
               // exec gives a box's exit code, not Boat's: it says nothing about the sign-in unless the command ran
               // (no status: a lost or refused exec; 124: the call timed out)
-              const code = k === 'exec' && x && typeof x === 'object' ? (x as { code: unknown }).code : 0
-              if (code !== null && code !== 124) this.ok(t0)
+              const r = k === 'exec' && x && typeof x === 'object' ? (x as { code: unknown; unauthorized?: boolean }) : null
+              // a 401 error frame: exec does not throw, and its JSON is gone from the output
+              if (r?.unauthorized) this.failed(new Error('boat exec: {"code":"unauthorized","status":401}'), t0)
+              else if (!r || (r.code !== null && r.code !== 124)) this.ok(t0)
               return x
             },
             (e) => {

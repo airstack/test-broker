@@ -44,3 +44,12 @@ test('BoatAuth.wrap: an exec with no status or a timeout (124) says nothing; one
   await w.exec('id', 'true')
   assert.equal(a.view().signedOut, false)
 })
+
+test('BoatAuth.wrap: an exec that got a 401 error frame (no throw, no status) marks signed out', async () => {
+  let now = 0
+  const a = new BoatAuth(() => now, () => {})
+  const boat = { exec: async () => ({ code: null, out: '[boat] not signed in', unauthorized: true }) } as unknown as Boat
+  now = 5
+  await a.wrap(boat).exec('id', 'true')
+  assert.equal(a.view().signedOut, true)
+})
