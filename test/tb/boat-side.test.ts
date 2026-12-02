@@ -1824,6 +1824,26 @@ test('steal: no timeout, or a timeout with low steal, is the tests\' failure (no
   assert.ok(t2.runs.pool.boxes().every((b) => !t2.runs.isSlow(b.name)))
 })
 
+test('steal: the second box is judged on its own output, not on the first box\'s steal line', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let hot: string | null = null
+  // the second box ends early with no steal line of its own (a wrapper that stopped before the script)
+  fakeShards(t, (id) => ((hot ??= id) === id ? { text: `Error: Hook timed out in 10000ms.\n${stealLine(32)}`, code: 1 } : { text: 'cib-wrap: cannot fetch the seed bundle\n', code: 91 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 1)
+  assert.match(r.receipt, /exit 91: cib-wrap: cannot fetch the seed bundle/)
+  const second = t.runs.pool.boxes().find((b) => b.name !== first)!.name
+  assert.equal(t.runs.isSlow(first), true)
+  assert.equal(t.runs.isSlow(second), false, 'no steal sample of its own')
+  assert.equal(t.runs.boxesView().boxes.find((b) => b.name === second)!.steal, null)
+})
+
 test('steal: speed.mode off ignores steal', async () => {
   const t = faultSetup(['x'], (c) => { c.boat.speed.mode = 'off' })
   largeBox(t)

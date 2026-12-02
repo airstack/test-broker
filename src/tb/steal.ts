@@ -9,8 +9,9 @@
 // speed.stealClearPct. A shard that failed with a timeout in its output while its own steal was at or above
 // stealSlowPct is a box fault: the box is charged and the shard runs again on another box.
 
-/** the wrapper's steal line (the last one in the output) */
-const WRAP_RE = /^cib-wrap: cpu steal ([\d.]+)% of the CPU time the box wanted over (\d+)s \(steal (\d+) of (\d+) ticks\)\s*$/gm
+/** the wrapper's steal line (the last one in the output); not anchored at the start: a background process may have
+ *  left a partial line before it */
+const WRAP_RE = /cib-wrap: cpu steal ([\d.]+)% of the CPU time the box wanted over (\d+)s \(steal (\d+) of (\d+) ticks\)\s*$/gm
 
 export type StealSample = { pct: number; ticks: number; t: number; src: 'shard' | 'probe' }
 
@@ -26,13 +27,23 @@ export function parseStealLine(out: string): { pct: number; ticks: number; secs:
 }
 
 /** A timeout in test output: a hook or test that ran out of time ("Hook timed out in 10000ms", "Timeout of 2000ms",
- *  "exceeded timeout"). */
-export const TIMEOUT_RE = /\btimed out\b|\btimeout of \d|\bexceeded (the )?timeout\b|\btimeout exceeded\b|\bETIMEDOUT\b/i
+ *  "exceeded timeout", pytest-timeout's "Timeout >10.0s"). */
+export const TIMEOUT_RE = /\btimed out\b|\btimeout of \d|\bexceeded (the )?timeout\b|\btimeout exceeded\b|\bETIMEDOUT\b|\bTimeout >\d/i
+/** a line that reports a test that passed (its name may say "timed out") */
+const PASSED_RE = /^\s*(✓|✔|√|PASS\b|ok \d|\[ *OK *\])|\bPASSED\b/
+
+/** The first line of `text` with a timeout that is not a passing test's name, trimmed; or null. */
+export function timeoutLine(text: string): string | null {
+  for (const l of text.split('\n')) if (TIMEOUT_RE.test(l) && !PASSED_RE.test(l)) return l.trim().slice(0, 300)
+  return null
+}
 
 export type StealCfg = { stealSlowPct: number; stealClearPct: number; stealAgeMin: number; stealMinTicks: number }
 
 export class StealTracker {
   private last = new Map<string, StealSample>()
+  /** boxes that steal itself made slow: they clear below stealClearPct (another signal's slow does not lower the bar) */
+  private slow = new Set<string>()
 
   /** Keep a sample; one with too few ticks says nothing (an idle box has no steal to show). True when kept. */
   record(box: string, s: StealSample, c: StealCfg): boolean {
@@ -48,14 +59,18 @@ export class StealTracker {
     return s && now - s.t <= c.stealAgeMin * 60_000 ? s : null
   }
 
-  /** At or above stealSlowPct (stealClearPct when the box is already slow). */
-  high(box: string, now: number, c: StealCfg, wasSlow: boolean): boolean {
+  /** At or above stealSlowPct, or at or above stealClearPct once steal made the box slow. */
+  high(box: string, now: number, c: StealCfg): boolean {
     const s = this.latest(box, now, c)
-    return !!s && s.pct >= (wasSlow ? c.stealClearPct : c.stealSlowPct)
+    const h = !!s && s.pct >= (this.slow.has(box) ? c.stealClearPct : c.stealSlowPct)
+    if (h) this.slow.add(box)
+    else this.slow.delete(box)
+    return h
   }
 
   /** forget boxes that are gone */
   keep(alive: Set<string>) {
     for (const b of this.last.keys()) if (!alive.has(b)) this.last.delete(b)
+    for (const b of this.slow) if (!alive.has(b)) this.slow.delete(b)
   }
 }

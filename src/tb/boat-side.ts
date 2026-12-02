@@ -29,7 +29,7 @@ import { LogSummer } from './logsum.ts'
 import { pruneSeeds, readRunLog, tidyRuns } from './housekeep.ts'
 import { OutagePause } from './outage.ts'
 import { BoatAuth, isUnauthorized } from './boat-auth.ts'
-import { StealTracker, parseStealLine, TIMEOUT_RE } from './steal.ts'
+import { StealTracker, parseStealLine, timeoutLine as findTimeout } from './steal.ts'
 import { BoxFlags, boxScores, type BoxScore, type Drain } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 
@@ -1508,6 +1508,9 @@ export class BoatRuns implements BoatSide, Runs {
         let ioLine: string | null = null
         // a timeout in this attempt's output (steal.ts: with high steal on the box, a box fault)
         let timeoutLine: string | null = null
+        // this attempt's last output: its steal line (s.log also holds earlier attempts, on other boxes too)
+        let own = ''
+        let partial = ''
         let carry = ''
         try {
           code = (
@@ -1522,15 +1525,20 @@ export class BoatRuns implements BoatSide, Runs {
                   s.sum.feed(d)
                 } catch {}
                 s.log = (s.log + d).slice(-LOG_TAIL)
+                own = (own + d).slice(-4000)
                 this.emit(run, { t: 'log', shard: name, data: d })
-                if (!ioLine || !timeoutLine) {
+                if (!ioLine) {
                   const t = carry + d
-                  const lineAt = (i: number) => t.slice(t.lastIndexOf('\n', i) + 1, (t.indexOf('\n', i) + 1 || t.length + 1) - 1).trim().slice(0, 300)
-                  const m = ioLine ? null : IO_FAULT_RE.exec(t)
-                  if (m) ioLine = lineAt(m.index)
-                  const tm = timeoutLine ? null : TIMEOUT_RE.exec(t)
-                  if (tm) timeoutLine = lineAt(tm.index)
+                  const m = IO_FAULT_RE.exec(t)
+                  if (m) ioLine = t.slice(t.lastIndexOf('\n', m.index) + 1, (t.indexOf('\n', m.index) + 1 || t.length + 1) - 1).trim().slice(0, 300)
                   carry = t.slice(-200)
+                }
+                if (!timeoutLine) {
+                  // whole lines only: a line split across chunks is checked once it ends
+                  const buf = partial + d
+                  const end = buf.lastIndexOf('\n')
+                  if (end >= 0) timeoutLine = findTimeout(buf.slice(0, end))
+                  partial = buf.slice(end + 1).slice(-1000)
                 }
               },
             })
@@ -1571,7 +1579,8 @@ export class BoatRuns implements BoatSide, Runs {
         // CPU steal over this shard (the wrapper's line, #13): a high one makes the box slow; with a timeout in a failed
         // shard's output it is the likely cause, so a box fault
         const sc = this.d.cfg.boat.speed
-        const st = parseStealLine(s.log.slice(-4000))
+        timeoutLine ??= findTimeout(partial)
+        const st = parseStealLine(own)
         const stealKept = !!st && sc.mode !== 'off' && this.steal.record(s.box, { pct: st.pct, ticks: st.ticks, t: this.d.now(), src: 'shard' }, sc)
         const stealHigh = stealKept && st!.pct >= sc.stealSlowPct
         if (stealHigh && this.flags.slowSince(s.box) == null) this.d.log(`box ${s.box}: CPU steal ${st!.pct}% over ${name} of run ${run.id} (the VM's host took that share of the CPU time the box wanted)`)
@@ -1779,10 +1788,9 @@ export class BoatRuns implements BoatSide, Runs {
   private slowJudge(name: string): { slow: boolean; runSlow: boolean; probeSlow: boolean; stealSlow: boolean } {
     const c = this.d.cfg.boat.speed
     if (c.mode === 'off') return { slow: false, runSlow: false, probeSlow: false, stealSlow: false }
-    const wasSlow = this.flags.slowSince(name) != null
     // high CPU steal (#13): measured directly, so it needs no peers and no second sample
-    const stealSlow = this.steal.high(name, this.d.now(), c, wasSlow)
-    const thr = wasSlow ? c.clearAt : c.slowAt
+    const stealSlow = this.steal.high(name, this.d.now(), c)
+    const thr = this.flags.slowSince(name) != null ? c.clearAt : c.slowAt
     const run = this.scores.get(name)
     const pr = this.probeScores.get(name)
     const runSlow = !!run && run.score >= thr
