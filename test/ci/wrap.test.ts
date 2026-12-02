@@ -145,7 +145,7 @@ test('without CIB_NOFSYNC, or with no eatmydata and no sudo, the script runs as 
   const off = spawnSync('bash', [join(d, 'cib-wrap.sh'), 'sha1'], { encoding: 'utf8', env: { ...process.env, PATH: `${withEmd}:${process.env.PATH}`, CIB_NOFSYNC: '0' } })
   assert.equal(off.status, 0)
   assert.match(off.stdout, /emd=0 args=sha1/)
-  assert.doesNotMatch(off.stdout, /cib-wrap:/)
+  assert.doesNotMatch(off.stdout, /cib-wrap: (?!cpu steal)/)
   const home2 = tmp()
   const noEmd = fakeBin(home2, { sudo: 'exit 1' })
   // a PATH with the wrapper's tools but no eatmydata (this machine may have one in /usr/bin)
@@ -273,4 +273,15 @@ test('stale tree: files the run wrote or deleted, a checkout at another sha, and
   const { CIB_REPO: _, ...noRepo } = env
   r = spawnSync('bash', [join(d, 'cib-wrap.sh'), b], { encoding: 'utf8', env: noRepo })
   assert.equal(r.status, 5, r.stdout)
+})
+
+test('CPU steal (#13): after the script, one line gives the box\'s steal over the run, parsed by test-broker', async () => {
+  const { parseStealLine } = await import('../../src/tb/steal.ts')
+  // some busy work, so the line has ticks to report
+  const d = slot(tmp(), 0, 'head -c 50M /dev/zero | sha256sum >/dev/null; echo done; exit 3\n')
+  const r = spawnSync('bash', [join(d, 'cib-wrap.sh'), 'sha1'], { encoding: 'utf8' })
+  assert.equal(r.status, 3, 'the script\'s code passes through')
+  assert.match(r.stdout, /done\ncib-wrap: cpu steal \d+\.\d% of the CPU time the box wanted over \d+s \(steal \d+ of \d+ ticks\)\n/)
+  const s = parseStealLine(r.stdout)
+  assert.ok(s && s.pct >= 0 && s.pct <= 100 && s.ticks > 0, JSON.stringify(s))
 })
