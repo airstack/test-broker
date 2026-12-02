@@ -28,6 +28,7 @@ import { Activity, EARLY_STOP_REASON, RECENT_MS, p90, pastTarget, startsGuard, u
 import { LogSummer } from './logsum.ts'
 import { pruneSeeds, readRunLog, tidyRuns } from './housekeep.ts'
 import { OutagePause } from './outage.ts'
+import { BoatAuth, isUnauthorized } from './boat-auth.ts'
 import { BoxFlags, boxScores, type BoxScore, type Drain } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 
@@ -275,6 +276,8 @@ export class BoatRuns implements BoatSide, Runs {
   private pending = new Set<Promise<unknown>>()
   /** box starts failing on several boxes: skip Boat for a while (outage.ts) */
   readonly outage: OutagePause
+  /** Boat's sign-in on this host: a 401 on any call marks it signed out (boat-auth.ts, #14) */
+  readonly auth: BoatAuth
   /** drains and slow clocks, in <state>/box-flags.json */
   readonly flags: BoxFlags
   /** box name → its speed score, from runs.db (refreshSpeed) */
@@ -290,10 +293,12 @@ export class BoatRuns implements BoatSide, Runs {
   constructor(d: BoatDeps) {
     this.d = { now: Date.now, baseOf: defaultBase, wrapScript: WRAP_SCRIPT_PATH, isPrivate: ghIsPrivate, extraUrl: (r) => `https://github.com/${r}.git`, usage: null, ...d }
     this.outage = new OutagePause(() => this.d.cfg.boat, this.d.now, d.log)
+    this.auth = new BoatAuth(this.d.now, d.log)
+    this.d.boat = this.auth.wrap(d.boat)
     const db = new BoxesDb(join(d.stateDir, 'boxes.db'))
     const pc = poolConfig(d.cfg)
     this.pool = new BoatPool({
-      db, boat: d.boat, cfg: pc.cfg, resource: pc.resource, now: this.d.now, log: d.log, legacyEnv: () => null, track: (p) => this.track(p),
+      db, boat: this.d.boat, cfg: pc.cfg, resource: pc.resource, now: this.d.now, log: d.log, legacyEnv: () => null, track: (p) => this.track(p),
       onState: (b) => {
         // a box leaving idle (placed, stopped, quarantined, deleted) stops its probe at once
         if (b.state !== 'idle') this.probing.get(b.name)?.abort()
@@ -352,15 +357,21 @@ export class BoatRuns implements BoatSide, Runs {
       this.slowAsk(o, t0, `gate ${Date.now() - t0}ms`)
       return { why }
     }
+    // signed out: no Boat call works, and the caller is told why (not to sign in itself)
+    const signedOut = await this.auth.check(this.d.boat)
+    if (signedOut) return { why: signedOut }
     const paused = this.outage.check()
     if (paused) return { why: paused }
     const t1 = Date.now()
     let t2 = t1
     try {
-      return await this.serial(() => {
+      const t = await this.serial(() => {
         t2 = Date.now()
         return this.reserve(o)
       })
+      // a 401 during the pool check: say that, not the raw error (which tells the caller to run `boat login`)
+      const now = 'why' in t ? this.auth.why() : null
+      return now ? { why: now } : t
     } finally {
       this.slowAsk(o, t0, `gate ${t1 - t0}ms, queue ${t2 - t1}ms, reserve ${Date.now() - t2}ms`)
     }
@@ -680,6 +691,9 @@ export class BoatRuns implements BoatSide, Runs {
   async peek(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }): Promise<BoatPeek | { why: string }> {
     const why = await this.gate(o.repo)
     if (why) return { why }
+    // read only: a peek makes no Boat call, so it reports the sign-in as the last call found it
+    const signedOut = this.auth.why()
+    if (signedOut) return { why: signedOut }
     // read only: a peek never ends the pause (check() would, once it ran out)
     const out = this.outage.view()
     if (out.paused) return { why: `Boat paused until ${new Date(out.until!).toISOString().slice(11, 16)} UTC: box starts kept failing (last: ${out.last})` }
@@ -2071,6 +2085,7 @@ export class BoatRuns implements BoatSide, Runs {
       packing: this.d.cfg.boat.packing,
       starts: this.pool.lastStarts,
       outage: this.outage.view(),
+      auth: this.auth.view(),
     }
   }
 
@@ -2129,13 +2144,19 @@ export class BoatRuns implements BoatSide, Runs {
 export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: string) => void, usage: RunsDb | null = null): Promise<{ side: BoatSide; runs: Runs; stop: () => Promise<void> } | null> {
   if (cfg.boat.maxBoxes === 0) return null
   const boat = new CliBoat(cfg.boatBin)
+  let signedOut: unknown = null
   try {
     await boat.starts()
   } catch (e) {
-    log(`boat off: ${(e as Error).message}`)
-    return null
+    // signed out: Boat is set up, the operator signs in again (asks say so meanwhile; #14)
+    if (!isUnauthorized(e)) {
+      log(`boat off: ${(e as Error).message}`)
+      return null
+    }
+    signedOut = e
   }
   const r = new BoatRuns({ cfg, stateDir, boat, log, usage })
+  if (signedOut) r.auth.failed(signedOut)
   const stopTimers = r.startTimers()
   return { side: r, runs: r, stop: async () => (stopTimers(), await r.stop()) }
 }

@@ -1716,3 +1716,46 @@ test('box fault: an infra exit code runs the shard again on another box; I/O tex
   assert.doesNotMatch(pr.receipt, /box fault/)
   assert.equal(p.runs.pool.boxes()[0].infraFails, 0)
 })
+
+test('signed out (#14): a 401 names Boat signed out in asks and peeks, never tells the agent to sign in; signing in again clears it', async () => {
+  let now = Date.parse('2026-12-02T17:52:00Z')
+  const t = setup({ now: () => now })
+  idleBoxes(t, 2)
+  await t.runs.pool.reconcile()
+  const cfg = parseRepoConfig(JSON.parse(readFileSync(join(t.work, '.test-broker.json'), 'utf8')), t.work)
+  const peek = () => t.runs.peek({ repo: 'me/app', cfg, suite: cfg.suites.all, args: [] })
+  // a first run checks the pool; then the session ends
+  const one = await t.ask()
+  assert.ok('run' in one, JSON.stringify(one))
+  await until(() => t.runs.status().runs.every((r) => r.done), 'the run to end')
+  await t.runs.idle()
+  t.boat.signedOut = true
+  await assert.rejects(t.runs.pool.reconcile())
+  const signedOut = /^Boat signed out on this host since 17:52 UTC \(401\): the operator must run `boat login`; agents: do not run it.*reason: boat-auth/
+  // the peek reads no Boat, but knows the last call got a 401 (before #14 it reported the cached pool as usable)
+  const p = await peek()
+  assert.ok('why' in p && signedOut.test(p.why), JSON.stringify(p))
+  const a = await t.ask()
+  assert.ok('why' in a && signedOut.test(a.why), JSON.stringify(a))
+  assert.equal(t.runs.status().auth.signedOut, true)
+  // within 30 s an ask makes no Boat call; after, one quick call looks again
+  const n = t.boat.calls.length
+  now += 10_000
+  await t.ask()
+  assert.equal(t.boat.calls.length, n, 'no Boat call within 30 s')
+  t.boat.signedOut = false
+  now += 30_000
+  const b = await t.ask()
+  assert.ok('run' in b, JSON.stringify(b))
+  assert.equal(t.runs.status().auth.signedOut, false)
+  assert.ok(t.logs.some((l) => /signed in again/.test(l)))
+  await until(() => t.runs.status().runs.every((r) => r.done), 'the run to end')
+  await t.runs.idle()
+})
+
+test('signed out (#14): a 401 first seen in the pool check gives the signed-out reason, not the raw error', async () => {
+  const t = setup()
+  t.boat.signedOut = true
+  const a = await t.ask()
+  assert.ok('why' in a && /^Boat signed out on this host/.test(a.why) && !/run `boat login`"/.test(a.why), JSON.stringify(a))
+})
