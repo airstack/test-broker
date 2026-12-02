@@ -2,7 +2,7 @@
 // state change goes through setState(), which writes the DB synchronously before any await, so two scheduler steps
 // can never both pick a box and pending starts are always counted.
 import { randomBytes } from 'node:crypto'
-import { RUNNING_STATES, type Boat, type Box, type Starts } from './boat.ts'
+import { RUNNING_STATES, isUnauthorized, type Boat, type Box, type Starts } from './boat.ts'
 import { TRANSITIONAL, type BoxRow, type BoxState, type BoxStore } from './boxes-db.ts'
 
 export const SIZES = ['small', 'default', 'large', 'xlarge']
@@ -406,7 +406,8 @@ export class BoatPool {
         this.setState(name, 'stopped', { reason: `resume failed: ${(e as Error).message}` })
         // a box Boat cannot resume counts as an infra failure: infraFailLimit in a row → quarantined, so the next shard
         // gets another box (a 500 fails in seconds: without this the same box was picked again and again)
-        this.charge(name, `resume failed: ${(e as Error).message.split('\n')[0].slice(0, 200)}`)
+        // a 401 (signed out on this host) is not the box's fault
+        if (!isUnauthorized(e)) this.charge(name, `resume failed: ${(e as Error).message.split('\n')[0].slice(0, 200)}`)
         throw e
       }
       await this.waitHydrated(name, b.boatId!)

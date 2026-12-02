@@ -1472,7 +1472,7 @@ export class BoatRuns implements BoatSide, Runs {
         if (sig.aborted) return result(null, s.why ?? 'cancelled')
         // a seed that could not be built here is this machine's fault, not the box's
         if (e instanceof LocalSeedError) return result(null, `seed bundle failed: ${e.message}`)
-        this.pool.charge(s.box, `upload failed: ${(e as Error).message}`)
+        if (!isUnauthorized(e)) this.pool.charge(s.box, `upload failed: ${(e as Error).message}`)
         return this.startFailed(run, s, `upload to ${s.box} failed: ${(e as Error).message}`, result)
       }
       if (sig.aborted) return result(null, s.why ?? 'cancelled')
@@ -1703,9 +1703,11 @@ export class BoatRuns implements BoatSide, Runs {
    * before, it ended as a failure (exit 1) and the caller saw failing tests. It counts toward the outage pause.
    */
   private startFailed(run: Run, s: ShardRun, why: string, result: (code: number | null, reason?: string) => ShardResult): ShardResult {
+    // signed out (a 401): not an outage, and the caller gets the signed-out reason, not the raw error (#14)
+    if (isUnauthorized(why)) why = this.auth.why() ?? why
     // a box start can't be interrupted: one that fails after the run was stopped (another shard's start failed first)
     // still failed, so it counts toward the outage pause
-    this.outage.failed(s.box, why)
+    else this.outage.failed(s.box, why)
     if (s.ac.signal.aborted) return result(null, s.why ?? 'cancelled')
     run.notStart?.(why)
     return result(null, why)

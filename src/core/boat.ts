@@ -91,6 +91,12 @@ const keep = (out: string, s: string) => {
 }
 const tail = (s: string) => (s.length > KEEP_OUT ? s.slice(-KEEP_OUT) : s)
 
+/** A 401 from the boat CLI (its JSON error: "code":"unauthorized" or "status":401): the session on this host ended. */
+export function isUnauthorized(e: unknown): boolean {
+  const m = e instanceof Error ? e.message : String(e)
+  return /"code"\s*:\s*"unauthorized"|"status"\s*:\s*401\b/.test(m)
+}
+
 /** Boat's CLI colours its messages; reasons and receipts want plain text. */
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
 
