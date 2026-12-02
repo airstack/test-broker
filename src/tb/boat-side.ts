@@ -29,6 +29,7 @@ import { LogSummer } from './logsum.ts'
 import { pruneSeeds, readRunLog, tidyRuns } from './housekeep.ts'
 import { OutagePause } from './outage.ts'
 import { BoatAuth, isUnauthorized } from './boat-auth.ts'
+import { StealTracker, parseStealLine, TIMEOUT_RE } from './steal.ts'
 import { BoxFlags, boxScores, type BoxScore, type Drain } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 
@@ -284,6 +285,8 @@ export class BoatRuns implements BoatSide, Runs {
   private scores = new Map<string, BoxScore>()
   /** box name → its probe score, from runs.db's box_probes (refreshSpeed) */
   private probeScores = new Map<string, ProbeScore>()
+  /** box name → its newest CPU steal sample, from shards and probes (steal.ts, #13) */
+  readonly steal = new StealTracker()
   /** the probes running now: box → its abort */
   private probing = new Map<string, AbortController>()
   /** box → when it was last probed, and when it last started (a resume or a create): a start earns a new probe */
@@ -1503,6 +1506,8 @@ export class BoatRuns implements BoatSide, Runs {
         let code: number | null
         // an I/O fault in this attempt's output (the line it was on); a 200-char carry joins a phrase split across chunks
         let ioLine: string | null = null
+        // a timeout in this attempt's output (steal.ts: with high steal on the box, a box fault)
+        let timeoutLine: string | null = null
         let carry = ''
         try {
           code = (
@@ -1518,10 +1523,13 @@ export class BoatRuns implements BoatSide, Runs {
                 } catch {}
                 s.log = (s.log + d).slice(-LOG_TAIL)
                 this.emit(run, { t: 'log', shard: name, data: d })
-                if (!ioLine) {
+                if (!ioLine || !timeoutLine) {
                   const t = carry + d
-                  const m = IO_FAULT_RE.exec(t)
-                  if (m) ioLine = t.slice(t.lastIndexOf('\n', m.index) + 1, (t.indexOf('\n', m.index) + 1 || t.length + 1) - 1).trim().slice(0, 300)
+                  const lineAt = (i: number) => t.slice(t.lastIndexOf('\n', i) + 1, (t.indexOf('\n', i) + 1 || t.length + 1) - 1).trim().slice(0, 300)
+                  const m = ioLine ? null : IO_FAULT_RE.exec(t)
+                  if (m) ioLine = lineAt(m.index)
+                  const tm = timeoutLine ? null : TIMEOUT_RE.exec(t)
+                  if (tm) timeoutLine = lineAt(tm.index)
                   carry = t.slice(-200)
                 }
               },
@@ -1560,6 +1568,14 @@ export class BoatRuns implements BoatSide, Runs {
         const staleTree = code === STALE_TREE_EXIT
         const boxFailed = code !== 0 && !staleTree && infra.includes(code)
         const ioFault = code !== 0 && !boxFailed && !staleTree ? ioLine : null
+        // CPU steal over this shard (the wrapper's line, #13): a high one makes the box slow; with a timeout in a failed
+        // shard's output it is the likely cause, so a box fault
+        const sc = this.d.cfg.boat.speed
+        const st = parseStealLine(s.log.slice(-4000))
+        const stealKept = !!st && sc.mode !== 'off' && this.steal.record(s.box, { pct: st.pct, ticks: st.ticks, t: this.d.now(), src: 'shard' }, sc)
+        const stealHigh = stealKept && st!.pct >= sc.stealSlowPct
+        if (stealHigh && this.flags.slowSince(s.box) == null) this.d.log(`box ${s.box}: CPU steal ${st!.pct}% over ${name} of run ${run.id} (the VM's host took that share of the CPU time the box wanted)`)
+        const stealFault = code !== 0 && !boxFailed && !staleTree && !ioFault && stealHigh && timeoutLine ? `box under CPU steal: ${st!.pct}% over the shard, and a timeout in its output (${timeoutLine})` : null
         if (staleTree) {
           this.pool.charge(s.box, 'box tree mismatch (exit 98): stale files in the checkout')
           s.boxFault = 'box tree mismatch: the checkout held files of an earlier run (exit 98)'
@@ -1569,7 +1585,7 @@ export class BoatRuns implements BoatSide, Runs {
         }
         // a run that got through the remote script's setup (pass or test failure) clears the box's failures, only when
         // no other shard shares it (theirs may be failing there)
-        if (!boxFailed && !ioFault && !staleTree && (!this.d.cfg.boat.packing || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
+        if (!boxFailed && !ioFault && !staleTree && !stealFault && (!this.d.cfg.boat.packing || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
         if (boxFailed) {
           this.pool.charge(s.box, `exit ${code} (an infra code of ${o.repo})`)
           s.boxFault = `exit ${code}, an infra code of ${o.repo}`
@@ -1582,6 +1598,13 @@ export class BoatRuns implements BoatSide, Runs {
           s.boxFault = `I/O fault: ${ioFault}`
           s.log += `\ntest-broker: an I/O fault on box ${s.box} (${ioFault}): the box failed, not the code under test\n`
           this.emit(run, { t: 'log', shard: name, data: `test-broker: an I/O fault on box ${s.box} (${ioFault}): the box failed, not the code under test\n` })
+        }
+        if (stealFault) {
+          this.pool.charge(s.box, `CPU steal ${st!.pct}% and a timeout`)
+          s.boxFault = stealFault
+          const say = `test-broker: ${stealFault} on box ${s.box}: likely the box, not the code under test\n`
+          s.log += `\n${say}`
+          this.emit(run, { t: 'log', shard: name, data: say })
         }
         if (code !== 0 && !s.boxFault) await this.fetchArtifacts(run, s, id, o.cfg)
         return result(code)
@@ -1753,17 +1776,20 @@ export class BoatRuns implements BoatSide, Runs {
    * work, 2 probes or more to call a box slow). Either can make a box slow; the newer one wins when they disagree, so a
    * fresh normal probe clears a box judged on old shards, and fresh normal shards clear a stale slow probe.
    */
-  private slowJudge(name: string): { slow: boolean; runSlow: boolean; probeSlow: boolean } {
+  private slowJudge(name: string): { slow: boolean; runSlow: boolean; probeSlow: boolean; stealSlow: boolean } {
     const c = this.d.cfg.boat.speed
-    if (c.mode === 'off') return { slow: false, runSlow: false, probeSlow: false }
-    const thr = this.flags.slowSince(name) != null ? c.clearAt : c.slowAt
+    if (c.mode === 'off') return { slow: false, runSlow: false, probeSlow: false, stealSlow: false }
+    const wasSlow = this.flags.slowSince(name) != null
+    // high CPU steal (#13): measured directly, so it needs no peers and no second sample
+    const stealSlow = this.steal.high(name, this.d.now(), c, wasSlow)
+    const thr = wasSlow ? c.clearAt : c.slowAt
     const run = this.scores.get(name)
     const pr = this.probeScores.get(name)
     const runSlow = !!run && run.score >= thr
     const probeSlow = !!pr && pr.probes >= 2 && pr.score >= thr
     const probeClears = !!pr && pr.score < thr && pr.last > (run?.last ?? 0)
     const runClears = !!run && run.score < thr && run.last > (pr?.last ?? 0)
-    return { slow: (runSlow && !probeClears) || (probeSlow && !runClears), runSlow, probeSlow }
+    return { slow: (runSlow && !probeClears) || (probeSlow && !runClears) || stealSlow, runSlow, probeSlow, stealSlow }
   }
 
   /** the pool's filter for a suite: no drained box, and no slow box for an avoidSlow suite */
@@ -1811,7 +1837,8 @@ export class BoatRuns implements BoatSide, Runs {
       const j = this.slowJudge(b.name)
       const slow = j.slow
       const was = this.flags.slowSince(b.name)
-      const said = `runs ${sc ? `${sc.score}x over ${sc.samples} shards` : '-'}, probes ${ps ? `${ps.score}x over ${ps.probes}` : '-'}`
+      const st = this.steal.latest(b.name, now, c)
+      const said = `runs ${sc ? `${sc.score}x over ${sc.samples} shards` : '-'}, probes ${ps ? `${ps.score}x over ${ps.probes}` : '-'}, steal ${st ? `${st.pct}% (${st.src})` : '-'}`
       if (slow && was == null) {
         this.flags.setSlow(b.name, now)
         this.d.log(`box ${b.name}: slow (${said}); placement takes it last`)
@@ -1822,7 +1849,7 @@ export class BoatRuns implements BoatSide, Runs {
       const since = this.flags.slowSince(b.name)
       if (c.mode !== 'retire' || !slow || since == null || this.flags.drain(b.name) || now - since < c.retireAfterMin * 60_000) continue
       // judged on evidence from after it turned slow (a shard it ran, or a probe), not only on what made it slow
-      const fresh = (j.runSlow && !!sc && sc.last > since) || (j.probeSlow && !!ps && ps.last > since)
+      const fresh = (j.runSlow && !!sc && sc.last > since) || (j.probeSlow && !!ps && ps.last > since) || (j.stealSlow && !!st && st.t > since)
       if (!fresh) continue
       if (this.flags.retiredSince(now - 86_400_000) >= c.maxRetirePerDay) continue
       const reason = `slow (${said}) for ${Math.round((now - since) / 60_000)} min`
@@ -1830,6 +1857,7 @@ export class BoatRuns implements BoatSide, Runs {
       this.d.log(`box ${b.name}: drained (${reason}); it is deleted once free`)
     }
     this.flags.prune(alive, now)
+    this.steal.keep(alive)
     this.dropDrained()
   }
 
@@ -1886,6 +1914,7 @@ export class BoatRuns implements BoatSide, Runs {
         score: sc?.score ?? null, samples: sc?.samples ?? 0, slow: this.isSlow(b.name),
         probe: this.probeScores.get(b.name) ?? null, probedMin: this.probedAt.has(b.name) ? Math.round((now - this.probedAt.get(b.name)!) / 60_000) : null, probing: this.probing.has(b.name),
         slowMin: since != null ? Math.round((now - since) / 60_000) : null, drain: this.flags.drain(b.name), infraFails: b.infraFails,
+        steal: ((st) => (st ? { pct: st.pct, src: st.src, min: Math.round((now - st.t) / 60_000) } : null))(this.steal.latest(b.name, now, c)),
       }
     })
     boxes.sort((x, y) => Math.max(y.score ?? 0, y.probe?.score ?? 0) - Math.max(x.score ?? 0, x.probe?.score ?? 0) || x.name.localeCompare(y.name))
@@ -1947,6 +1976,8 @@ export class BoatRuns implements BoatSide, Runs {
       this.record(() => this.d.usage!.boxProbe({ t: t0, box: name, size: b.size, secs, cpu1: res.cpu1, cpuN: res.cpuN, write: res.write, read: res.read, repoSecs: res.repoSecs, repoMb: res.repoMb, freeGb: res.freeGb, memMb: res.memMb, ioSome: res.ioSome, load1: res.load1, ok: !faults.length, faults }))
       this.d.log(`box ${name}: probe ${faults.length ? `FAULT (${faults.join('; ')})` : 'ok'} in ${secs}s: cpu ${res.cpu1}s/${res.cpuN}s, disk ${res.write}s/${res.read}s${res.repoMb != null ? `, repo ${res.repoMb} MB in ${res.repoSecs}s` : ''}, ${res.freeGb} GB free`)
       if (faults.length) this.pool.charge(name, `probe: ${faults.join('; ')}`.slice(0, 400))
+      if (res.steal != null && res.stealTicks != null && this.steal.record(name, { pct: res.steal, ticks: res.stealTicks, t: this.d.now(), src: 'probe' }, c) && res.steal >= c.stealSlowPct)
+        this.d.log(`box ${name}: probe saw CPU steal ${res.steal}% (the VM's host took that share of the CPU time the box wanted)`)
       this.refreshSpeed()
       return { box: name, aborted: false, result: res, faults, secs }
     } finally {

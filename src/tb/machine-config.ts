@@ -229,6 +229,7 @@ function parseSpeed(v: unknown, where: string): SpeedConfig {
   const lim: Record<Exclude<keyof SpeedConfig, 'mode'>, [number, number]> = {
     slowAt: [1.05, 10], clearAt: [1, 10], minSamples: [3, 1000], window: [3, 1000], ageHours: [1, 24 * 14], nearHours: [0.5, 24 * 7], minSecs: [0, 3600], retireAfterMin: [5, 24 * 60 * 7], maxRetirePerDay: [0, 100],
     probeEveryMin: [0, 24 * 60], probeIdleSec: [0, 3600], probeCpuMb: [1, 8192], probeDiskMb: [1, 4096], probeTimeoutSec: [10, 600], probeMinFreeGb: [0, 1000],
+    stealSlowPct: [1, 100], stealClearPct: [0, 100], stealAgeMin: [5, 24 * 60], stealMinTicks: [0, 10_000_000],
   }
   for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
     if (k === 'mode') {
@@ -242,6 +243,8 @@ function parseSpeed(v: unknown, where: string): SpeedConfig {
   }
   if ((v as Record<string, unknown>).clearAt === undefined) c.clearAt = Math.min(c.clearAt, c.slowAt)
   else if (c.clearAt > c.slowAt) throw new MachineConfigError(`${where}.clearAt: must not be more than slowAt (${c.slowAt})`)
+  if ((v as Record<string, unknown>).stealClearPct === undefined) c.stealClearPct = Math.min(c.stealClearPct, c.stealSlowPct)
+  else if (c.stealClearPct > c.stealSlowPct) throw new MachineConfigError(`${where}.stealClearPct: must not be more than stealSlowPct (${c.stealSlowPct})`)
   if (c.minSamples > c.window) throw new MachineConfigError(`${where}.minSamples: must not be more than window (${c.window})`)
   return c
 }

@@ -1759,3 +1759,80 @@ test('signed out (#14): a 401 first seen in the pool check gives the signed-out 
   const a = await t.ask()
   assert.ok('why' in a && /^Boat signed out on this host/.test(a.why) && !/run `boat login`"/.test(a.why), JSON.stringify(a))
 })
+
+// ---- CPU steal (#13)
+
+const stealLine = (pct: number) => `cib-wrap: cpu steal ${pct.toFixed(1)}% of the CPU time the box wanted over 40s (steal ${Math.round(pct * 40)} of 4000 ticks)\n`
+/** each shard run on a box prints what `out(box)` gives and exits with its code (the box's first run, then the rest) */
+const fakeShards = (t: ReturnType<typeof setup>, out: (id: string, n: number) => { text: string; code: number }) => {
+  const seen = new Map<string, number>()
+  t.boat.onCommand = (id, cmd, o) => {
+    if (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill')) return undefined
+    const n = (seen.get(id) ?? 0) + 1
+    seen.set(id, n)
+    const r = out(id, n)
+    o.onData?.(r.text)
+    return r.code
+  }
+}
+
+test('steal: a shard that failed with a timeout under high CPU steal is a box fault: charged, slow, run again on another box', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  // the first box a shard runs on is under steal
+  let hot: string | null = null
+  fakeShards(t, (id) => ((hot ??= id) === id ? { text: `FAIL a.test.ts > beforeAll\nError: Hook timed out in 10000ms.\n${stealLine(32)}`, code: 1 } : { text: `passed\n${stealLine(2)}`, code: 0 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`after a box fault on ${first}: box under CPU steal: 32% over the shard, and a timeout in its output \\(Error: Hook timed out in 10000ms\\.\\)`))
+  assert.match(r.out, /test-broker: box under CPU steal: 32% .*likely the box, not the code under test/)
+  assert.equal(t.runs.pool.boxes().find((b) => b.name === first)!.infraFails, 1)
+  assert.equal(t.runs.isSlow(first), true, 'high steal makes the box slow')
+  const v = t.runs.boxesView().boxes.find((b) => b.name === first)!
+  assert.deepEqual(v.steal && [v.steal.pct, v.steal.src], [32, 'shard'])
+})
+
+test('steal: no timeout, or a timeout with low steal, is the tests\' failure (no rerun); high steal still makes the box slow', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  fakeShards(t, () => ({ text: `expected 1 to be 2\n${stealLine(40)}`, code: 1 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 1)
+  assert.doesNotMatch(r.receipt, /box fault|CPU steal/)
+  const used = t.runs.pool.boxes().find((b) => t.runs.isSlow(b.name))
+  assert.ok(used, 'the box with high steal is slow')
+  // low steal: a timeout alone is not the box
+  const t2 = faultSetup(['x'])
+  largeBox(t2)
+  largeBox(t2)
+  await t2.runs.pool.reconcile()
+  fakeShards(t2, () => ({ text: `Error: Hook timed out in 10000ms.\n${stealLine(3)}`, code: 1 }))
+  const a2 = await t2.ask()
+  assert.ok('run' in a2, JSON.stringify(a2))
+  const r2 = await runToEnd(t2, a2.run)
+  assert.equal(r2.code, 1)
+  assert.doesNotMatch(r2.receipt, /box fault/)
+  assert.ok(t2.runs.pool.boxes().every((b) => !t2.runs.isSlow(b.name)))
+})
+
+test('steal: speed.mode off ignores steal', async () => {
+  const t = faultSetup(['x'], (c) => { c.boat.speed.mode = 'off' })
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  fakeShards(t, () => ({ text: `Error: Hook timed out in 10000ms.\n${stealLine(50)}`, code: 1 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 1)
+  assert.doesNotMatch(r.receipt, /box fault/)
+})

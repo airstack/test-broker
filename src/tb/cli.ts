@@ -436,16 +436,16 @@ async function cmdReset(argv: string[]): Promise<number> {
 }
 
 type BoxesView = {
-  speed: { mode: string; slowAt: number; clearAt: number; retireAfterMin: number; maxRetirePerDay: number; minSamples: number }
+  speed: { mode: string; slowAt: number; clearAt: number; retireAfterMin: number; maxRetirePerDay: number; minSamples: number; stealSlowPct?: number }
   retiredToday: number
-  boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean }[]
+  boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null }[]
 }
 
 export function boxesText(v: BoxesView): string {
   const s = v.speed
-  const L = [`speed: mode ${s.mode}, slow at ${s.slowAt}x (${s.minSamples}+ shards), normal again below ${s.clearAt}x${s.mode === 'retire' ? `, retired after ${s.retireAfterMin} min slow if it ran again (${v.retiredToday} of ${s.maxRetirePerDay} in the last 24 h)` : ''}`]
+  const L = [`speed: mode ${s.mode}, slow at ${s.slowAt}x (${s.minSamples}+ shards), normal again below ${s.clearAt}x${s.mode === 'retire' ? `, retired after ${s.retireAfterMin} min slow if it ran again (${v.retiredToday} of ${s.maxRetirePerDay} in the last 24 h)` : ''}${s.stealSlowPct != null ? `; CPU steal at or above ${s.stealSlowPct}% is slow` : ''}`]
   const w = Math.max(4, ...v.boxes.map((b) => b.name.length))
-  L.push(`${'box'.padEnd(w)}  ${'state'.padEnd(11)}  score  shards  probe  disk  probed  note`)
+  L.push(`${'box'.padEnd(w)}  ${'state'.padEnd(11)}  score  shards  probe  disk  probed  steal  note`)
   for (const b of v.boxes) {
     const note = [
       b.slow ? `slow${b.slowMin != null ? ` for ${b.slowMin} min` : ''}` : '',
@@ -455,7 +455,8 @@ export function boxesText(v: BoxesView): string {
     ].filter(Boolean).join('; ')
     const p = b.probe
     const ago = b.probedMin != null ? `${b.probedMin}m ago` : '-'
-    L.push(`${b.name.padEnd(w)}  ${b.state.padEnd(11)}  ${(b.score != null ? b.score.toFixed(2) : '-').padStart(5)}  ${String(b.samples).padStart(6)}  ${(p ? p.score.toFixed(2) : '-').padStart(5)}  ${(p ? p.disk.toFixed(2) : '-').padStart(4)}  ${ago.padStart(6)}  ${note}`)
+    const steal = b.steal ? `${Math.round(b.steal.pct)}%` : '-'
+    L.push(`${b.name.padEnd(w)}  ${b.state.padEnd(11)}  ${(b.score != null ? b.score.toFixed(2) : '-').padStart(5)}  ${String(b.samples).padStart(6)}  ${(p ? p.score.toFixed(2) : '-').padStart(5)}  ${(p ? p.disk.toFixed(2) : '-').padStart(4)}  ${ago.padStart(6)}  ${steal.padStart(5)}  ${note}`)
   }
   return `${L.join('\n')}\n`
 }

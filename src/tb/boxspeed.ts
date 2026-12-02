@@ -41,8 +41,16 @@ export type SpeedConfig = {
   probeTimeoutSec: number
   /** a probe finding less free disk than this charges the box */
   probeMinFreeGb: number
+  /** CPU steal (steal.ts, #13): the newest steal sample at or above this % makes a box slow */
+  stealSlowPct: number
+  /** a box slow for steal is normal again only below this % (at most stealSlowPct) */
+  stealClearPct: number
+  /** a steal sample counts for this many minutes */
+  stealAgeMin: number
+  /** the fewest busy + steal ticks (1/100 s of one CPU) that make a sample: an idle box shows no steal */
+  stealMinTicks: number
 }
-export const SPEED_DEFAULTS: SpeedConfig = { mode: 'retire', slowAt: 1.4, clearAt: 1.25, minSamples: 10, window: 40, ageHours: 24, nearHours: 12, minSecs: 20, retireAfterMin: 120, maxRetirePerDay: 2, probeEveryMin: 30, probeIdleSec: 60, probeCpuMb: 2048, probeDiskMb: 256, probeTimeoutSec: 90, probeMinFreeGb: 3 }
+export const SPEED_DEFAULTS: SpeedConfig = { mode: 'retire', slowAt: 1.4, clearAt: 1.25, minSamples: 10, window: 40, ageHours: 24, nearHours: 12, minSecs: 20, retireAfterMin: 120, maxRetirePerDay: 2, probeEveryMin: 30, probeIdleSec: 60, probeCpuMb: 2048, probeDiskMb: 256, probeTimeoutSec: 90, probeMinFreeGb: 3, stealSlowPct: 15, stealClearPct: 8, stealAgeMin: 60, stealMinTicks: 300 }
 
 /** last: the start time of its newest scored shard */
 export type BoxScore = { score: number; samples: number; last: number }

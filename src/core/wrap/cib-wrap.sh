@@ -35,6 +35,10 @@
 # compiled a file from an earlier run's tree. The wrapper names the files, rewrites them from <sha> for the next run,
 # and exits 98 (whatever the script's code: a pass on a wrong tree is not a pass). test-broker treats 98 as a box
 # fault: it charges the box and runs the shard again on another box.
+# CPU steal (#13): /proc/stat is read before and after the script. The wrapper prints one line, `cib-wrap: cpu steal
+# <pct>% of the CPU time the box wanted over <secs>s (steal <ticks> of <ticks> ticks)`: the time the VM's host gave to
+# others while this box had work to run (box-wide, every slot), as a share of busy + steal. test-broker reads it: a box
+# with high steal is slow, and a shard that failed with timeouts there is a box fault.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pidf="$here/run.pid"
@@ -224,6 +228,11 @@ stale_files() {
   rm -f "$list" "$hashes"
 }
 
+# "<busy> <steal>" ticks from /proc/stat's cpu line (busy: user nice system irq softirq; guest time is inside user)
+cpu_ticks() {
+  awk '$1 == "cpu" { printf "%.0f %.0f\n", $2 + $3 + $4 + $7 + $8, $9; exit }' /proc/stat 2>/dev/null
+}
+
 # rewrite <paths…> of checkout <dir> from its HEAD: removed first, so git cannot skip them on a stat match again
 repair_files() {
   local dir="$1"
@@ -257,6 +266,8 @@ export CIB_RUN
 # the run's start, for the stale tree check: a file newer than this, the run wrote
 markf="$here/run.start"
 touch "$markf"
+ticks0=$(cpu_ticks)
+t0=$SECONDS
 # Not a process group leader (no job control in a script), so setsid execs in place: $! is the new session's leader
 # and its pid is the group id.
 # fd 7 (the slot lock) is not passed on: the run must not hold the lock
@@ -268,6 +279,14 @@ flock -u 7
 exec 7>&-
 wait "$child"
 rc=$?
+ticks1=$(cpu_ticks)
+if [ -n "$ticks0" ] && [ -n "$ticks1" ]; then
+  awk -v a="$ticks0" -v z="$ticks1" -v secs=$((SECONDS - t0)) 'BEGIN {
+    split(a, x, " "); split(z, y, " ")
+    b = y[1] - x[1]; s = y[2] - x[2]
+    if (b >= 0 && s >= 0 && b + s > 0) printf "cib-wrap: cpu steal %.1f%% of the CPU time the box wanted over %ds (steal %.0f of %.0f ticks)\n", 100 * s / (b + s), secs, s, b + s
+  }'
+fi
 # whatever the script left running in its group (a dev stack, a watcher) goes with it
 kill_group
 if [ -n "${CIB_REPO:-}" ] && [ "$rc" != 97 ]; then

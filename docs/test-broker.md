@@ -175,6 +175,19 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   free, `git` gone, a probe that fails or times out) charges the box: `infraFailLimit` (3) in a row quarantines it.
   `test-broker box probe <box>` probes an idle box now; `test-broker boxes` shows each box's probe score, disk ratio
   and last probe.
+- **CPU steal** (issue 13, `src/tb/steal.ts`): the CPU time the VM's host gives to other VMs while the box has work
+  to run. A box ran at 17-56% steal for about 1.5 h and passed both scores (they need many shards or 2 probes, and
+  peers may share the crowded host); its shards failed on `beforeAll` hook timeouts. Steal is measured directly,
+  box-wide, as steal ÷ (busy + steal) ticks of `/proc/stat`: by the wrapper over every shard (its last line:
+  `cib-wrap: cpu steal <pct>% of the CPU time the box wanted over <secs>s (steal <s> of <n> ticks)`) and by every
+  probe over its CPU work (`probe.steal`). The newest sample with `boat.speed.stealMinTicks` (300) ticks or more
+  counts for `stealAgeMin` (60) min. At `stealSlowPct` (15) or more the box is **slow** (as above: placement takes
+  it last, `avoidSlow` suites never, and `retire` may drain it), until a newer sample is below `stealClearPct` (8).
+  A shard that **failed with a timeout in its output** (`timed out`, `Timeout of <n>`, `exceeded timeout`,
+  `ETIMEDOUT`) while its own steal was at `stealSlowPct` or more is a **box fault**: the box is charged, the output
+  says `box under CPU steal: <pct>% over the shard, and a timeout in its output (<line>)`, and the shard runs again
+  on another box (the receipt names it). A failure with no timeout, or a timeout at low steal, stays the tests'.
+  `test-broker boxes` shows each box's newest steal. `speed.mode` `off` ignores steal.
 - **Drains:** `test-broker box drain <box> [--reason "<why>"]` (name, Boat id, or the last 6 characters): no new
   shards; the box is deleted once free (at once when it is free), and the pool makes a new one when it needs one.
   `test-broker box undrain <box>` undoes it while the box is still there. Drains (the operator's and retire's) are in

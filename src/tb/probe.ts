@@ -8,6 +8,8 @@ import type { BoxProbeRow } from './runs-db.ts'
 export type ProbeResult = {
   cpu1: number | null; cpuN: number | null; write: number | null; read: number | null
   repoSecs: number | null; repoMb: number | null; freeGb: number | null; memMb: number | null; ioSome: number | null; nproc: number | null; load1: number | null
+  /** CPU steal over the CPU work (steal.ts): % of busy + steal ticks, and how many ticks */
+  steal: number | null; stealTicks: number | null
   git: boolean; errors: string[]
 }
 
@@ -31,8 +33,12 @@ err() { echo "probe.error $*"; }
 n=$(nproc 2>/dev/null || echo 1)
 echo "probe.nproc $n"
 echo "probe.load1 $(cut -d' ' -f1 /proc/loadavg 2>/dev/null)"
+ticks() { awk '$1 == "cpu" { printf "%.0f %.0f", $2 + $3 + $4 + $7 + $8, $9; exit }' /proc/stat 2>/dev/null; }
+k0=$(ticks)
 t=$(now); head -c ${cpuMb}M /dev/zero | sha256sum >/dev/null; echo "probe.cpu1 $(since "$t")"
 t=$(now); for i in $(seq "$n"); do head -c ${cpuMb}M /dev/zero | sha256sum >/dev/null & done; wait; echo "probe.cpuN $(since "$t")"
+k1=$(ticks)
+[ -n "$k0" ] && [ -n "$k1" ] && awk -v a="$k0" -v z="$k1" 'BEGIN { split(a, x, " "); split(z, y, " "); b = y[1] - x[1]; s = y[2] - x[2]; if (b >= 0 && s >= 0 && b + s > 0) printf "probe.steal %.1f\nprobe.stealTicks %.0f\n", 100 * s / (b + s), b + s }'
 f="$d/disk"
 t=$(now)
 if dd if=/dev/zero of="$f" bs=1M count=${diskMb} oflag=direct conv=fsync status=none 2>"$d/dd.err" || dd if=/dev/zero of="$f" bs=1M count=${diskMb} conv=fsync status=none 2>"$d/dd.err"; then
@@ -64,7 +70,7 @@ export const probeKillCommand = () => `p=$(cat ${DIR}/pid 2>/dev/null) && kill -
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`
 
 export function parseProbe(out: string): ProbeResult {
-  const r: ProbeResult = { cpu1: null, cpuN: null, write: null, read: null, repoSecs: null, repoMb: null, freeGb: null, memMb: null, ioSome: null, nproc: null, load1: null, git: false, errors: [] }
+  const r: ProbeResult = { cpu1: null, cpuN: null, write: null, read: null, repoSecs: null, repoMb: null, freeGb: null, memMb: null, ioSome: null, nproc: null, load1: null, steal: null, stealTicks: null, git: false, errors: [] }
   for (const line of out.split('\n')) {
     const m = /^probe\.(\w+) ?(.*)$/.exec(line.trim())
     if (!m) continue
