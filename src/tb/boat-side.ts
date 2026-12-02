@@ -1508,8 +1508,8 @@ export class BoatRuns implements BoatSide, Runs {
         let ioLine: string | null = null
         // a timeout in this attempt's output (steal.ts: with high steal on the box, a box fault)
         let timeoutLine: string | null = null
-        // this attempt's last output: its steal line (s.log also holds earlier attempts, on other boxes too)
-        let own = ''
+        // this attempt's steal line, found as the output arrives (s.log also holds earlier attempts, on other boxes too)
+        let st: ReturnType<typeof parseStealLine> = null
         let partial = ''
         let carry = ''
         try {
@@ -1525,7 +1525,6 @@ export class BoatRuns implements BoatSide, Runs {
                   s.sum.feed(d)
                 } catch {}
                 s.log = (s.log + d).slice(-LOG_TAIL)
-                own = (own + d).slice(-4000)
                 this.emit(run, { t: 'log', shard: name, data: d })
                 if (!ioLine) {
                   const t = carry + d
@@ -1533,13 +1532,15 @@ export class BoatRuns implements BoatSide, Runs {
                   if (m) ioLine = t.slice(t.lastIndexOf('\n', m.index) + 1, (t.indexOf('\n', m.index) + 1 || t.length + 1) - 1).trim().slice(0, 300)
                   carry = t.slice(-200)
                 }
-                if (!timeoutLine) {
-                  // whole lines only: a line split across chunks is checked once it ends
-                  const buf = partial + d
-                  const end = buf.lastIndexOf('\n')
-                  if (end >= 0) timeoutLine = findTimeout(buf.slice(0, end))
-                  partial = buf.slice(end + 1).slice(-1000)
+                // whole lines only: a line split across chunks is checked once it ends
+                const buf = partial + d
+                const end = buf.lastIndexOf('\n')
+                if (end >= 0) {
+                  const lines = buf.slice(0, end)
+                  timeoutLine ??= findTimeout(lines)
+                  st = parseStealLine(lines) ?? st
                 }
+                partial = buf.slice(end + 1).slice(-1000)
               },
             })
           ).code
@@ -1580,7 +1581,7 @@ export class BoatRuns implements BoatSide, Runs {
         // shard's output it is the likely cause, so a box fault
         const sc = this.d.cfg.boat.speed
         timeoutLine ??= findTimeout(partial)
-        const st = parseStealLine(own)
+        st = parseStealLine(partial) ?? st
         const stealKept = !!st && sc.mode !== 'off' && this.steal.record(s.box, { pct: st.pct, ticks: st.ticks, t: this.d.now(), src: 'shard' }, sc)
         const stealHigh = stealKept && st!.pct >= sc.stealSlowPct
         if (stealHigh && this.flags.slowSince(s.box) == null) this.d.log(`box ${s.box}: CPU steal ${st!.pct}% over ${name} of run ${run.id} (the VM's host took that share of the CPU time the box wanted)`)

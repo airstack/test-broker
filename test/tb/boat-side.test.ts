@@ -1783,7 +1783,8 @@ test('steal: a shard that failed with a timeout under high CPU steal is a box fa
   await t.runs.pool.reconcile()
   // the first box a shard runs on is under steal
   let hot: string | null = null
-  fakeShards(t, (id) => ((hot ??= id) === id ? { text: `FAIL a.test.ts > beforeAll\nError: Hook timed out in 10000ms.\n${stealLine(32)}`, code: 1 } : { text: `passed\n${stealLine(2)}`, code: 0 }))
+  // long output after the steal line (a stack's shutdown logs) does not hide it
+  fakeShards(t, (id) => ((hot ??= id) === id ? { text: `FAIL a.test.ts > beforeAll\nError: Hook timed out in 10000ms.\n${stealLine(32)}${'shutting down\n'.repeat(1000)}`, code: 1 } : { text: `passed\n${stealLine(2)}`, code: 0 }))
   const a = await t.ask()
   assert.ok('run' in a, JSON.stringify(a))
   const first = t.runs.status().runs[0].shards[0].box

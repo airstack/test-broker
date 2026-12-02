@@ -22,6 +22,9 @@ test('TIMEOUT_RE: hook and test timeouts, not every use of the word', () => {
 test('timeoutLine: a passing test named for a timeout is not one; the first real one is returned', () => {
   assert.equal(timeoutLine(' ✓ retries when upstream timed out (3 ms)\nok 3 - gives up after a timed out call\ntests/a.py::test_x PASSED'), null)
   assert.equal(timeoutLine(' ✓ retries when upstream timed out\n FAIL a.test.ts > beforeAll\n Error: Hook timed out in 10000ms.\n'), 'Error: Hook timed out in 10000ms.')
+  // coloured output (vitest under CI=1)
+  assert.equal(timeoutLine('   \x1b[32m✓\x1b[39m retries when upstream timed out \x1b[2m(3 ms)\x1b[22m'), null)
+  assert.equal(timeoutLine('\x1b[31mError: Hook timed out in 10000ms.\x1b[39m'), 'Error: Hook timed out in 10000ms.')
 })
 
 test('StealTracker: too few ticks say nothing; the newest sample counts until stealAgeMin; slow at stealSlowPct, clear below stealClearPct', () => {

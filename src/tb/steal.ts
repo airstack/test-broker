@@ -32,9 +32,15 @@ export const TIMEOUT_RE = /\btimed out\b|\btimeout of \d|\bexceeded (the )?timeo
 /** a line that reports a test that passed (its name may say "timed out") */
 const PASSED_RE = /^\s*(✓|✔|√|PASS\b|ok \d|\[ *OK *\])|\bPASSED\b/
 
-/** The first line of `text` with a timeout that is not a passing test's name, trimmed; or null. */
+/** colour codes: test runners colour their output under CI=1 too (`✓` arrives as `\x1b[32m✓\x1b[39m`) */
+const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g
+
+/** The first line of `text` with a timeout that is not a passing test's name, plain and trimmed; or null. */
 export function timeoutLine(text: string): string | null {
-  for (const l of text.split('\n')) if (TIMEOUT_RE.test(l) && !PASSED_RE.test(l)) return l.trim().slice(0, 300)
+  for (const raw of text.split('\n')) {
+    const l = raw.replace(ANSI_RE, '')
+    if (TIMEOUT_RE.test(l) && !PASSED_RE.test(l)) return l.trim().slice(0, 300)
+  }
   return null
 }
 
