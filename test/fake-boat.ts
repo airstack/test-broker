@@ -47,7 +47,12 @@ export class FakeBoat implements Boat {
   /** environments `envInfo` knows: a new box is pinned to its environment's version */
   envs: Record<string, { version: number; injects: string[] }> = {}
   failEnvInfo = false
+  /** signed out: list, env info and limits fail with Boat's 401 (#14) */
+  signedOut = false
   private n = 0
+  private auth() {
+    if (this.signedOut) throw new Error('boat x failed (1): {"code":"unauthorized","error":"not signed in, or your session expired. run `boat login`","event":"error","status":401}')
+  }
 
   addBox(name: string, state: string, type = 'default', extra: Partial<Box> = {}): FakeBox {
     const b: FakeBox = { id: `bx_${++this.n}`, name, state, type, environment: 'acme', home: mkdtempSync(join(tmpdir(), 'cib-box-')), ...extra }
@@ -74,6 +79,7 @@ export class FakeBoat implements Boat {
 
   async list() {
     this.calls.push('list')
+    this.auth()
     if (this.failList > 0) {
       this.failList--
       throw new Error('boat list failed (1): simulated outage')
@@ -85,6 +91,7 @@ export class FakeBoat implements Boat {
   }
   async envInfo(name: string): Promise<EnvInfo> {
     this.calls.push(`env info ${name}`)
+    this.auth()
     if (this.failEnvInfo) throw new Error('boat env info failed (1): simulated outage')
     const e = this.envs[name]
     if (!e) throw new Error(`boat env info ${name}: no environment in output: {"error":"no environment named \"${name}\""}`)
@@ -102,6 +109,7 @@ export class FakeBoat implements Boat {
   }
   async starts() {
     this.calls.push('limits')
+    this.auth()
     if (this.failStarts > 0) {
       this.failStarts--
       throw new Error('boat limits failed')
