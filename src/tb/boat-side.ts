@@ -1514,38 +1514,43 @@ export class BoatRuns implements BoatSide, Runs {
         let st: ReturnType<typeof parseStealLine> = null
         let partial = ''
         let carry = ''
+        // Boat answered 401 (signed out on this host): the shard never ran, and running it again cannot help
+        let signedOut = false
         try {
-          code = (
-            await this.d.boat.exec(id, cmd, {
-              signal: sig,
-              // a backstop past maxSec: the CLI is killed for good even if a kill signal did not end it
-              timeoutSec: o.maxSec + 120,
-              onData: (d) => {
-                arm()
-                // bookkeeping: it never fails the shard
-                try {
-                  s.sum.feed(d)
-                } catch {}
-                s.log = (s.log + d).slice(-LOG_TAIL)
-                this.emit(run, { t: 'log', shard: name, data: d })
-                if (!ioLine) {
-                  const t = carry + d
-                  const m = IO_FAULT_RE.exec(t)
-                  if (m) ioLine = t.slice(t.lastIndexOf('\n', m.index) + 1, (t.indexOf('\n', m.index) + 1 || t.length + 1) - 1).trim().slice(0, 300)
-                  carry = t.slice(-200)
-                }
-                // whole lines only: a line split across chunks is checked once it ends
-                const buf = partial + d
-                const end = buf.lastIndexOf('\n')
-                if (end >= 0) {
-                  const lines = buf.slice(0, end)
-                  timeoutLine ??= findTimeout(lines)
-                  st = parseStealLine(lines) ?? st
-                }
-                partial = buf.slice(end + 1).slice(-1000)
-              },
-            })
-          ).code
+          const ex = await this.d.boat.exec(id, cmd, {
+            signal: sig,
+            // a backstop past maxSec: the CLI is killed for good even if a kill signal did not end it
+            timeoutSec: o.maxSec + 120,
+            onData: (d) => {
+              arm()
+              // bookkeeping: it never fails the shard
+              try {
+                s.sum.feed(d)
+              } catch {}
+              s.log = (s.log + d).slice(-LOG_TAIL)
+              this.emit(run, { t: 'log', shard: name, data: d })
+              if (!ioLine) {
+                const t = carry + d
+                const m = IO_FAULT_RE.exec(t)
+                if (m) ioLine = t.slice(t.lastIndexOf('\n', m.index) + 1, (t.indexOf('\n', m.index) + 1 || t.length + 1) - 1).trim().slice(0, 300)
+                carry = t.slice(-200)
+              }
+              // whole lines only: a line split across chunks is checked once it ends
+              const buf = partial + d
+              const end = buf.lastIndexOf('\n')
+              if (end >= 0) {
+                const lines = buf.slice(0, end)
+                timeoutLine ??= findTimeout(lines)
+                st = parseStealLine(lines) ?? st
+              }
+              partial = buf.slice(end + 1).slice(-1000)
+            },
+          })
+          code = ex.code
+          if (ex.unauthorized) {
+            signedOut = true
+            s.why ??= this.auth.why() ?? 'Boat answered 401 (signed out on this host?): the operator must run `boat login`; agents: do not run it, run here or wait (reason: boat-auth)'
+          }
         } catch (e) {
           code = null
           s.why ??= `exec failed: ${(e as Error).message}`
@@ -1560,7 +1565,7 @@ export class BoatRuns implements BoatSide, Runs {
           await this.d.boat.exec(id, kill, { timeoutSec: 60 }).catch(() => {})
           if (!sig.aborted) this.pool.charge(s.box, code === 255 ? 'connection lost (exit 255)' : 'no exit status')
           // a lost connection (Boat drops an exec now and then): once more on the same box; the wrapper kills what is left
-          if (!sig.aborted && attempt === 1) {
+          if (!sig.aborted && attempt === 1 && !signedOut) {
             const why = (code === 255 ? 'connection to the box lost (exit 255)' : 'no exit status from boat exec')
             state('retrying', `${why}; running the shard again on the same box`)
             s.log += `\ntest-broker: ${why}; running the shard again\n`

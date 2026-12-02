@@ -23,7 +23,11 @@ function frame(line: string, s: FrameState): string {
     s.exitCode = f.exitCode
     return String(f.stdout ?? '') + String(f.stderr ?? '')
   }
-  if (f.error !== undefined && (f.code === 'unauthorized' || f.status === 401)) s.unauthorized = true
+  // a 401: not Boat's text, which tells whoever reads the log (an agent) to run `boat login`
+  if (f.error !== undefined && (f.code === 'unauthorized' || f.status === 401)) {
+    s.unauthorized = true
+    return '[boat] 401: Boat is signed out on this host (the operator signs in again)\n'
+  }
   if (f.error !== undefined) return `[boat] ${typeof f.error === 'string' ? f.error : JSON.stringify(f.error)}\n`
   return ''
 }
