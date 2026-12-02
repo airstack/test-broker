@@ -13,6 +13,7 @@ import type { RunEvent } from '../../src/tb/server.ts'
 import { boxName } from '../../src/core/boatpool.ts'
 import { poolDays } from '../../src/tb/usage.ts'
 import { FakeBoat } from '../fake-boat.ts'
+import type { ExecOpts } from '../../src/core/boat.ts'
 import { makeOrigin, pushCommit, tmp, until } from '../harness.ts'
 
 const REMOTE = `#!/usr/bin/env bash
@@ -1856,4 +1857,56 @@ test('steal: speed.mode off ignores steal', async () => {
   const r = await runToEnd(t, a.run)
   assert.equal(r.code, 1)
   assert.doesNotMatch(r.receipt, /box fault/)
+})
+
+test('signed out (#14): a 401 on a box resume gives the signed-out reason, starts no outage pause, and does not charge the box', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
+  const b = poolBox(t, 'stopped')
+  await t.runs.pool.reconcile()
+  t.boat.resume = async () => {
+    throw new Error('boat resume failed (1): {"code":"unauthorized","error":"not signed in, or your session expired. run `boat login`","event":"error","status":401}')
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.match(r.receipt, /Boat signed out on this host since \d\d:\d\d UTC \(401\)/)
+  assert.doesNotMatch(r.receipt, /"unauthorized"/)
+  assert.equal(t.runs.outage.view().recentFails, 0)
+  assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
+})
+
+test('signed out (#14): no box is charged (probes, execs with no status), except for its own I/O fault', async () => {
+  const t = setup()
+  const b = poolBox(t)
+  await t.runs.pool.reconcile()
+  t.boat.signedOut = true
+  await assert.rejects(t.runs.pool.reconcile())
+  t.runs.pool.charge(b.name, 'the probe exec failed (no exit status)')
+  assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
+  assert.ok(t.logs.some((l) => /not charged \(Boat signed out/.test(l)))
+  t.runs.pool.chargeHard(b.name, 'I/O fault')
+  assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.state, 'quarantined')
+})
+
+test('signed out (#14): a 401 on the shard exec is not run again, charges no box, and the caller gets the signed-out reason', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
+  const b = poolBox(t)
+  await t.runs.pool.reconcile()
+  let runs = 0
+  const real = t.boat.exec.bind(t.boat)
+  t.boat.exec = async (id: string, cmd: string, o: ExecOpts = {}): Promise<{ code: number | null; out: string; unauthorized?: boolean }> => {
+    // signed out from the shard's exec on: every later exec (the kill too) gets the 401
+    if (!runs && (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill'))) return real(id, cmd, o)
+    if (!cmd.includes('--kill')) runs++
+    o.onData?.('[boat] 401: Boat is signed out on this host (the operator signs in again)\n')
+    return { code: null, out: '', unauthorized: true }
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(runs, 1, 'not run again on the same box')
+  assert.match(r.receipt, /Boat signed out on this host since \d\d:\d\d UTC \(401\)/)
+  assert.doesNotMatch(r.out + r.receipt, /run `boat login`"/)
+  assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
+  assert.equal(t.runs.status().auth.signedOut, true)
 })

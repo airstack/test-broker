@@ -76,7 +76,8 @@ export interface Boat {
   download(id: string, remote: string, local: string): Promise<void>
   rename(id: string, name: string): Promise<void>
   /** Run `bash -lc <cmd>` on the box. `code: null` = no exit status came back (never reported as 0 or a test code). */
-  exec(id: string, cmd: string, o?: ExecOpts): Promise<{ code: number | null; out: string }>
+  /** `unauthorized`: Boat answered 401 (signed out on this host); code is then null */
+  exec(id: string, cmd: string, o?: ExecOpts): Promise<{ code: number | null; out: string; unauthorized?: boolean }>
 }
 
 type Proc = { code: number; out: string }
@@ -90,6 +91,12 @@ const keep = (out: string, s: string) => {
   return n.length > 2 * KEEP_OUT ? n.slice(-KEEP_OUT) : n
 }
 const tail = (s: string) => (s.length > KEEP_OUT ? s.slice(-KEEP_OUT) : s)
+
+/** A 401 from the boat CLI (its JSON error: "code":"unauthorized" or "status":401): the session on this host ended. */
+export function isUnauthorized(e: unknown): boolean {
+  const m = e instanceof Error ? e.message : String(e)
+  return /"code"\s*:\s*"unauthorized"|"status"\s*:\s*401\b/.test(m)
+}
 
 /** Boat's CLI colours its messages; reasons and receipts want plain text. */
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
@@ -247,7 +254,7 @@ export class CliBoat implements Boat {
     await this.ok(['rename', id, name, '--json'])
   }
 
-  async exec(id: string, cmd: string, o: ExecOpts = {}): Promise<{ code: number | null; out: string }> {
+  async exec(id: string, cmd: string, o: ExecOpts = {}): Promise<{ code: number | null; out: string; unauthorized?: boolean }> {
     const st = newFrameState()
     let out = ''
     const emit = (s: string) => {
@@ -263,6 +270,6 @@ export class CliBoat implements Boat {
     emit(parseFrames('', st, true).out)
     if (r.timedOut) return { code: 124, out: tail(out) }
     // no exit frame = the command's status never came back (a lost connection): no exit status, an infra failure
-    return { code: st.exitCode ?? null, out: tail(out) }
+    return { code: st.exitCode ?? null, out: tail(out), ...(st.unauthorized ? { unauthorized: true } : {}) }
   }
 }

@@ -177,7 +177,7 @@ export class FakeBoat implements Boat {
     copyFileSync(this.path(id, remote), local)
   }
 
-  async exec(id: string, cmd: string, o: ExecOpts = {}) {
+  async exec(id: string, cmd: string, o: ExecOpts = {}): Promise<{ code: number | null; out: string; unauthorized?: boolean }> {
     const b = this.get(id)
     if (b.state === 'stopped') return { code: 1, out: 'sandbox is stopped\n' }
     if (this.unreachable.has(id)) return { code: 255, out: 'connection refused\n' }
