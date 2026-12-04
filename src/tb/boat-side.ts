@@ -527,8 +527,8 @@ export class BoatRuns implements BoatSide, Runs {
   private occ = new Map<string, (string | null)[]>()
   /** per box slot and repo (installKey): incomplete installs in a row (#20); a second one drains the box */
   private installFaults = new Map<string, number>()
-  /** box → its hangs that ended on another box (#22): the second drains it */
-  private hangs = new Map<string, number>()
+  /** box → when its hangs that ended on another box were (#22): a second in 24 h drains it */
+  private hangs = new Map<string, number[]>()
   /** per box slot (`<box>#<slot>`): attempts whose exec ended with no status (or was killed), fenced by the next */
   private lost = new Map<string, string[]>()
   /** box starts in flight: shards that share a box wait on one start */
@@ -1415,12 +1415,15 @@ export class BoatRuns implements BoatSide, Runs {
       s.ac = new AbortController()
       s.why = null
       s.hung = false
+      // the hung try's files stay on disk; the result names only the rerun's
+      s.artifacts = null
     }
     const from = s.box
     const name = s.shard.name
     const why = await this.moveShard(run, s, o, from)
     if (why) {
-      if (hung) this.pool.charge(from, `no output for ${silentSec}s (a hang)`)
+      // a cancel or a run-wide kill while it was placed again says nothing about the box
+      if (hung && !s.stop) this.pool.charge(from, `no output for ${silentSec}s (a hang)`)
       return { ...first, reason: `box fault on ${from}: ${fault}; no other box to run it again (${why}): run it again` }
     }
     const say = `box fault on ${from} (${fault}); running the shard again on ${s.box}`
@@ -1438,7 +1441,7 @@ export class BoatRuns implements BoatSide, Runs {
   /**
    * A hang's verdict (#22), once the shard ran again on another box. It hung there too: the tests, and neither box is
    * charged. It ended there with an exit code: the first box hung where another did not. That box is drained (no new
-   * shards, deleted once free) when it was under high CPU steal or had such a hang before; else it is charged. Any other
+   * shards, deleted once free) when it was under high CPU steal or had such a hang in the last 24 h; else it is charged. Any other
    * end (killed by maxSec, a cancel, another fault) says nothing about the hang: the first box is charged.
    */
   private hangVerdict(run: Run, from: string, name: string, silentSec: number, endedThere: boolean, hungThere: boolean) {
@@ -1448,10 +1451,13 @@ export class BoatRuns implements BoatSide, Runs {
     }
     const c = this.d.cfg.boat.speed
     const steal = c.mode !== 'off' && this.steal.high(from, this.d.now(), c)
-    const n = endedThere ? (this.hangs.get(from) ?? 0) + 1 : 0
-    if (endedThere) this.hangs.set(from, n)
+    // hangs of the last 24 h: two far apart are not a pattern
+    const now = this.d.now()
+    const recent = [...(this.hangs.get(from) ?? []).filter((t) => now - t < 86_400_000), ...(endedThere ? [now] : [])]
+    this.hangs.set(from, recent)
+    const n = recent.length
     if (endedThere && (steal || n >= 2) && !this.flags.drain(from)) {
-      const reason = `${name} of run ${run.id} hung (no output for ${silentSec}s) and ended on another box${steal ? `, under CPU steal${this.stealNote(from)}` : `; ${n} such hangs on this box`}`.slice(0, 300)
+      const reason = `${name} of run ${run.id} hung (no output for ${silentSec}s) and ended on another box${steal ? `, under CPU steal${this.stealNote(from)}` : `; ${n} such hangs on this box in 24 h`}`.slice(0, 300)
       this.flags.setDrain(from, { at: this.d.now(), by: 'hang', reason })
       this.d.log(`box ${from}: drained (${reason}); it is deleted once free`)
       return
@@ -1596,7 +1602,9 @@ export class BoatRuns implements BoatSide, Runs {
         // on any kill (deadline, maxSec, silence, cancel) stop the remote process group now, not after exec returns
         const boxId = id
         const kill = killCommand(s.slot, attemptId)
-        const onAbort = () => void this.d.boat.exec(boxId, kill, { timeoutSec: 60 }).catch(() => {})
+        // its output has the run's steal so far (cib-wrap.sh --kill, #22): a killed run never prints its own line
+        let killOut: Promise<string> | null = null
+        const onAbort = () => void (killOut = this.d.boat.exec(boxId, kill, { timeoutSec: 60 }).then((r) => r.out, () => ''))
         sig.addEventListener('abort', onAbort, { once: true })
         let code: number | null
         // an I/O fault in this attempt's output (the line it was on); a 200-char carry joins a phrase split across chunks
@@ -1671,10 +1679,10 @@ export class BoatRuns implements BoatSide, Runs {
             continue
           }
           // a hang (#22): killed for silence, not by a cancel or a run-wide kill. It runs again on another box (shard()),
-          // which tells a box that hangs from tests that hang. Its steal line, when the kill let it out, is a sample
+          // which tells a box that hangs from tests that hang. The kill's steal line (the run so far) is a sample
           if (sig.aborted && s.hung && !s.stop) {
             const sc = this.d.cfg.boat.speed
-            const seen = st as ReturnType<typeof parseStealLine>
+            const seen = parseStealLine((await (killOut as Promise<string> | null)) ?? '') ?? (st as ReturnType<typeof parseStealLine>)
             if (seen && sc.mode !== 'off') this.steal.record(s.box, { pct: seen.pct, ticks: seen.ticks, t: this.d.now(), src: 'shard' }, sc)
             s.boxFault = `no output for ${silentSec}s (a hang)${this.stealNote(s.box)}`
             const say = `test-broker: ${s.boxFault} on box ${s.box}: the shard runs again on another box, to tell the box from the tests\n`

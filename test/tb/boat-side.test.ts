@@ -2091,18 +2091,23 @@ test('install fault: the reset keeps a node_modules that holds tracked files, an
 
 // ---- hangs (#22)
 
-/** each shard run on a box: `hang(id, n)` true → prints `pre` and then nothing until it is killed; else passes */
-const hangShards = (t: ReturnType<typeof setup>, hang: (id: string, n: number) => boolean, pre = 'started\n') => {
+/** each shard run on a box: `hang(id, n)` true → prints a line and then nothing until it is killed; else passes. The
+ *  kill (cib-wrap.sh --kill) answers `killSteal`'s steal line for the box, as the wrapper does over the run so far */
+const hangShards = (t: ReturnType<typeof setup>, hang: (id: string, n: number) => boolean, killSteal: (id: string) => number | null = () => null) => {
   const seen = new Map<string, number>()
   t.boat.onCommand = (id, cmd, o) => {
-    if (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill')) return undefined
+    if (cmd.includes('cib-wrap.sh" --kill')) {
+      const pct = killSteal(id)
+      return { code: 0, out: pct == null ? '' : stealLine(pct) }
+    }
+    if (!cmd.includes('cib-wrap.sh" ')) return undefined
     const n = (seen.get(id) ?? 0) + 1
     seen.set(id, n)
     if (!hang(id, n)) {
       o.onData?.(`passed\n${stealLine(1)}`)
       return 0
     }
-    o.onData?.(pre)
+    o.onData?.('started\n')
     return new Promise<number>((res) => {
       if (o.signal?.aborted) return res(143)
       o.signal?.addEventListener('abort', () => res(143), { once: true })
@@ -2129,13 +2134,13 @@ test('hang: a shard with no output for silentSec is a box fault: run again on an
   assert.equal(t.runs.boxesView().boxes.find((b) => b.name === first)!.drain, null)
 })
 
-test('hang: under high CPU steal (its own steal line before the kill), the box is drained and the fault names the steal', async () => {
+test('hang: under high CPU steal (the kill\'s steal line over the run so far), the box is drained and the fault names the steal', async () => {
   const t = hangSetup()
   largeBox(t)
   largeBox(t)
   await t.runs.pool.reconcile()
   let hot: string | null = null
-  hangShards(t, (id) => (hot ??= id) === id, `started\n${stealLine(25)}`)
+  hangShards(t, (id) => (hot ??= id) === id, (id) => (id === hot ? 25 : 1))
   const a = await t.ask()
   assert.ok('run' in a, JSON.stringify(a))
   const first = t.runs.status().runs[0].shards[0].box
@@ -2205,21 +2210,24 @@ test('hang: a cancel after the silence kill never runs the shard again', async (
   assert.ok(t.runs.pool.boxes().every((b) => b.infraFails === 0))
 })
 
-test('steal: a box under high CPU steal gets no new shards until its sample clears; another box is used', async () => {
+test('steal: a box under high CPU steal gets no new shards until its sample clears, even when it is the only free box', async () => {
   const t = setup({ shards: [{ name: 'a', units: 2, args: ['x'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large'] } })
   const hot = largeBox(t)
-  largeBox(t)
   await t.runs.pool.reconcile()
   fakeShards(t, () => ({ text: `passed\n${stealLine(1)}`, code: 0 }))
   t.runs.steal.record(hot.name, { pct: 25, ticks: 4000, t: Date.now(), src: 'probe' }, t.mc.boat.speed)
   assert.equal(t.runs.stealHigh(hot.name), true)
-  for (let i = 0; i < 3; i++) {
-    const a = await t.ask()
-    assert.ok('run' in a, JSON.stringify(a))
-    assert.notEqual(t.runs.status().runs.find((x) => x.id === a.run)!.shards[0].box, hot.name)
-    await runToEnd(t, a.run)
-  }
-  // a newer sample below stealClearPct: the box is placed again
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const made = t.runs.status().runs.find((x) => x.id === a.run)!.shards[0].box
+  assert.notEqual(made, hot.name, 'a new box, not the box under steal')
+  await runToEnd(t, a.run)
+  // a newer sample below stealClearPct: the box is placed again (the new box is kept off)
   t.runs.steal.record(hot.name, { pct: 2, ticks: 4000, t: Date.now() + 1, src: 'probe' }, t.mc.boat.speed)
   assert.equal(t.runs.stealHigh(hot.name), false)
+  t.runs.drainBox(made, 'test: keep it off')
+  const b = await t.ask()
+  assert.ok('run' in b, JSON.stringify(b))
+  assert.equal(t.runs.status().runs.find((x) => x.id === b.run)!.shards[0].box, hot.name)
+  await runToEnd(t, b.run)
 })

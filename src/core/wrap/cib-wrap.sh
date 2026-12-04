@@ -38,7 +38,8 @@
 # CPU steal (#13): /proc/stat is read before and after the script. The wrapper prints one line, `cib-wrap: cpu steal
 # <pct>% of the CPU time the box wanted over <secs>s (steal <ticks> of <ticks> ticks)`: the time the VM's host gave to
 # others while this box had work to run (box-wide, every slot), as a share of busy + steal. test-broker reads it: a box
-# with high steal is slow, and a shard that failed with timeouts there is a box fault.
+# with high steal is slow, and a shard that failed with timeouts there is a box fault. A run killed by --kill (a hang,
+# #22) never reaches that line: the start's ticks are kept in run.ticks, and --kill prints the line over the run so far.
 # OOM kills (#18): /proc/vmstat's oom_kill counter is read before and after the script. While it runs, a sampler
 # (every second) keeps the box's lowest MemAvailable and the pids of the script's session. When the counter rose, the
 # wrapper prints `cib-wrap: oom kill: <n> process(es) ... box memory <total> MB, lowest available <min> MB`, and one
@@ -79,6 +80,21 @@ tagged() {
   done
 }
 
+# "<busy> <steal>" ticks from /proc/stat's cpu line (busy: user nice system irq softirq; guest time is inside user)
+cpu_ticks() {
+  awk '$1 == "cpu" { printf "%.0f %.0f\n", $2 + $3 + $4 + $7 + $8, $9; exit }' /proc/stat 2>/dev/null
+}
+
+# the steal line between two cpu_ticks readings: steal_line "<ticks0>" "<ticks1>" <secs>
+steal_line() {
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  awk -v a="$1" -v z="$2" -v secs="$3" 'BEGIN {
+    split(a, x, " "); split(z, y, " ")
+    b = y[1] - x[1]; s = y[2] - x[2]
+    if (b >= 0 && s >= 0 && b + s > 0) printf "cib-wrap: cpu steal %.1f%% of the CPU time the box wanted over %ds (steal %.0f of %.0f ticks)\n", 100 * s / (b + s), secs, s, b + s
+  }'
+}
+
 kill_group() {
   local rp tok
   rp=$(cat "$pidf" 2>/dev/null)
@@ -113,6 +129,8 @@ if [ "${1:-}" = --kill ]; then
     cur=$(cat "$attf" 2>/dev/null)
     [ -z "$cur" ] || [ "$cur" = "$3" ] || exit 0
   fi
+  # the run's steal so far (#22): a killed run never prints its own line
+  if [ -f "$here/run.ticks" ] && read -r b0 s0 at0 < "$here/run.ticks"; then steal_line "$b0 $s0" "$(cpu_ticks)" $(($(date +%s) - at0)); fi
   kill_group
   exit 0
 fi
@@ -234,11 +252,6 @@ stale_files() {
   rm -f "$list" "$hashes"
 }
 
-# "<busy> <steal>" ticks from /proc/stat's cpu line (busy: user nice system irq softirq; guest time is inside user)
-cpu_ticks() {
-  awk '$1 == "cpu" { printf "%.0f %.0f\n", $2 + $3 + $4 + $7 + $8, $9; exit }' /proc/stat 2>/dev/null
-}
-
 proc="${CIB_PROC_DIR:-/proc}"
 
 # the box's OOM kill count so far (box-wide; a memory cgroup's kills count too)
@@ -308,6 +321,7 @@ export CIB_RUN
 markf="$here/run.start"
 touch "$markf"
 ticks0=$(cpu_ticks)
+[ -z "$ticks0" ] || echo "$ticks0 $(date +%s)" > "$here/run.ticks"
 oom0=$(oom_count)
 memf="$here/run.mem"
 pidsf="$here/run.pids"
@@ -328,16 +342,11 @@ watcher=$!
 wait "$child"
 rc=$?
 ticks1=$(cpu_ticks)
+rm -f "$here/run.ticks"
 oom1=$(oom_count)
 kill "$watcher" 2>/dev/null
 wait "$watcher" 2>/dev/null
-if [ -n "$ticks0" ] && [ -n "$ticks1" ]; then
-  awk -v a="$ticks0" -v z="$ticks1" -v secs=$((SECONDS - t0)) 'BEGIN {
-    split(a, x, " "); split(z, y, " ")
-    b = y[1] - x[1]; s = y[2] - x[2]
-    if (b >= 0 && s >= 0 && b + s > 0) printf "cib-wrap: cpu steal %.1f%% of the CPU time the box wanted over %ds (steal %.0f of %.0f ticks)\n", 100 * s / (b + s), secs, s, b + s
-  }'
-fi
+steal_line "$ticks0" "$ticks1" $((SECONDS - t0))
 if [ -n "$oom0" ] && [ -n "$oom1" ] && [ "$oom1" -gt "$oom0" ]; then
   n=$((oom1 - oom0))
   total=$(awk '$1 == "MemTotal:" { printf "%d", $2 / 1024; exit }' "$proc/meminfo" 2>/dev/null)

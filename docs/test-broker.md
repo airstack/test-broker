@@ -189,8 +189,7 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   (issue 22: placing it last was not enough), until a newer sample is below `stealClearPct` (8) or the sample is
   older than `stealAgeMin`; an idle box's probes give the newer sample, and `retire` may drain it. A box slow for
   another reason (run or probe score) is slow for steal only at `stealSlowPct`. A shard that is killed (time limit,
-  a lost connection) gives no sample; a shard killed for silence gives one only when its steal line came out before
-  the kill.
+  a lost connection) gives no sample; a shard killed for silence gives one from the kill (below).
   A shard that **failed with a timeout in its output** (a line with `timed out`, `Timeout of <n>`, `exceeded
   timeout`, `ETIMEDOUT` or `Timeout >`, not a passing test's line such as `✓ … timed out`) while its own steal was
   at `stealSlowPct` or more is a **box fault**: the box is charged, the output says `box under CPU steal: <pct>%
@@ -236,7 +235,8 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   steal: <pct>% (<shard|probe>, <m> min ago)`), and the shard runs again on another box. The verdict waits for that
   second run. It **hangs there too**: the tests, and no box is charged (`it may be the tests, not the boxes`). It
   **ends there** (pass or fail): the first box hung where another did not; it is **drained** (`drained (hang: …)`)
-  when it was under high steal or had such a hang before, else charged once. Any other end (maxSec, a cancel, no
+  when it was under high steal or had such a hang in the last 24 h, else charged once. The kill prints the
+  run's steal so far (`cib-wrap.sh --kill`), so the hang itself gives a steal sample. Any other end (maxSec, a cancel, no
   other box free) charges the first box once. A cancel or a run-wide kill (start deadline, maxSec) never runs a
   killed shard again. Seen 2026-12-04: a box at 25% steal hung the same shard for 600 s in two runs in a row, and the
   operator drained it by hand. Known cost: a run with a hang takes longer (the silence, then the whole shard again),
