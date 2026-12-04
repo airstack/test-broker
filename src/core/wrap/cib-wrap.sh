@@ -117,7 +117,8 @@ kill_group() {
       [ -z "$left" ] || kill -KILL $left 2>/dev/null
     fi
   fi
-  rm -f "$pidf" "$tokf" "$attf"
+  # the run is gone: its start ticks too (--kill prints its steal line before this)
+  rm -f "$pidf" "$tokf" "$attf" "$here/run.ticks"
 }
 
 if [ "${1:-}" = --kill ]; then
@@ -313,6 +314,8 @@ if fenced; then
   echo "cib-wrap: attempt $CIB_ATTEMPT was given up by the broker; not running"
   exit 97
 fi
+# an earlier run's start ticks (its wrapper died before it ended) never measure this one
+rm -f "$here/run.ticks"
 CIB_RUN=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 echo "$CIB_RUN" > "$tokf"
 if [ -n "${CIB_ATTEMPT:-}" ]; then echo "$CIB_ATTEMPT" > "$attf"; else rm -f "$attf"; fi
