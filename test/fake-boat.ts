@@ -43,7 +43,8 @@ export class FakeBoat implements Boat {
    * Replace what a command does: return its exit code, or undefined to run it with real bash. Output goes through
    * `o.onData`.
    */
-  onCommand?: (id: string, cmd: string, o: ExecOpts) => Promise<number | undefined> | number | undefined
+  /** a code, or a code and the output the call returns (onData gets the streamed part) */
+  onCommand?: (id: string, cmd: string, o: ExecOpts) => Promise<number | { code: number; out: string } | undefined> | number | { code: number; out: string } | undefined
   /** environments `envInfo` knows: a new box is pinned to its environment's version */
   envs: Record<string, { version: number; injects: string[] }> = {}
   failEnvInfo = false
@@ -188,8 +189,8 @@ export class FakeBoat implements Boat {
       })
     this.calls.push(`exec ${id}`)
     if (this.onCommand) {
-      const code = await this.onCommand(id, cmd, o)
-      if (code !== undefined) return { code, out: '' }
+      const r = await this.onCommand(id, cmd, o)
+      if (r !== undefined) return typeof r === 'number' ? { code: r, out: '' } : r
     }
     return new Promise<{ code: number; out: string }>((resolve) => {
       const p = spawn('bash', ['-c', cmd], { env: { ...process.env, HOME: b.home, ...(SHIM_PATH ? { PATH: `${SHIM_PATH}:${process.env.PATH}` } : {}) }, cwd: b.home })

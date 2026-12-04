@@ -286,6 +286,23 @@ test('CPU steal (#13): after the script, one line gives the box\'s steal over th
   assert.ok(s && s.pct >= 0 && s.pct <= 100 && s.ticks > 0, JSON.stringify(s))
 })
 
+test('CPU steal on --kill (#22): the kill prints the run\'s steal so far; a run that ended leaves nothing for a later kill', async () => {
+  const { parseStealLine } = await import('../../src/tb/steal.ts')
+  const d = slot(tmp(), 0, 'head -c 50M /dev/zero | sha256sum >/dev/null; echo started; sleep 30\n')
+  const w = spawn('bash', [join(d, 'cib-wrap.sh'), 'sha1'], { stdio: 'ignore' })
+  const ended = new Promise((r) => w.on('close', r))
+  await until(() => existsSync(join(d, 'run.ticks')), 'the start\'s ticks')
+  // busy work after the start, so the kill has ticks to report
+  spawnSync('bash', ['-c', 'head -c 50M /dev/zero | sha256sum >/dev/null'])
+  const k = spawnSync('bash', [join(d, 'cib-wrap.sh'), '--kill'], { encoding: 'utf8' })
+  assert.equal(k.status, 0)
+  const s = parseStealLine(k.stdout)
+  assert.ok(s && s.pct >= 0 && s.pct <= 100 && s.ticks > 0, k.stdout)
+  await ended
+  await until(() => !existsSync(join(d, 'run.ticks')), 'run.ticks removed when the wrapper ends')
+  assert.doesNotMatch(spawnSync('bash', [join(d, 'cib-wrap.sh'), '--kill'], { encoding: 'utf8' }).stdout, /cpu steal/)
+})
+
 test('OOM kills (#18): when the box\'s oom_kill count rises, the wrapper names the victims and whose they were', async () => {
   const { parseOom } = await import('../../src/tb/oom.ts')
   const home = tmp()
