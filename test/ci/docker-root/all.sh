@@ -97,8 +97,8 @@ done
 for u in cbx-admin cbx-runner; do
   [[ $(getent passwd $u | cut -d: -f7) == /usr/sbin/nologin && $(id -u $u) -lt 1000 && $(getent shadow $u | cut -d: -f2) == '!'* ]] && ok "$u: system, nologin, locked" || no "$u: $(getent passwd $u) $(getent shadow $u | cut -d: -f2)"
 done
-id -nG cbx-admin | grep -qw docker && ok "cbx-admin is in docker" || no "cbx-admin not in docker"
-id -nG cbx-runner | grep -qw docker && no "cbx-runner is in docker" || ok "cbx-runner is not in docker"
+grep -qw docker <<<"$(id -nG cbx-admin)" && ok "cbx-admin is in docker" || no "cbx-admin not in docker"
+grep -qw docker <<<"$(id -nG cbx-runner)" && no "cbx-runner is in docker" || ok "cbx-runner is not in docker"
 check "visudo -cf the sudoers file" visudo -cf /etc/sudoers.d/ci-broker
 grep -qx 'op1 ALL=(root) NOPASSWD: /usr/local/sbin/ci-broker-runnerctl' /etc/sudoers.d/ci-broker && ok "the one sudoers rule" || no "sudoers: $(cat /etc/sudoers.d/ci-broker)"
 check "--check passes" bash $I --check
@@ -122,7 +122,7 @@ files=(/etc/ci-broker/install.conf /etc/cbx/config.json /etc/sudoers.d/ci-broker
 hits=$(grep -nE 'cibroker-admin|cibroker-runner|/opt/ci-broker|/var/lib/ci-broker|/usr/local/lib/ci-broker/tools|/etc/ci-broker/(config|secrets)' "${files[@]}" 2>/dev/null | grep -v '^\S*:[0-9]*:\s*#' || true)
 [[ -z $hits ]] && ok "no default user, group or path in ${#files[@]} installed files" || no "defaults found: $hits"
 dump=$(runuser -u cbx-admin -- env -i HOME=/var/lib/cbx/admin PATH=/usr/bin:/bin /usr/local/lib/cbx/node/bin/node -e 'import("/opt/cbx/current/src/ci/config.ts").then(m => console.log(JSON.stringify(m.loadAnyConfig({}))))' 2>&1)
-echo "$dump" | grep -qE 'cibroker-admin|cibroker-runner|/opt/ci-broker|/var/lib/ci-broker|/usr/local/lib/ci-broker/tools' && no "the daemon's resolved config names a default: $dump" || { echo "$dump" | grep -q '/var/lib/cbx/admin/state' && ok "the daemon's resolved config has no default name or path" || no "config dump: $dump"; }
+grep -qE 'cibroker-admin|cibroker-runner|/opt/ci-broker|/var/lib/ci-broker|/usr/local/lib/ci-broker/tools' <<<"$dump" && no "the daemon's resolved config names a default: $dump" || { grep -q '/var/lib/cbx/admin/state' <<<"$dump" && ok "the daemon's resolved config has no default name or path" || no "config dump: $dump"; }
 
 # ---------------------------------------------------------------- re-runs
 section rerun
@@ -284,7 +284,7 @@ check "admin-seed" runuser -u op1 -- env -i HOME=/home/op1 PATH=/usr/bin:/bin $C
 [[ ! -e /var/lib/cbx/admin/state/await-seed ]] && ok "the seed cleared the wait" || no "await-seed still there"
 runuser -u op1 -- bash -c "cd /home/op1 && env -i HOME=/home/op1 PATH=/usr/bin:/bin $CB submit --repo op1/app --sha $APPSHA --mode one --no-status --artifacts /home/op1/arts" >/tmp/submit.out 2>&1 && ok "a job submitted by the operator passed" || no "submit: $(tail -8 /tmp/submit.out | tr '\n' '|') daemon: $(tail -5 /tmp/daemon.log | tr '\n' '|')"
 [[ $(cat /home/op1/arts/local/out/a.txt 2>/dev/null) == art ]] && ok "its artifacts arrived through files.tar" || no "no artifacts: $(ls -R /home/op1/arts 2>&1 | head) | job dir: $(ls -R /var/lib/cbx/admin/state/jobs 2>&1 | head -20 | tr '\n' ' ') | submit: $(tail -12 /tmp/submit.out | tr '\n' '|')"
-sed -n '/^================ ci-broker/,$p' /tmp/submit.out | grep -q '/var/lib/cbx/admin' && no "the receipt printed the job dir" || ok "the receipt names no job dir"
+grep -q '/var/lib/cbx/admin' < <(sed -n '/^================ ci-broker/,$p' /tmp/submit.out) && no "the receipt printed the job dir" || ok "the receipt names no job dir"
 runuser -u op1 -- ls /var/lib/cbx/admin/state >/dev/null 2>&1 && no "the operator can read the daemon's state" || ok "the operator can't read the daemon's state"
 runuser -u mallory -- /usr/local/lib/cbx/node/bin/node -e 'require("net").connect("/var/lib/cbx/local/brokerd.sock").on("connect",()=>{console.log("connected");process.exit(0)}).on("error",e=>{console.log(e.code);process.exit(1)})' >/tmp/m.out 2>&1
 grep -q EACCES /tmp/m.out && ok "an unrelated user gets EACCES on the local socket" || no "mallory: $(cat /tmp/m.out)"

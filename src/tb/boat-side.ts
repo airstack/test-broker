@@ -30,6 +30,7 @@ import { pruneSeeds, readRunLog, tidyRuns } from './housekeep.ts'
 import { OutagePause } from './outage.ts'
 import { BoatAuth, isUnauthorized } from './boat-auth.ts'
 import { StealTracker, parseStealLine, timeoutLine as findTimeout } from './steal.ts'
+import { OomLines, oomFault } from './oom.ts'
 import { BoxFlags, boxScores, type BoxScore, type Drain } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 
@@ -1512,6 +1513,8 @@ export class BoatRuns implements BoatSide, Runs {
         let timeoutLine: string | null = null
         // this attempt's steal line, found as the output arrives (s.log also holds earlier attempts, on other boxes too)
         let st: ReturnType<typeof parseStealLine> = null
+        // this attempt's OOM lines (oom.ts, #18) and vitest summaries
+        const oomLines = new OomLines()
         let partial = ''
         let carry = ''
         // Boat answered 401 (signed out on this host): the shard never ran, and running it again cannot help
@@ -1542,6 +1545,7 @@ export class BoatRuns implements BoatSide, Runs {
                 const lines = buf.slice(0, end)
                 timeoutLine ??= findTimeout(lines)
                 st = parseStealLine(lines) ?? st
+                oomLines.feed(lines)
               }
               partial = buf.slice(end + 1).slice(-1000)
             },
@@ -1593,6 +1597,12 @@ export class BoatRuns implements BoatSide, Runs {
         const stealHigh = stealKept && st!.pct >= sc.stealSlowPct
         if (stealHigh && this.flags.slowSince(s.box) == null) this.d.log(`box ${s.box}: CPU steal ${st!.pct}% over ${name} of run ${run.id} (the VM's host took that share of the CPU time the box wanted)`)
         const stealFault = code !== 0 && !boxFailed && !staleTree && !ioFault && stealHigh && timeoutLine ? `box under CPU steal: ${st!.pct}% over the shard, and a timeout in its output (${timeoutLine})` : null
+        // an OOM kill on the box while the shard ran (the wrapper's lines, #18): a failed shard is a box fault. The box is
+        // not charged: it is not broken, its memory was full (often by the shards packed on it)
+        oomLines.feed(partial)
+        const oom = oomLines.report()
+        if (oom) this.d.log(`box ${s.box}: OOM kill during ${name} of run ${run.id}: ${oomFault(oom, 0)}`)
+        const oomBoxFault = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && oom ? oomFault(oom, oomLines.unreported()) : null
         if (staleTree) {
           this.pool.charge(s.box, 'box tree mismatch (exit 98): stale files in the checkout')
           s.boxFault = 'box tree mismatch: the checkout held files of an earlier run (exit 98)'
@@ -1602,7 +1612,7 @@ export class BoatRuns implements BoatSide, Runs {
         }
         // a run that got through the remote script's setup (pass or test failure) clears the box's failures, only when
         // no other shard shares it (theirs may be failing there)
-        if (!boxFailed && !ioFault && !staleTree && !stealFault && (!this.d.cfg.boat.packing || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
+        if (!boxFailed && !ioFault && !staleTree && !stealFault && !oomBoxFault && (!this.d.cfg.boat.packing || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
         if (boxFailed) {
           this.pool.charge(s.box, `exit ${code} (an infra code of ${o.repo})`)
           s.boxFault = `exit ${code}, an infra code of ${o.repo}`
@@ -1620,6 +1630,12 @@ export class BoatRuns implements BoatSide, Runs {
           this.pool.charge(s.box, `CPU steal ${st!.pct}% and a timeout`)
           s.boxFault = stealFault
           const say = `test-broker: ${stealFault} on box ${s.box}: likely the box, not the code under test\n`
+          s.log += `\n${say}`
+          this.emit(run, { t: 'log', shard: name, data: say })
+        }
+        if (oomBoxFault) {
+          s.boxFault = oomBoxFault
+          const say = `test-broker: ${oomBoxFault} on box ${s.box}: the box ran out of memory; a test failure here may not be the code under test\n`
           s.log += `\n${say}`
           this.emit(run, { t: 'log', shard: name, data: say })
         }

@@ -39,6 +39,12 @@
 # <pct>% of the CPU time the box wanted over <secs>s (steal <ticks> of <ticks> ticks)`: the time the VM's host gave to
 # others while this box had work to run (box-wide, every slot), as a share of busy + steal. test-broker reads it: a box
 # with high steal is slow, and a shard that failed with timeouts there is a box fault.
+# OOM kills (#18): /proc/vmstat's oom_kill counter is read before and after the script. While it runs, a sampler
+# (every second) keeps the box's lowest MemAvailable and the pids of the script's session. When the counter rose, the
+# wrapper prints `cib-wrap: oom kill: <n> process(es) ... box memory <total> MB, lowest available <min> MB`, and one
+# `cib-wrap: oom victim: pid <pid> (<name>), <rss> MB resident, <this shard|not this shard|owner unknown>` line for
+# each kill it finds in the kernel log (dmesg, else sudo -n dmesg). test-broker reads them: a failed shard with an OOM
+# kill on its box is a box fault. CIB_PROC_DIR (tests only) replaces /proc for vmstat and meminfo.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pidf="$here/run.pid"
@@ -233,6 +239,41 @@ cpu_ticks() {
   awk '$1 == "cpu" { printf "%.0f %.0f\n", $2 + $3 + $4 + $7 + $8, $9; exit }' /proc/stat 2>/dev/null
 }
 
+proc="${CIB_PROC_DIR:-/proc}"
+
+# the box's OOM kill count so far (box-wide; a memory cgroup's kills count too)
+oom_count() {
+  awk '$1 == "oom_kill" { print $2; exit }' "$proc/vmstat" 2>/dev/null
+}
+
+# every second until <pid> ends: the lowest MemAvailable (MB) into <memf>, the pids of session <pid> into <pidsf>
+mem_watch() {
+  local sid="$1" memf="$2" pidsf="$3" low="" a p
+  local -A seen=()
+  # its sleep goes with it: nothing of the watcher outlives the shard
+  trap 'kill $! 2>/dev/null; exit 0' TERM
+  while kill -0 "$sid" 2>/dev/null; do
+    a=$(awk '$1 == "MemAvailable:" { printf "%d", $2 / 1024; exit }' "$proc/meminfo" 2>/dev/null)
+    if [ -n "$a" ] && { [ -z "$low" ] || [ "$a" -lt "$low" ]; }; then low=$a; echo "$low" > "$memf"; fi
+    for p in $(ps -o pid= -s "$sid" 2>/dev/null); do
+      [ -n "${seen[$p]:-}" ] && continue
+      seen[$p]=1
+      echo "$p" >> "$pidsf"
+    done
+    # in the background: a kill ends the watcher now, not after the sleep
+    sleep 1 &
+    wait $!
+  done
+}
+
+# the newest <n> OOM kill records of the kernel log: "<pid>\t<name>\t<anon-rss kB>" a line (a name may hold spaces and parentheses)
+oom_victims() {
+  local n="$1" log
+  log=$(dmesg 2>/dev/null) || log=""
+  [ -n "$log" ] || log=$(sudo -n dmesg 2>/dev/null) || log=""
+  printf '%s\n' "$log" | sed -nE 's/.*[Kk]illed process ([0-9]+) \((.*)\) total-vm:.*anon-rss:([0-9]+)kB.*/\1\t\2\t\3/p' | tail -n "$n"
+}
+
 # rewrite <paths…> of checkout <dir> from its HEAD: removed first, so git cannot skip them on a stat match again
 repair_files() {
   local dir="$1"
@@ -267,6 +308,10 @@ export CIB_RUN
 markf="$here/run.start"
 touch "$markf"
 ticks0=$(cpu_ticks)
+oom0=$(oom_count)
+memf="$here/run.mem"
+pidsf="$here/run.pids"
+rm -f "$memf" "$pidsf"
 t0=$SECONDS
 # Not a process group leader (no job control in a script), so setsid execs in place: $! is the new session's leader
 # and its pid is the group id.
@@ -277,9 +322,15 @@ child=$!
 for _ in $(seq 50); do [ -s "$pidf" ] && break; sleep 0.1; done
 flock -u 7
 exec 7>&-
+# without the run token: kill_group must not find (and wait on) the watcher
+(unset CIB_RUN; mem_watch "$child" "$memf" "$pidsf") </dev/null >/dev/null 2>&1 &
+watcher=$!
 wait "$child"
 rc=$?
 ticks1=$(cpu_ticks)
+oom1=$(oom_count)
+kill "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
 if [ -n "$ticks0" ] && [ -n "$ticks1" ]; then
   awk -v a="$ticks0" -v z="$ticks1" -v secs=$((SECONDS - t0)) 'BEGIN {
     split(a, x, " "); split(z, y, " ")
@@ -287,6 +338,21 @@ if [ -n "$ticks0" ] && [ -n "$ticks1" ]; then
     if (b >= 0 && s >= 0 && b + s > 0) printf "cib-wrap: cpu steal %.1f%% of the CPU time the box wanted over %ds (steal %.0f of %.0f ticks)\n", 100 * s / (b + s), secs, s, b + s
   }'
 fi
+if [ -n "$oom0" ] && [ -n "$oom1" ] && [ "$oom1" -gt "$oom0" ]; then
+  n=$((oom1 - oom0))
+  total=$(awk '$1 == "MemTotal:" { printf "%d", $2 / 1024; exit }' "$proc/meminfo" 2>/dev/null)
+  low=$(cat "$memf" 2>/dev/null)
+  echo "cib-wrap: oom kill: $n process(es) killed by the kernel OOM killer over $((SECONDS - t0))s; box memory ${total:-?} MB, lowest available ${low:-?} MB"
+  while IFS=$'\t' read -r vp vn vk; do
+    [ -n "$vp" ] || continue
+    if [ ! -s "$pidsf" ]; then who="owner unknown"
+    elif grep -qxF "$vp" "$pidsf"; then who="this shard"
+    else who="not this shard"
+    fi
+    echo "cib-wrap: oom victim: pid $vp ($vn), $((vk / 1024)) MB resident, $who"
+  done < <(oom_victims "$n")
+fi
+rm -f "$memf" "$pidsf"
 # whatever the script left running in its group (a dev stack, a watcher) goes with it
 kill_group
 if [ -n "${CIB_REPO:-}" ] && [ "$rc" != 97 ]; then

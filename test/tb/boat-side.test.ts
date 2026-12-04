@@ -1910,3 +1910,64 @@ test('signed out (#14): a 401 on the shard exec is not run again, charges no box
   assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
   assert.equal(t.runs.status().auth.signedOut, true)
 })
+
+// ---- OOM kills (#18)
+
+const oomLines = (who: string) =>
+  `cib-wrap: oom kill: 1 process(es) killed by the kernel OOM killer over 40s; box memory 15990 MB, lowest available 112 MB\ncib-wrap: oom victim: pid 4242 (node (vitest 3)), 6100 MB resident, ${who}\n`
+
+test('oom: a failed shard with an OOM kill on its box is a box fault: named, not charged, run again on another box', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let hot: string | null = null
+  fakeShards(t, (id) =>
+    (hot ??= id) === id
+      ? { text: `Caused by: Error: Worker exited unexpectedly\n Test Files  1 failed | 1002 passed (1004)\n${oomLines('this shard')}`, code: 1 }
+      : { text: ' Test Files  1004 passed (1004)\n', code: 0 },
+  )
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`after a box fault on ${first}: box out of memory: the kernel OOM killer stopped node \\(vitest 3\\) \\(pid 4242, 6100 MB, this shard\\); box memory 15990 MB, lowest available 112 MB; 1 test file\\(s\\) never reported`))
+  assert.match(r.out, /test-broker: box out of memory: .*the box ran out of memory/)
+  assert.equal(t.runs.pool.boxes().find((b) => b.name === first)!.infraFails, 0, 'a full memory is not a broken box')
+})
+
+test('oom: a passing shard, or a failed one with no OOM kill, is not a box fault; an OOM kill twice says it may be the tests', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  fakeShards(t, () => ({ text: `ok\n${oomLines('not this shard')}`, code: 0 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0)
+  assert.doesNotMatch(r.receipt, /box fault/)
+
+  const t2 = faultSetup(['x'])
+  largeBox(t2)
+  largeBox(t2)
+  await t2.runs.pool.reconcile()
+  fakeShards(t2, () => ({ text: 'Caused by: Error: Worker exited unexpectedly\n', code: 1 }))
+  const a2 = await t2.ask()
+  assert.ok('run' in a2, JSON.stringify(a2))
+  const r2 = await runToEnd(t2, a2.run)
+  assert.equal(r2.code, 1)
+  assert.doesNotMatch(r2.receipt, /box fault/)
+
+  const t3 = faultSetup(['x'])
+  largeBox(t3)
+  largeBox(t3)
+  await t3.runs.pool.reconcile()
+  fakeShards(t3, () => ({ text: `boom\n${oomLines('this shard')}`, code: 1 }))
+  const a3 = await t3.ask()
+  assert.ok('run' in a3, JSON.stringify(a3))
+  const r3 = await runToEnd(t3, a3.run)
+  assert.equal(r3.code, 1)
+  assert.match(r3.receipt, /box out of memory.*and again on .*box out of memory.*it may be the tests, not the boxes/)
+})
