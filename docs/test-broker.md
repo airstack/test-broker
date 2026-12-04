@@ -205,6 +205,26 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   another box. The box is **not charged**: it is not broken, its memory was full. An OOM kill on the second box too
   ends with `it may be the tests, not the boxes`. A passing shard is left as it is (the daemon log notes the kill).
   The killed worker's test file is not named: vitest's output does not say which file a worker ran.
+- **Incomplete installs** (issue 20, `src/tb/install-fault.ts`): one slot's checkout can hold a `node_modules` with
+  files missing while the box's other slots are fine; every shard in that slot then fails within seconds with Node's
+  `Error: Cannot find module …` (`MODULE_NOT_FOUND`, `ERR_MODULE_NOT_FOUND`). A **failed** shard with that error and
+  **no test result** in its output (no vitest `Tests`/`Test Files` total, no pass or fail mark, no pytest or
+  playwright total) is a **box fault** when the missing path is inside a `node_modules` directory, or the file that
+  required or imported it is (from the `Require stack:` or `imported from`; a runner's prefix on each line is fine).
+  Not an install fault: a relative import, a path outside `node_modules`, a package the repo's own source imports (a
+  branch can add the import with no dependency), TypeScript's `error TS2307`, and a failure after test results (a
+  package can print a caught `Cannot find module` for an optional dependency). The broker removes the `node_modules`
+  directories of the slot's checkout (`~/cib/<slot>/<owner__name>`; not one that holds tracked files, and not across
+  a mount) while the shard still holds the slot, and the shard runs again on another box; the output says
+  `incomplete install in slot <n> of box <box> (<module> not found …)`. The box is **not charged**. A second one in a
+  row in the same slot for the same repo (removing `node_modules` did not help; a clean result in the slot resets the
+  count) **drains** the box (`drained (install: …)`): it gets no new shards and is deleted once free. The same fault
+  on the second box too ends with `it may be the tests, not the boxes`. Known cost: a tool in `node_modules` that
+  loads what a branch's config names (a vitest `environment`, a babel or eslint plugin) with the package not
+  installed looks the same; it runs once more on another box (after a fresh install in the slot), then says
+  `it may be the tests`. **The remote script must decide from `node_modules` itself whether to install** (pnpm and
+  npm do): a stamp file kept outside it would skip the install the broker asks for. A remote script can also check
+  its own install (the bins and entry points it needs resolve) and exit with an infra code.
 - **Drains:** `test-broker box drain <box> [--reason "<why>"]` (name, Boat id, or the last 6 characters): no new
   shards; the box is deleted once free (at once when it is free), and the pool makes a new one when it needs one.
   `test-broker box undrain <box>` undoes it while the box is still there. Drains (the operator's and retire's) are in

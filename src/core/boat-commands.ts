@@ -68,3 +68,23 @@ export function artifactsCommand(slot: number, repo: string, paths: string[]): s
     `stat -c %s "$HOME/cib/${slot}/artifacts.tgz"`,
   ].join('\n')
 }
+
+/** Remove the node_modules directories of a slot's checkout of `repo` (an incomplete install, test-broker #20), so the
+ *  repo's remote script installs again on the slot's next run. A directory that holds tracked files (a test fixture)
+ *  stays; rm stays on the checkout's filesystem (a mount under node_modules is not emptied). Prints `removed <n>`;
+ *  exits 1 when one could not be removed. */
+export function slotInstallResetCommand(slot: number, repo: string): string {
+  return [
+    `c="$HOME/cib/${slot}/${repoDir(repo)}"`,
+    '[ -d "$c" ] || { echo "removed 0"; exit 0; }',
+    'find "$c" -name node_modules -type d -prune -print0 | {',
+    '  n=0; bad=0',
+    '  while IFS= read -r -d \'\' d; do',
+    '    git -C "$c" ls-files --error-unmatch -- "${d#"$c"/}" >/dev/null 2>&1 && continue',
+    '    if rm -rf --one-file-system -- "$d" && [ ! -e "$d" ]; then n=$((n + 1)); else bad=$((bad + 1)); fi',
+    '  done',
+    '  echo "removed $n"',
+    '  [ "$bad" -eq 0 ]',
+    '}',
+  ].join('\n')
+}
