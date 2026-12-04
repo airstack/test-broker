@@ -2088,3 +2088,138 @@ test('install fault: the reset keeps a node_modules that holds tracked files, an
   assert.equal(existsSync(join(home, 'cib', '3', 'me__app', 'node_modules')), true, 'another slot stays')
   assert.equal(execFileSync('bash', ['-c', slotInstallResetCommand(7, 'me/app')], { env: { ...process.env, HOME: home } }).toString().trim(), 'removed 0')
 })
+
+// ---- hangs (#22)
+
+/** each shard run on a box: `hang(id, n)` true → prints `pre` and then nothing until it is killed; else passes */
+const hangShards = (t: ReturnType<typeof setup>, hang: (id: string, n: number) => boolean, pre = 'started\n') => {
+  const seen = new Map<string, number>()
+  t.boat.onCommand = (id, cmd, o) => {
+    if (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill')) return undefined
+    const n = (seen.get(id) ?? 0) + 1
+    seen.set(id, n)
+    if (!hang(id, n)) {
+      o.onData?.(`passed\n${stealLine(1)}`)
+      return 0
+    }
+    o.onData?.(pre)
+    return new Promise<number>((res) => {
+      if (o.signal?.aborted) return res(143)
+      o.signal?.addEventListener('abort', () => res(143), { once: true })
+    })
+  }
+}
+const hangSetup = () => setup({ shards: [{ name: 'a', units: 2, args: ['x'] }], silentSec: 0.4, cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large'] } })
+
+test('hang: a shard with no output for silentSec is a box fault: run again on another box; the box is charged and named', async () => {
+  const t = hangSetup()
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let hot: string | null = null
+  hangShards(t, (id) => (hot ??= id) === id)
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  const r = await runToEnd(t, a.run, 20_000)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`ran again on \\S+ after a box fault on ${first}: no output for 0.4s \\(a hang\\)`))
+  assert.match(r.out, new RegExp(`test-broker: no output for 0.4s \\(a hang\\) on box ${first}: the shard runs again on another box`))
+  assert.equal(t.runs.pool.boxes().find((b) => b.name === first)!.infraFails, 1, 'one hang without steal charges the box')
+  assert.equal(t.runs.boxesView().boxes.find((b) => b.name === first)!.drain, null)
+})
+
+test('hang: under high CPU steal (its own steal line before the kill), the box is drained and the fault names the steal', async () => {
+  const t = hangSetup()
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let hot: string | null = null
+  hangShards(t, (id) => (hot ??= id) === id, `started\n${stealLine(25)}`)
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  const r = await runToEnd(t, a.run, 20_000)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`box fault on ${first}: no output for 0.4s \\(a hang\\); the box's newest CPU steal: 25% \\(shard, 0 min ago\\)`))
+  assert.ok(t.logs.some((l) => l.startsWith(`box ${first}: drained (a of run ${a.run} hung (no output for 0.4s) and ended on another box, under CPU steal`)), t.logs.join('\n'))
+  assert.equal(t.runs.status().boxes.find((b) => b.name === first)?.drained, 'hang')
+})
+
+test('hang: a second hang that ended on another box drains the box; a hang on both boxes is the tests (no box charged)', async () => {
+  const t = hangSetup()
+  const bad = largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  hangShards(t, (id) => id === bad.id)
+  // twice: every other box is drained first, so the run lands on the bad box and its rerun creates a new box
+  for (let i = 0; i < 2; i++) {
+    for (const b of t.runs.pool.boxes()) if (b.name !== bad.name && !t.runs.status().boxes.find((x) => x.name === b.name)?.drained) t.runs.drainBox(b.name, 'test: keep it off')
+    const a = await t.ask()
+    assert.ok('run' in a, JSON.stringify(a))
+    assert.equal(t.runs.status().runs.find((x) => x.id === a.run)!.shards[0].box, bad.name)
+    const r = await runToEnd(t, a.run, 20_000)
+    assert.equal(r.code, 0, r.out + r.receipt)
+    assert.match(r.receipt, new RegExp(`after a box fault on ${bad.name}: no output for 0.4s`))
+    assert.equal(t.runs.status().boxes.find((x) => x.name === bad.name)?.drained ?? null, i === 0 ? null : 'hang')
+  }
+  assert.ok(t.logs.some((l) => l.startsWith(`box ${bad.name}: drained (a of run `) && l.includes('2 such hangs on this box')), t.logs.join('\n'))
+
+  const t2 = hangSetup()
+  largeBox(t2)
+  largeBox(t2)
+  await t2.runs.pool.reconcile()
+  hangShards(t2, () => true)
+  const a2 = await t2.ask()
+  assert.ok('run' in a2, JSON.stringify(a2))
+  const r2 = await runToEnd(t2, a2.run, 20_000)
+  assert.equal(r2.code, 1)
+  assert.match(r2.receipt, /no output for 0.4s \(a hang\)\), and again on \S+ \(no output for 0.4s \(a hang\)\): it may be the tests, not the boxes/)
+  assert.ok(t2.runs.pool.boxes().every((b) => b.infraFails === 0), 'no box charged')
+  assert.ok(t2.logs.some((l) => /a hung on \S+ and again on another box: likely the tests; no box charged/.test(l)), t2.logs.join('\n'))
+})
+
+test('hang: a cancel after the silence kill never runs the shard again', async () => {
+  const t = hangSetup()
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let execs = 0
+  const seen = new Set<string>()
+  t.boat.onCommand = (id, cmd, o) => {
+    if (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill')) return undefined
+    execs++
+    seen.add(id)
+    o.onData?.('started\n')
+    return new Promise<number>((res) => o.signal?.addEventListener('abort', () => {
+      // the cancel lands while the killed exec returns
+      if (execs === 1) t.runs.cancel(t.runs.status().runs[0].id, 'cancelled by the caller')
+      res(143)
+    }, { once: true }))
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run, 20_000)
+  assert.notEqual(r.code, 0)
+  assert.equal(execs, 1, 'no second run of the shard')
+  assert.ok(t.runs.pool.boxes().every((b) => b.infraFails === 0))
+})
+
+test('steal: a box under high CPU steal gets no new shards until its sample clears; another box is used', async () => {
+  const t = setup({ shards: [{ name: 'a', units: 2, args: ['x'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large'] } })
+  const hot = largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  fakeShards(t, () => ({ text: `passed\n${stealLine(1)}`, code: 0 }))
+  t.runs.steal.record(hot.name, { pct: 25, ticks: 4000, t: Date.now(), src: 'probe' }, t.mc.boat.speed)
+  assert.equal(t.runs.stealHigh(hot.name), true)
+  for (let i = 0; i < 3; i++) {
+    const a = await t.ask()
+    assert.ok('run' in a, JSON.stringify(a))
+    assert.notEqual(t.runs.status().runs.find((x) => x.id === a.run)!.shards[0].box, hot.name)
+    await runToEnd(t, a.run)
+  }
+  // a newer sample below stealClearPct: the box is placed again
+  t.runs.steal.record(hot.name, { pct: 2, ticks: 4000, t: Date.now() + 1, src: 'probe' }, t.mc.boat.speed)
+  assert.equal(t.runs.stealHigh(hot.name), false)
+})

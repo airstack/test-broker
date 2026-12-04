@@ -85,6 +85,11 @@ type ShardRun = {
   sum: LogSummer
   /** the box failed under it (an I/O error in its output, or an infra exit code): it runs again on another box */
   boxFault: string | null
+  /** killed for silentSec with no output (a hang, #22): with no stop, it runs again on another box */
+  hung: boolean
+  /** a cancel or a run-wide kill (start deadline, maxSec, an error): set even when the shard was already killed, so a
+   *  hung shard never runs again after one */
+  stop: string | null
 }
 
 /** what in a failed shard's output means the box's disk or filesystem failed, not the code under test */
@@ -494,7 +499,7 @@ export class BoatRuns implements BoatSide, Runs {
       notStart: null,
       shards: shards.map((x) => ({
         shard: x.shard, box: x.box, size: x.size, slot: x.slot, how: x.how, ac: new AbortController(), fetch: new AbortController(), why: null, ready: false, started: false, t0: this.d.now(), log: '', artifacts: null, left: false,
-        etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null,
+        etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null,
       })),
     }
     // the units are the run's from now on (a claim served while the run was placed holds its units under the pending name)
@@ -522,6 +527,8 @@ export class BoatRuns implements BoatSide, Runs {
   private occ = new Map<string, (string | null)[]>()
   /** per box slot and repo (installKey): incomplete installs in a row (#20); a second one drains the box */
   private installFaults = new Map<string, number>()
+  /** box → its hangs that ended on another box (#22): the second drains it */
+  private hangs = new Map<string, number>()
   /** per box slot (`<box>#<slot>`): attempts whose exec ended with no status (or was killed), fenced by the next */
   private lost = new Map<string, string[]>()
   /** box starts in flight: shards that share a box wait on one start */
@@ -1020,6 +1027,7 @@ export class BoatRuns implements BoatSide, Runs {
       // a bug or a disk error: the run must still end and its boxes go back
       this.d.log(`run ${run.id}: ${(e as Error).stack ?? e}`)
       for (const s of run.shards) {
+        s.stop ??= 'test-broker error'
         if (!s.ac.signal.aborted) s.ac.abort()
         this.leave(s, o.repo, false)
       }
@@ -1036,9 +1044,12 @@ export class BoatRuns implements BoatSide, Runs {
     const dir = join(this.d.stateDir, 'runs', run.id)
     mkdirSync(dir, { recursive: true })
     const abortAll = (why: string) => {
-      for (const s of run.shards) if (!s.ac.signal.aborted) {
-        s.why = why
-        s.ac.abort()
+      for (const s of run.shards) {
+        s.stop ??= why
+        if (!s.ac.signal.aborted) {
+          s.why = why
+          s.ac.abort()
+        }
       }
     }
     let notStarted = false
@@ -1395,11 +1406,23 @@ export class BoatRuns implements BoatSide, Runs {
   private async shard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; env?: Record<string, string>; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
     const first = await this.shardOn(run, s, o, snap, silentSec)
     const fault = s.boxFault
-    if (!fault || s.ac.signal.aborted) return first
+    if (!fault) return first
+    const hung = s.hung
+    if (s.ac.signal.aborted) {
+      // a hang is the one killed shard that runs again: a new signal for the new box (a cancel or a run-wide kill sets
+      // s.stop, here or later, and ends it)
+      if (!hung || s.stop) return first
+      s.ac = new AbortController()
+      s.why = null
+      s.hung = false
+    }
     const from = s.box
     const name = s.shard.name
     const why = await this.moveShard(run, s, o, from)
-    if (why) return { ...first, reason: `box fault on ${from}: ${fault}; no other box to run it again (${why}): run it again` }
+    if (why) {
+      if (hung) this.pool.charge(from, `no output for ${silentSec}s (a hang)`)
+      return { ...first, reason: `box fault on ${from}: ${fault}; no other box to run it again (${why}): run it again` }
+    }
     const say = `box fault on ${from} (${fault}); running the shard again on ${s.box}`
     this.d.log(`run ${run.id}: ${name}: ${say}`)
     this.emit(run, { t: 'state', shard: name, state: 'retrying', message: say })
@@ -1407,8 +1430,40 @@ export class BoatRuns implements BoatSide, Runs {
     this.emit(run, { t: 'log', shard: name, data: `test-broker: ${say}\n` })
     s.boxFault = null
     const second = await this.shardOn(run, s, o, snap, silentSec)
+    if (hung) this.hangVerdict(run, from, name, silentSec, second.code !== null && !s.boxFault, !!s.boxFault && s.hung)
     if (s.boxFault) return { ...second, reason: `box fault on ${from} (${fault}), and again on ${s.box} (${s.boxFault}): it may be the tests, not the boxes` }
     return second.code === 0 ? { ...second, reason: `ran again on ${s.box} after a box fault on ${from}: ${fault}` } : second
+  }
+
+  /**
+   * A hang's verdict (#22), once the shard ran again on another box. It hung there too: the tests, and neither box is
+   * charged. It ended there with an exit code: the first box hung where another did not. That box is drained (no new
+   * shards, deleted once free) when it was under high CPU steal or had such a hang before; else it is charged. Any other
+   * end (killed by maxSec, a cancel, another fault) says nothing about the hang: the first box is charged.
+   */
+  private hangVerdict(run: Run, from: string, name: string, silentSec: number, endedThere: boolean, hungThere: boolean) {
+    if (hungThere) {
+      this.d.log(`run ${run.id}: ${name} hung on ${from} and again on another box: likely the tests; no box charged`)
+      return
+    }
+    const c = this.d.cfg.boat.speed
+    const steal = c.mode !== 'off' && this.steal.high(from, this.d.now(), c)
+    const n = endedThere ? (this.hangs.get(from) ?? 0) + 1 : 0
+    if (endedThere) this.hangs.set(from, n)
+    if (endedThere && (steal || n >= 2) && !this.flags.drain(from)) {
+      const reason = `${name} of run ${run.id} hung (no output for ${silentSec}s) and ended on another box${steal ? `, under CPU steal${this.stealNote(from)}` : `; ${n} such hangs on this box`}`.slice(0, 300)
+      this.flags.setDrain(from, { at: this.d.now(), by: 'hang', reason })
+      this.d.log(`box ${from}: drained (${reason}); it is deleted once free`)
+      return
+    }
+    this.pool.charge(from, `no output for ${silentSec}s (a hang)`)
+  }
+
+  /** the box's newest CPU steal sample, as a clause for a fault's text; empty when there is none */
+  private stealNote(box: string): string {
+    const c = this.d.cfg.boat.speed
+    const st = c.mode === 'off' ? null : this.steal.latest(box, this.d.now(), c)
+    return st ? `; the box's newest CPU steal: ${st.pct}% (${st.src}, ${Math.round((this.d.now() - st.t) / 60_000)} min ago)` : ''
   }
 
   /** Place a shard again (no wait) on a box other than `from`; null when it has one, else why not. */
@@ -1525,6 +1580,7 @@ export class BoatRuns implements BoatSide, Runs {
           if (silent) clearTimeout(silent)
           silent = setTimeout(() => {
             s.why = `no output for ${silentSec}s`
+            s.hung = true
             s.ac.abort()
           }, silentSec * 1000)
           silent.unref?.()
@@ -1613,6 +1669,17 @@ export class BoatRuns implements BoatSide, Runs {
             state('retrying', `${why}; running the shard again on the same box`)
             s.log += `\ntest-broker: ${why}; running the shard again\n`
             continue
+          }
+          // a hang (#22): killed for silence, not by a cancel or a run-wide kill. It runs again on another box (shard()),
+          // which tells a box that hangs from tests that hang. Its steal line, when the kill let it out, is a sample
+          if (sig.aborted && s.hung && !s.stop) {
+            const sc = this.d.cfg.boat.speed
+            const seen = st as ReturnType<typeof parseStealLine>
+            if (seen && sc.mode !== 'off') this.steal.record(s.box, { pct: seen.pct, ticks: seen.ticks, t: this.d.now(), src: 'shard' }, sc)
+            s.boxFault = `no output for ${silentSec}s (a hang)${this.stealNote(s.box)}`
+            const say = `test-broker: ${s.boxFault} on box ${s.box}: the shard runs again on another box, to tell the box from the tests\n`
+            s.log += `\n${say}`
+            this.emit(run, { t: 'log', shard: name, data: say })
           }
           // a killed shard (deadline, silence, maxSec) still left its files; a lost box answers nothing, so don't wait on it
           // (a cancel aborts s.fetch: no one is left to read them)
@@ -1831,6 +1898,7 @@ export class BoatRuns implements BoatSide, Runs {
     this.d.log(`run ${id}: ${why}`)
     for (const s of run.shards) {
       s.fetch.abort()
+      s.stop ??= why
       if (!s.ac.signal.aborted) {
         s.why = why
         s.ac.abort()
@@ -1873,10 +1941,17 @@ export class BoatRuns implements BoatSide, Runs {
     return { slow: (runSlow && !probeClears) || (probeSlow && !runClears) || stealSlow, runSlow, probeSlow, stealSlow }
   }
 
-  /** the pool's filter for a suite: no drained box, and no slow box for an avoidSlow suite */
+  /** the pool's filter for a suite: no drained box, no box under high CPU steal (#22), and no slow box for an avoidSlow
+   *  suite */
   private boxRules(g: BoxFilter, suite: Suite): BoxFilter {
     const strict = !!suite.boat?.avoidSlow
-    return { ...g, allow: (b) => g.allow(b) && !this.flags.drain(b.name) && !(strict && this.isSlow(b.name)) }
+    return { ...g, allow: (b) => g.allow(b) && !this.flags.drain(b.name) && !this.stealHigh(b.name) && !(strict && this.isSlow(b.name)) }
+  }
+
+  /** high CPU steal now (steal.ts): such a box gets no new shards until a newer sample clears it, or its sample ages out */
+  stealHigh(name: string): boolean {
+    const c = this.d.cfg.boat.speed
+    return c.mode !== 'off' && this.steal.high(name, this.d.now(), c)
   }
 
   /** packing off: the slow free boxes of a size to hide from place(), when one that is not slow is free */
@@ -1940,6 +2015,7 @@ export class BoatRuns implements BoatSide, Runs {
     this.flags.prune(alive, now)
     this.steal.keep(alive)
     for (const k of this.installFaults.keys()) if (!alive.has(k.slice(0, k.indexOf('#')))) this.installFaults.delete(k)
+    for (const k of this.hangs.keys()) if (!alive.has(k)) this.hangs.delete(k)
     this.dropDrained()
   }
 
@@ -1949,7 +2025,7 @@ export class BoatRuns implements BoatSide, Runs {
     for (const b of this.pool.boxes()) {
       const d = this.flags.drain(b.name)
       if (!d || this.occ.has(b.name) || this.claims.has(b.name)) continue
-      if (this.pool.evict(b.name, `drained by ${d.by === 'operator' ? 'the operator' : d.by === 'install' ? 'an incomplete install' : 'retire'}: ${d.reason}`)) out.push(b.name)
+      if (this.pool.evict(b.name, `drained by ${d.by === 'operator' ? 'the operator' : d.by === 'install' ? 'an incomplete install' : d.by === 'hang' ? 'a hang' : 'retire'}: ${d.reason}`)) out.push(b.name)
     }
     return out
   }

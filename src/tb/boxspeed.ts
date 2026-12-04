@@ -102,7 +102,7 @@ export function boxScores(runs: UsageRun[], now: number, c: SpeedConfig): Map<st
   return out
 }
 
-export type Drain = { at: number; reason: string; by: 'operator' | 'retire' | 'install' }
+export type Drain = { at: number; reason: string; by: 'operator' | 'retire' | 'install' | 'hang' }
 type FlagsDoc = { boxes: Record<string, { drain?: Drain; slowSince?: number }>; retired: number[] }
 
 /** test-broker's own marks on boxes (boxes.db is shared with ci-brokerd): drains and when each box turned slow */
