@@ -296,7 +296,7 @@ test('OOM kills (#18): when the box\'s oom_kill count rises, the wrapper names t
   const bin = join(home, 'bin')
   mkdirSync(bin)
   // the kernel log: the script's sleep (this shard), and an older and an outside kill
-  writeFileSync(join(bin, 'dmesg'), `#!/bin/bash\necho "[1.0] Out of memory: Killed process 1 (init) total-vm:1kB, anon-rss:1024kB, file-rss:0kB"\necho "[2.0] Out of memory: Killed process $(cat ${home}/victim) (sleep) total-vm:9kB, anon-rss:2097152kB, file-rss:0kB, UID:0"\necho "[3.0] Memory cgroup out of memory: Killed process 999999 (qdrant x) total-vm:9kB, anon-rss:4096kB, file-rss:0kB"\n`, { mode: 0o755 })
+  writeFileSync(join(bin, 'dmesg'), `#!/bin/bash\necho "[1.0] Out of memory: Killed process 1 (init) total-vm:1kB, anon-rss:1024kB, file-rss:0kB"\necho "[2.0] Out of memory: Killed process $(cat ${home}/victim) (sleep) total-vm:9kB, anon-rss:2097152kB, file-rss:0kB, UID:0"\necho "[3.0] Memory cgroup out of memory: Killed process 999999 (qdrant (x)) total-vm:9kB, anon-rss:4096kB, file-rss:0kB"\n`, { mode: 0o755 })
   const d = slot(home, 0, `sleep 2.5 & echo $! > ${home}/victim; sleep 1.5; sed -i 's/oom_kill 3/oom_kill 5/' ${proc}/vmstat; sed -i 's/8192000/1024000/' ${proc}/meminfo; wait; exit 1\n`)
   const r = spawnSync('bash', [join(d, 'cib-wrap.sh'), 'sha1'], { encoding: 'utf8', env: { ...process.env, CIB_PROC_DIR: proc, PATH: `${bin}:${process.env.PATH}` } })
   assert.equal(r.status, 1)
@@ -308,7 +308,7 @@ test('OOM kills (#18): when the box\'s oom_kill count rises, the wrapper names t
   const victim = Number(readFileSync(join(home, 'victim'), 'utf8'))
   assert.deepEqual(o.victims, [
     { pid: victim, name: 'sleep', rssMb: 2048, who: 'this shard' },
-    { pid: 999999, name: 'qdrant x', rssMb: 4, who: 'not this shard' },
+    { pid: 999999, name: 'qdrant (x)', rssMb: 4, who: 'not this shard' },
   ])
   assert.equal(existsSync(join(d, 'run.mem')) || existsSync(join(d, 'run.pids')), false)
   // no kill: no line

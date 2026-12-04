@@ -250,6 +250,8 @@ oom_count() {
 mem_watch() {
   local sid="$1" memf="$2" pidsf="$3" low="" a p
   local -A seen=()
+  # its sleep goes with it: nothing of the watcher outlives the shard
+  trap 'kill $! 2>/dev/null; exit 0' TERM
   while kill -0 "$sid" 2>/dev/null; do
     a=$(awk '$1 == "MemAvailable:" { printf "%d", $2 / 1024; exit }' "$proc/meminfo" 2>/dev/null)
     if [ -n "$a" ] && { [ -z "$low" ] || [ "$a" -lt "$low" ]; }; then low=$a; echo "$low" > "$memf"; fi
@@ -264,12 +266,12 @@ mem_watch() {
   done
 }
 
-# the newest <n> OOM kill records of the kernel log: "<pid>\t<name>\t<anon-rss kB>" a line (a name may hold spaces)
+# the newest <n> OOM kill records of the kernel log: "<pid>\t<name>\t<anon-rss kB>" a line (a name may hold spaces and parentheses)
 oom_victims() {
   local n="$1" log
   log=$(dmesg 2>/dev/null) || log=""
   [ -n "$log" ] || log=$(sudo -n dmesg 2>/dev/null) || log=""
-  printf '%s\n' "$log" | sed -nE 's/.*[Kk]illed process ([0-9]+) \(([^)]*)\).*anon-rss:([0-9]+)kB.*/\1\t\2\t\3/p' | tail -n "$n"
+  printf '%s\n' "$log" | sed -nE 's/.*[Kk]illed process ([0-9]+) \((.*)\) total-vm:.*anon-rss:([0-9]+)kB.*/\1\t\2\t\3/p' | tail -n "$n"
 }
 
 # rewrite <paths…> of checkout <dir> from its HEAD: removed first, so git cannot skip them on a stat match again
@@ -320,7 +322,8 @@ child=$!
 for _ in $(seq 50); do [ -s "$pidf" ] && break; sleep 0.1; done
 flock -u 7
 exec 7>&-
-mem_watch "$child" "$memf" "$pidsf" </dev/null >/dev/null 2>&1 &
+# without the run token: kill_group must not find (and wait on) the watcher
+(unset CIB_RUN; mem_watch "$child" "$memf" "$pidsf") </dev/null >/dev/null 2>&1 &
 watcher=$!
 wait "$child"
 rc=$?
