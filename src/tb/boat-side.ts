@@ -10,7 +10,7 @@ import { CliBoat, type Boat } from '../core/boat.ts'
 import { BoxesDb } from '../core/boxes-db.ts'
 import { BoatPool, type BoxFilter, type Placed, type PoolCfg, type PoolResource } from '../core/boatpool.ts'
 import type { BoxRow } from '../core/boxes-db.ts'
-import { artifactsCommand, killCommand, remoteCommand, seedProbeCommand, type SlotShare } from '../core/boat-commands.ts'
+import { artifactsCommand, killCommand, remoteCommand, seedProbeCommand, slotInstallResetCommand, type SlotShare } from '../core/boat-commands.ts'
 import { repoDir } from '../core/mirror.ts'
 import { summarize, type ShardResult } from '../core/summary.ts'
 import type { RunsDb, UsageShard } from './runs-db.ts'
@@ -31,6 +31,7 @@ import { OutagePause } from './outage.ts'
 import { BoatAuth, isUnauthorized } from './boat-auth.ts'
 import { StealTracker, parseStealLine, timeoutLine as findTimeout } from './steal.ts'
 import { OomLines, oomFault } from './oom.ts'
+import { InstallLines } from './install-fault.ts'
 import { BoxFlags, boxScores, type BoxScore, type Drain } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 
@@ -87,6 +88,9 @@ type ShardRun = {
 }
 
 /** what in a failed shard's output means the box's disk or filesystem failed, not the code under test */
+/** the key of a slot's incomplete installs in a row (#20): each repo has its own checkout in the slot */
+const installKey = (box: string, slot: number, repo: string) => `${box}#${slot}#${repo.toLowerCase()}`
+
 /** cib-wrap.sh's exit code when the checkout held stale files of an earlier run's tree (#10): a box fault */
 export const STALE_TREE_EXIT = 98
 export const IO_FAULT_RE = /Input\/output error|\bEIO\b|Read-only file system|\bEROFS\b|No space left on device|\bENOSPC\b/
@@ -516,6 +520,8 @@ export class BoatRuns implements BoatSide, Runs {
 
   /** units in use per busy box (boat.packing): one entry per unit, the run/shard holding it or null */
   private occ = new Map<string, (string | null)[]>()
+  /** per box slot and repo (installKey): incomplete installs in a row (#20); a second one drains the box */
+  private installFaults = new Map<string, number>()
   /** per box slot (`<box>#<slot>`): attempts whose exec ended with no status (or was killed), fenced by the next */
   private lost = new Map<string, string[]>()
   /** box starts in flight: shards that share a box wait on one start */
@@ -1429,6 +1435,36 @@ export class BoatRuns implements BoatSide, Runs {
     return null
   }
 
+  /**
+   * An incomplete install in the shard's slot (#20): a box fault for the shard (it runs again on another box), and the
+   * slot's node_modules is removed while the shard still holds the slot, so its next run installs again. The box is not
+   * charged. A second one in a row in the same slot and repo (removing node_modules did not help) drains the box: it
+   * gets no new shards and is deleted once free.
+   */
+  private async installFault(run: Run, s: ShardRun, id: string, repo: string, missing: string) {
+    const n = (this.installFaults.get(installKey(s.box, s.slot, repo)) ?? 0) + 1
+    this.installFaults.set(installKey(s.box, s.slot, repo), n)
+    let reset: string
+    try {
+      const r = await this.d.boat.exec(id, slotInstallResetCommand(s.slot, repo), { timeoutSec: 300 })
+      const gone = Number(/removed (\d+)/.exec(r.out)?.[1] ?? 0)
+      reset = r.code === 0 ? `removed its node_modules (${gone} dir(s)), so the next run there installs again` : `could not remove all of its node_modules (exit ${r.code}, removed ${gone})`
+    } catch (e) {
+      reset = `could not remove its node_modules (${(e as Error).message})`
+    }
+    if (n >= 2 && !this.flags.drain(s.box)) {
+      const reason = `incomplete install in slot ${s.slot} for ${repo} ${n} times in a row, removing node_modules did not help: ${missing}`.slice(0, 300)
+      this.flags.setDrain(s.box, { at: this.d.now(), by: 'install', reason })
+      reset += `; it failed so before too: the box is drained (deleted once free)`
+      this.d.log(`box ${s.box}: drained (${reason}); it is deleted once free`)
+    }
+    this.d.log(`box ${s.box} slot ${s.slot}: incomplete install (${n} in a row) in ${s.shard.name} of run ${run.id}: ${missing}; ${reset}`)
+    s.boxFault = `incomplete install in slot ${s.slot}: ${missing}`
+    const say = `test-broker: incomplete install in slot ${s.slot} of box ${s.box} (${missing}): the slot's install failed, not the code under test; ${reset}\n`
+    s.log += `\n${say}`
+    this.emit(run, { t: 'log', shard: s.shard.name, data: say })
+  }
+
   private async shardOn(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; env?: Record<string, string>; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
     const name = s.shard.name
     const result = (code: number | null, reason?: string): ShardResult => ({
@@ -1515,6 +1551,8 @@ export class BoatRuns implements BoatSide, Runs {
         let st: ReturnType<typeof parseStealLine> = null
         // this attempt's OOM lines (oom.ts, #18) and vitest summaries
         const oomLines = new OomLines()
+        // this attempt's "Cannot find module" lines (install-fault.ts, #20)
+        const installLines = new InstallLines()
         let partial = ''
         let carry = ''
         // Boat answered 401 (signed out on this host): the shard never ran, and running it again cannot help
@@ -1546,6 +1584,7 @@ export class BoatRuns implements BoatSide, Runs {
                 timeoutLine ??= findTimeout(lines)
                 st = parseStealLine(lines) ?? st
                 oomLines.feed(lines)
+                installLines.feed(lines)
               }
               partial = buf.slice(end + 1).slice(-1000)
             },
@@ -1603,6 +1642,10 @@ export class BoatRuns implements BoatSide, Runs {
         const oom = oomLines.report()
         if (oom) this.d.log(`box ${s.box}: OOM kill during ${name} of run ${run.id}: ${oomFault(oom, 0)}`)
         const oomBoxFault = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && oom ? oomFault(oom, oomLines.unreported()) : null
+        // an incomplete install in this slot's checkout (#20): Node's "Cannot find module" for a file of node_modules. Its
+        // other slots are fine: the slot's node_modules is removed, so the remote script installs again
+        installLines.feed(partial)
+        const missing = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && !oomBoxFault ? installLines.fault() : null
         if (staleTree) {
           this.pool.charge(s.box, 'box tree mismatch (exit 98): stale files in the checkout')
           s.boxFault = 'box tree mismatch: the checkout held files of an earlier run (exit 98)'
@@ -1612,7 +1655,7 @@ export class BoatRuns implements BoatSide, Runs {
         }
         // a run that got through the remote script's setup (pass or test failure) clears the box's failures, only when
         // no other shard shares it (theirs may be failing there)
-        if (!boxFailed && !ioFault && !staleTree && !stealFault && !oomBoxFault && (!this.d.cfg.boat.packing || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
+        if (!boxFailed && !ioFault && !staleTree && !stealFault && !oomBoxFault && !missing && (!this.d.cfg.boat.packing || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
         if (boxFailed) {
           this.pool.charge(s.box, `exit ${code} (an infra code of ${o.repo})`)
           s.boxFault = `exit ${code}, an infra code of ${o.repo}`
@@ -1639,6 +1682,8 @@ export class BoatRuns implements BoatSide, Runs {
           s.log += `\n${say}`
           this.emit(run, { t: 'log', shard: name, data: say })
         }
+        if (missing) await this.installFault(run, s, id, o.repo, missing)
+        else if (!boxFailed && !ioFault && !staleTree && !stealFault && !oomBoxFault) this.installFaults.delete(installKey(s.box, s.slot, o.repo))
         if (code !== 0 && !s.boxFault) await this.fetchArtifacts(run, s, id, o.cfg)
         return result(code)
       }
@@ -1894,6 +1939,7 @@ export class BoatRuns implements BoatSide, Runs {
     }
     this.flags.prune(alive, now)
     this.steal.keep(alive)
+    for (const k of this.installFaults.keys()) if (!alive.has(k.slice(0, k.indexOf('#')))) this.installFaults.delete(k)
     this.dropDrained()
   }
 
@@ -1903,7 +1949,7 @@ export class BoatRuns implements BoatSide, Runs {
     for (const b of this.pool.boxes()) {
       const d = this.flags.drain(b.name)
       if (!d || this.occ.has(b.name) || this.claims.has(b.name)) continue
-      if (this.pool.evict(b.name, `drained by ${d.by === 'operator' ? 'the operator' : 'retire'}: ${d.reason}`)) out.push(b.name)
+      if (this.pool.evict(b.name, `drained by ${d.by === 'operator' ? 'the operator' : d.by === 'install' ? 'an incomplete install' : 'retire'}: ${d.reason}`)) out.push(b.name)
     }
     return out
   }

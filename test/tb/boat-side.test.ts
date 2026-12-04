@@ -1971,3 +1971,120 @@ test('oom: a passing shard, or a failed one with no OOM kill, is not a box fault
   assert.equal(r3.code, 1)
   assert.match(r3.receipt, /box out of memory.*and again on .*box out of memory.*it may be the tests, not the boxes/)
 })
+
+// ---- incomplete installs (#20)
+
+const MISSING = "Error: Cannot find module '/home/user/cib/0/me__app/packages/web/node_modules/vitest/vitest.mjs'\n  code: 'MODULE_NOT_FOUND',\n"
+
+/** shard runs that write node_modules into their slot's checkout first, then answer with `out` */
+const installShards = (t: ReturnType<typeof setup>, out: (id: string, slot: number, n: number) => { text: string; code: number }) => {
+  const seen = new Map<string, number>()
+  t.boat.onCommand = (id, cmd, o) => {
+    if (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill')) return undefined
+    const slot = Number(/CIB_SLOT=(\d+)/.exec(cmd)![1])
+    const c = join(t.boat.get(id).home, 'cib', String(slot), 'me__app')
+    mkdirSync(join(c, 'node_modules', 'vitest'), { recursive: true })
+    mkdirSync(join(c, 'packages', 'web', 'node_modules', 'vitest'), { recursive: true })
+    const n = (seen.get(id) ?? 0) + 1
+    seen.set(id, n)
+    const r = out(id, slot, n)
+    o.onData?.(r.text)
+    return r.code
+  }
+}
+
+test('install fault: a missing module of node_modules is a slot fault: its node_modules removed, not charged, run again on another box', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let bad: string | null = null
+  let badSlot = -1
+  installShards(t, (id, slot) => ((bad ??= id) === id ? ((badSlot = slot), { text: MISSING, code: 1 }) : { text: 'ok\n', code: 0 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  // another slot of the same box keeps its install
+  const home = t.boat.byName(first)!.home
+  mkdirSync(join(home, 'cib', '5', 'me__app', 'node_modules', 'x'), { recursive: true })
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`after a box fault on ${first}: incomplete install in slot ${badSlot}: module '.*vitest\\.mjs' not found`))
+  assert.match(r.out, /test-broker: incomplete install in slot \d+ of box .*: the slot's install failed, not the code under test; removed its node_modules \(2 dir\(s\)\)/)
+  const c = join(home, 'cib', String(badSlot), 'me__app')
+  assert.equal(existsSync(join(c, 'node_modules')), false)
+  assert.equal(existsSync(join(c, 'packages', 'web', 'node_modules')), false)
+  assert.equal(existsSync(join(c, 'packages', 'web')), true, 'only node_modules goes')
+  assert.equal(existsSync(join(home, 'cib', '5', 'me__app', 'node_modules', 'x')), true, "another slot's install stays")
+  assert.equal(t.runs.pool.boxes().find((b) => b.name === first)!.infraFails, 0, 'one slot is not a broken box')
+})
+
+test('install fault: TS2307, or a test failure after test results, is a test failure', async () => {
+  for (const text of [
+    "src/a.ts(1,20): error TS2307: Cannot find module 'left-pad' or its corresponding type declarations.\n",
+    `${MISSING} ✓ src/a.test.ts (3 tests)\n FAIL  src/b.test.ts > b > works\n Test Files  1 failed | 1 passed (2)\n`,
+  ]) {
+    const t = faultSetup(['x'])
+    largeBox(t)
+    largeBox(t)
+    await t.runs.pool.reconcile()
+    installShards(t, () => ({ text, code: 1 }))
+    const a = await t.ask()
+    assert.ok('run' in a, JSON.stringify(a))
+    const r = await runToEnd(t, a.run)
+    assert.notEqual(r.code, 0)
+    assert.doesNotMatch(r.receipt + r.out, /box fault|incomplete install/)
+  }
+})
+
+test('install fault: twice in one run says it may be the tests; the same slot again drains the box; a pass in the slot clears its count', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let fail = true
+  installShards(t, () => (fail ? { text: MISSING, code: 1 } : { text: 'ok\n', code: 0 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 1)
+  assert.match(r.receipt, /incomplete install in slot .*and again on .*incomplete install in slot .*it may be the tests, not the boxes/)
+  // one fault in a slot of each box: neither box is charged or drained
+  assert.deepEqual(t.runs.pool.boxes().map((b) => b.infraFails), [0, 0])
+  assert.deepEqual(t.runs.status().boxes.map((b) => b.drained), [null, null])
+  // a pass in the slot clears its count: the next fault there is a first one again
+  fail = false
+  const a2 = await t.ask()
+  assert.ok('run' in a2, JSON.stringify(a2))
+  const ok = t.runs.status().runs.find((x) => x.id === a2.run)!.shards[0]
+  assert.equal((await runToEnd(t, a2.run)).code, 0)
+  fail = true
+  const a3 = await t.ask()
+  assert.ok('run' in a3, JSON.stringify(a3))
+  await runToEnd(t, a3.run)
+  assert.equal(t.runs.status().boxes.find((b) => b.name === ok.box)!.drained, null, 'its count started again after the pass')
+  // the other box's slot failed in run 1 and again in run 3: drained
+  assert.deepEqual(t.runs.status().boxes.filter((b) => b.drained === 'install').map((b) => b.name), t.runs.status().boxes.filter((b) => b.name !== ok.box).map((b) => b.name), JSON.stringify(t.runs.status().boxes))
+  assert.match(t.logs.join('\n'), /drained \(incomplete install in slot \d+ for me\/app 2 times in a row/)
+  assert.deepEqual(t.runs.pool.boxes().map((b) => b.infraFails).filter((n) => n > 0), [], 'an install fault charges no box')
+})
+
+test('install fault: the reset keeps a node_modules that holds tracked files, and stays in its own checkout', async () => {
+  const { slotInstallResetCommand } = await import('../../src/core/boat-commands.ts')
+  const home = tmp('tb-reset-')
+  const c = join(home, 'cib', '2', 'me__app')
+  mkdirSync(join(c, 'test', 'fixtures', 'node_modules', 'pkg'), { recursive: true })
+  writeFileSync(join(c, 'test', 'fixtures', 'node_modules', 'pkg', 'index.js'), '1\n')
+  mkdirSync(join(c, 'node_modules', '.pnpm', 'x', 'node_modules', 'y'), { recursive: true })
+  mkdirSync(join(c, 'packages', 'web', 'node_modules', 'vitest'), { recursive: true })
+  mkdirSync(join(home, 'cib', '3', 'me__app', 'node_modules'), { recursive: true })
+  execFileSync('git', ['init', '-q', c])
+  execFileSync('git', ['-C', c, 'add', 'test/fixtures/node_modules/pkg/index.js'])
+  const out = execFileSync('bash', ['-c', slotInstallResetCommand(2, 'me/app')], { env: { ...process.env, HOME: home } }).toString()
+  assert.equal(out.trim(), 'removed 2')
+  assert.equal(existsSync(join(c, 'node_modules')), false)
+  assert.equal(existsSync(join(c, 'packages', 'web', 'node_modules')), false)
+  assert.equal(existsSync(join(c, 'test', 'fixtures', 'node_modules', 'pkg', 'index.js')), true, 'a tracked fixture stays')
+  assert.equal(existsSync(join(home, 'cib', '3', 'me__app', 'node_modules')), true, 'another slot stays')
+  assert.equal(execFileSync('bash', ['-c', slotInstallResetCommand(7, 'me/app')], { env: { ...process.env, HOME: home } }).toString().trim(), 'removed 0')
+})
