@@ -20,8 +20,12 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   install only, the boxes that already ran the bootstrap never get it. A failed install exits with a code in the
   repo's `boat.infraExitCodes` (the box failed); a failure that a branch can cause (a bad version pin) exits with a
   code that is not in that list. Examples: airship's `.test-broker/remote.sh` (`pw_install`: Playwright's Chromium,
-  apt only when its OS libraries are missing) and llm-wiki-plugins' (`need_bootstrap`). A saved box image is not
-  built yet (issue 5).
+  apt only when its OS libraries are missing) and llm-wiki-plugins' (`need_bootstrap`). A pinned tool that the
+  repo's own setup installs (llm-wiki-plugins' nono, through `just setup-ci`) needs no bootstrap change: the setup
+  checks the version on each run and installs the pin when it differs. Pool boxes never start from a saved Boat image
+  (`boat snapshot`, `boat new --from`): to change what a box has, change the repo's remote script, never an image. A
+  repo's own saved image does not reach a pool box. Issue 5 tracks a future pool image; until it lands, the remote
+  script is the only way.
 - Pools: `boat.pool` (default `"shared"`) names the group of boxes a repo shares with the other repos of that pool on
   this dev box. Its Boat environment is `tbx-<hostId>-<pool>`: made on first use to inject nothing (no GitHub token,
   secrets, agent or Boat credentials), and checked before every run; a pool that injects anything is refused. Boxes
