@@ -192,6 +192,19 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   it). Packed shards that fail this way at once each charge the box: `infraFailLimit` (3) of them quarantine it. A
   failure with no timeout, or a timeout at low steal, stays the tests'. `test-broker boxes` shows each box's newest
   steal. `speed.mode` `off` ignores steal. Samples live in memory: a daemon restart forgets them.
+- **OOM kills** (issue 18, `src/tb/oom.ts`): when a box runs out of memory, the kernel's OOM killer stops a process,
+  often a test worker. vitest then reports a plain failure (`Worker exited unexpectedly`) that names no test file,
+  and that worker's files never run. The wrapper reads the box's `oom_kill` count (`/proc/vmstat`) before and after
+  the script; while it runs, it keeps the box's lowest `MemAvailable` and the pids of the script's session (each
+  second). When the count rose, it prints `cib-wrap: oom kill: <n> process(es) … box memory <total> MB, lowest
+  available <low> MB`, and for each kill in the kernel log (`dmesg`, else `sudo -n dmesg`) `cib-wrap: oom victim:
+  pid <pid> (<name>), <rss> MB resident, <this shard|not this shard|owner unknown>`. A **failed** shard with an OOM
+  kill on its box is a **box fault**, whoever the victim was (memory is box-wide; a killed database container fails
+  the tests that use it): the output says `box out of memory: the kernel OOM killer stopped <victims>; box memory …`,
+  adds `<n> test file(s) never reported` when vitest's `Test Files` summary is short, and the shard runs again on
+  another box. The box is **not charged**: it is not broken, its memory was full. An OOM kill on the second box too
+  ends with `it may be the tests, not the boxes`. A passing shard is left as it is (the daemon log notes the kill).
+  The killed worker's test file is not named: vitest's output does not say which file a worker ran.
 - **Drains:** `test-broker box drain <box> [--reason "<why>"]` (name, Boat id, or the last 6 characters): no new
   shards; the box is deleted once free (at once when it is free), and the pool makes a new one when it needs one.
   `test-broker box undrain <box>` undoes it while the box is still there. Drains (the operator's and retire's) are in
