@@ -250,7 +250,8 @@ How the daemon reads the result:
 | anything else | failed |
 
 The example's infra codes: 89 bootstrap, 90 no repo, 91 fetch, 92 checkout, 93 install, 96 disk
-(`ci/profiles/example/remote-run.sh`). It is also a starting point for a test-broker `boat.remoteScript`.
+(`ci/profiles/example/remote-run.sh`). It is also a starting point for a test-broker `boat.remoteScript`. A remote script calls
+`cib-wrap.sh --verify-tree <checkout> <sha>` right after its checkout (#25; see docs/test-broker.md).
 
 ## Writing a profile
 

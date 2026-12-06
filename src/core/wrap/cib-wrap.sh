@@ -35,6 +35,9 @@
 # compiled a file from an earlier run's tree. The wrapper names the files, rewrites them from <sha> for the next run,
 # and exits 98 (whatever the script's code: a pass on a wrong tree is not a pass). test-broker treats 98 as a box
 # fault: it charges the box and runs the shard again on another box.
+# Tree check before the tests (#25): `cib-wrap.sh --verify-tree <dir> <sha>`, called by the remote script right after
+# its checkout, hashes every tracked file (none exempt) and fails with 98 when the checkout is not <sha>'s tree. See
+# verify_tree.
 # CPU steal (#13): /proc/stat is read before and after the script. The wrapper prints one line, `cib-wrap: cpu steal
 # <pct>% of the CPU time the box wanted over <secs>s (steal <ticks> of <ticks> ticks)`: the time the VM's host gave to
 # others while this box had work to run (box-wide, every slot), as a share of busy + steal. test-broker reads it: a box
@@ -120,6 +123,87 @@ kill_group() {
   # the run is gone: its start ticks too (--kill prints its steal line before this)
   rm -f "$pidf" "$tokf" "$attf" "$here/run.ticks"
 }
+
+# The tracked regular files of checkout <dir> that differ from its HEAD, which must be <sha>, and are not newer than
+# <mark> (the run wrote those: a test may change a tracked file); an empty <mark>: every tracked file. One path a line.
+# Prints nothing when <dir> is not a checkout at <sha>. When hashing fails it prints nothing and returns 2 (no answer
+# is better than a wrong one).
+stale_files() {
+  local dir="$1" sha="$2" mark="$3" head want list hashes meta p n
+  [ -n "$sha" ] && [ -e "$dir/.git" ] && { [ -z "$mark" ] || [ -e "$mark" ]; } || return 0
+  head=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null) || return 0
+  want=$(git -C "$dir" rev-parse -q --verify "$sha^{commit}" 2>/dev/null) || return 0
+  [ "$head" = "$want" ] || return 0
+  list=$(mktemp) && hashes=$(mktemp) || return 2
+  (
+    cd "$dir" || exit 1
+    git ls-tree -r --full-tree HEAD | while IFS=$'\t' read -r meta p; do
+      case "$meta" in "100644 blob "* | "100755 blob "*) ;; *) continue ;; esac
+      # a quoted path (a tab, a newline, a non-ASCII byte under core.quotePath) is skipped
+      case "$p" in \"*) continue ;; esac
+      [ -f "$p" ] && [ ! -L "$p" ] || continue
+      [ -z "$mark" ] || [ ! "$p" -nt "$mark" ] || continue
+      printf '%s\t%s\n' "${meta##* }" "$p"
+    done > "$list"
+    cut -f2- "$list" | git hash-object --stdin-paths > "$hashes" 2>/dev/null || exit 1
+    n=$(wc -l < "$list")
+    [ "$n" = "$(wc -l < "$hashes")" ] || exit 1
+    paste "$hashes" "$list" | awk -F'\t' '$1 != $2 { print $3 }'
+  )
+  local st=$?
+  rm -f "$list" "$hashes"
+  [ "$st" = 0 ] || return 2
+}
+
+# rewrite <paths…> of checkout <dir> from its HEAD: removed first, so git cannot skip them on a stat match again
+repair_files() {
+  local dir="$1"
+  shift
+  (cd "$dir" && rm -f -- "$@" && git checkout -q HEAD -- "$@") 2>/dev/null
+}
+
+# --verify-tree <dir> <sha> (#25): the remote script calls it right after its checkout, before any test. Every tracked
+# regular file of <dir> is hashed and compared with <sha> (git's own status trusts its cached stat, which can hide a
+# stale file), and untracked files that are not ignored are listed. A file that differs is rewritten from <sha> and
+# checked again; untracked ones are removed. Prints one `cib-wrap: tree verified` line with the commit and its tree.
+# Exits 98 (a box fault: test-broker runs the shard on another box) when <dir> is not at <sha>, when hashing fails, or
+# when a file still differs after the rewrite.
+verify_tree() {
+  local dir="$1" sha="$2" head want tree out st n
+  local -a bad=() extra=()
+  head=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null)
+  want=$(git -C "$dir" rev-parse -q --verify "$sha^{commit}" 2>/dev/null)
+  if [ -z "$sha" ] || [ -z "$head" ] || [ "$head" != "$want" ]; then
+    echo "cib-wrap: tree check: $dir is at ${head:-no commit}, not ${sha:-a given commit}: a box fault, not the code under test"
+    return 98
+  fi
+  out=$(stale_files "$dir" "$sha" "")
+  st=$?
+  if [ "$st" != 0 ]; then echo "cib-wrap: tree check: could not hash the tracked files of $dir: a box fault, not the code under test"; return 98; fi
+  [ -z "$out" ] || mapfile -t bad <<< "$out"
+  mapfile -t extra < <(git -C "$dir" ls-files --others --exclude-standard 2>/dev/null)
+  if [ "${#extra[@]}" -gt 0 ]; then
+    echo "cib-wrap: tree check: ${#extra[@]} untracked file(s) in $dir after the checkout (removed): ${extra[*]:0:10}"
+    git -C "$dir" clean -fdq 2>/dev/null
+  fi
+  if [ "${#bad[@]}" -gt 0 ]; then
+    echo "cib-wrap: tree check: ${#bad[@]} tracked file(s) in $dir differed from ${sha:0:12} after the checkout (git kept them): ${bad[*]:0:10}"
+    repair_files "$dir" "${bad[@]}"
+    out=$(stale_files "$dir" "$sha" "")
+    st=$?
+    if [ "$st" != 0 ] || [ -n "$out" ]; then echo "cib-wrap: tree check: they still differ after a rewrite: a box fault, not the code under test"; return 98; fi
+    echo "cib-wrap: tree check: rewrote them from ${sha:0:12}"
+  fi
+  tree=$(git -C "$dir" rev-parse -q --verify "HEAD^{tree}" 2>/dev/null)
+  n=$(git -C "$dir" ls-files | wc -l)
+  echo "cib-wrap: tree verified: HEAD ${head:0:12}, tree ${tree:0:12} ($n tracked files)"
+  return 0
+}
+
+if [ "${1:-}" = --verify-tree ]; then
+  verify_tree "${2:-}" "${3:-}"
+  exit $?
+fi
 
 if [ "${1:-}" = --kill ]; then
   exec 7>"$lockf"
@@ -226,33 +310,6 @@ seed_clone() {
   return 0
 }
 
-# The tracked regular files of checkout <dir> that differ from its HEAD, which must be <sha>, and are not newer than
-# <mark> (the run wrote those: a test may change a tracked file). One path a line. Prints nothing when <dir> is not a
-# checkout at <sha>, or when hashing fails (no answer is better than a wrong one).
-stale_files() {
-  local dir="$1" sha="$2" mark="$3" head want list hashes meta p n
-  [ -n "$sha" ] && [ -e "$dir/.git" ] && [ -e "$mark" ] || return 0
-  head=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null) || return 0
-  want=$(git -C "$dir" rev-parse -q --verify "$sha^{commit}" 2>/dev/null) || return 0
-  [ "$head" = "$want" ] || return 0
-  list=$(mktemp) && hashes=$(mktemp) || return 0
-  (
-    cd "$dir" || exit 1
-    git ls-tree -r --full-tree HEAD | while IFS=$'\t' read -r meta p; do
-      case "$meta" in "100644 blob "* | "100755 blob "*) ;; *) continue ;; esac
-      # a quoted path (a tab, a newline, a non-ASCII byte under core.quotePath) is skipped
-      case "$p" in \"*) continue ;; esac
-      [ -f "$p" ] && [ ! -L "$p" ] && [ ! "$p" -nt "$mark" ] || continue
-      printf '%s\t%s\n' "${meta##* }" "$p"
-    done > "$list"
-    cut -f2- "$list" | git hash-object --stdin-paths > "$hashes" 2>/dev/null || exit 1
-    n=$(wc -l < "$list")
-    [ "$n" = "$(wc -l < "$hashes")" ] || exit 1
-    paste "$hashes" "$list" | awk -F'\t' '$1 != $2 { print $3 }'
-  )
-  rm -f "$list" "$hashes"
-}
-
 proc="${CIB_PROC_DIR:-/proc}"
 
 # the box's OOM kill count so far (box-wide; a memory cgroup's kills count too)
@@ -286,13 +343,6 @@ oom_victims() {
   log=$(dmesg 2>/dev/null) || log=""
   [ -n "$log" ] || log=$(sudo -n dmesg 2>/dev/null) || log=""
   printf '%s\n' "$log" | sed -nE 's/.*[Kk]illed process ([0-9]+) \((.*)\) total-vm:.*anon-rss:([0-9]+)kB.*/\1\t\2\t\3/p' | tail -n "$n"
-}
-
-# rewrite <paths…> of checkout <dir> from its HEAD: removed first, so git cannot skip them on a stat match again
-repair_files() {
-  local dir="$1"
-  shift
-  (cd "$dir" && rm -f -- "$@" && git checkout -q HEAD -- "$@") 2>/dev/null
 }
 
 kill_group
@@ -369,7 +419,9 @@ rm -f "$memf" "$pidsf"
 kill_group
 if [ -n "${CIB_REPO:-}" ] && [ "$rc" != 97 ]; then
   co="$here/${CIB_REPO/\//__}"
-  mapfile -t stale < <(stale_files "$co" "${1:-}" "$markf")
+  out=$(stale_files "$co" "${1:-}" "$markf") || echo "cib-wrap: tree check after the run: could not hash the tracked files of $co"
+  stale=()
+  [ -z "$out" ] || mapfile -t stale <<< "$out"
   if [ "${#stale[@]}" -gt 0 ]; then
     shown="${stale[*]:0:10}"
     [ "${#stale[@]}" -le 10 ] || shown="$shown …"
