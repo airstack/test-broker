@@ -69,7 +69,7 @@ const META = document.querySelector('meta[name="tb-bridge-api"]');
 // Inside the proxy panel the page is at /v0/resource/plugins/<plugin>/<panel path>/ and its data comes through the
 // management route the bridge forwards: /v0/management/<plugin>/<panel path>/api?path=/api/... (or the configured one).
 const RES = /^\/v0\/resource\/plugins\/([^/]+)\/(.+?)\/?$/.exec(location.pathname);
-const BRIDGED = !!RES;
+const BRIDGED = !!(META || RES);
 const API_BASE = META ? META.content : RES ? `/v0/management/${RES[1]}/${RES[2]}/api` : null;
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -117,6 +117,10 @@ async function api(path, params = {}) {
 
 const state = { view: "runs", run: null, days: 7, repo: "", logAtBottom: true };
 let timer = null;
+let gen = 0;
+const STALE = new Error("stale");
+function fresh(my) { if (my !== gen) throw STALE; }
+const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 function pills(st) {
   const P = [];
@@ -142,8 +146,9 @@ function codeCell(r) {
   return `<span class="${cls}">${c ?? "—"}</span>${r.endedHow && r.endedHow !== "done" ? ` <span class="muted">${esc(r.endedHow)}</span>` : ""}`;
 }
 
-async function viewRuns() {
-  const [st, u] = await Promise.all([api("/api/status").catch(() => null), api("/api/usage", { days: 1, runs: 1, repo: state.repo })]);
+async function viewRuns(my) {
+  const [st, u] = await Promise.all([api("/api/status").catch(() => null), api("/api/usage", { days: 1, runs: 1, repo: state.repo }).catch(e => ({ runs: [], err: e.message }))]);
+  fresh(my);
   pills(st);
   const live = (st?.boat?.runs || []).filter(r => !r.done);
   const liveRows = live.map(r => `<tr class="click" data-run="${esc(r.id)}"><td class="mono">${esc(r.id)}</td><td>${esc(r.repo)}</td><td>${esc(r.suite)}</td><td>${r.shards.map(s => `${esc(s.name)} → ${esc(shortBox(s.box))}${s.started ? "" : " <span class=muted>(starting)</span>"}`).join("<br>")}</td></tr>`).join("");
@@ -156,33 +161,37 @@ async function viewRuns() {
   $("#main").innerHTML = `
     <div class="card"><h2>Live Boat runs (${live.length})</h2>${live.length ? `<table><tr><th>run</th><th>repo</th><th>suite</th><th>shards → box</th></tr>${liveRows}</table>` : `<p class="muted">No Boat run is running now.</p>`}</div>
     <div class="card"><div class="row"><h2 style="margin:0">Runs today (UTC), newest first: ${runs.length}</h2>
-      <input id="repo" placeholder="owner/name (all repos)" value="${esc(state.repo)}" size="24"></div>
+      <input id="repo" placeholder="owner/name (all repos)" value="${esc(state.repo)}" size="24">${u.err ? `<span class="err">${esc(u.err)}</span>` : ""}</div>
       <table><tr><th>run</th><th>started</th><th>suite</th><th>where</th><th class="num">time</th><th>exit</th><th class="num">plan h</th><th>branch</th><th>worktree</th><th>boxes</th></tr>${rows}</table>
       ${runs.length > 300 ? `<p class="muted">Showing the newest 300.</p>` : ""}</div>`;
   for (const tr of document.querySelectorAll("tr[data-run]")) tr.onclick = () => go("run", tr.dataset.run);
-  const repo = $("#repo"); repo.onchange = () => { state.repo = repo.value.trim(); render(); };
+  const repo = $("#repo"); repo.onchange = () => { const v = repo.value.trim(); if (v && !REPO_RE.test(v)) { alert("Use owner/name, or leave it empty for all repos."); return; } state.repo = v; render(); };
 }
 
-async function viewRun() {
+async function viewRun(my) {
   const id = state.run;
-  const [lg, u] = await Promise.all([api("/api/log", { run: id }), api("/api/usage", { days: 3, runs: 1 }).catch(() => null)]);
+  const [lg0, u] = await Promise.all([api("/api/log", { run: id }).catch(e => ({ text: "", noLog: e.message, done: null })), api("/api/usage", { days: 3, runs: 1 }).catch(() => null)]);
+  fresh(my);
   const r = (u?.runs || []).find(x => x.id === id);
+  const ended = r ? r.endedAt != null : false;
+  const lg = lg0.noLog && ended ? { ...lg0, done: { code: r.exitCode, receipt: "" } } : lg0;
   const pre = $("#log");
   if (pre) state.logAtBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
   const shards = r?.shards?.length ? `<table><tr><th>shard</th><th>box</th><th>size</th><th class="num">time</th><th>exit</th><th>how</th><th>tests</th><th>failing</th></tr>${r.shards.map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${esc(shortBox(s.box))}</td><td>${esc(s.size)}</td><td class="num">${dur(s.secs)}</td><td class="${s.code === 0 ? "ok" : s.code == null ? "run" : "bad"}">${s.code ?? "—"}</td><td>${esc(s.how)}</td><td>${s.log?.tests ? `${s.log.tests.passed} ok, ${s.log.tests.failed} failed, ${s.log.tests.skipped} skipped` : "—"}</td><td class="wrap mono">${(s.log?.failing || []).map(esc).join("<br>")}</td></tr>`).join("")}</table>` : "";
   $("#main").innerHTML = `
     <div class="row"><button class="btn" id="back">← Runs</button><strong class="mono">${esc(id)}</strong>
       ${r ? `<span>${esc(r.repo)} · ${esc(r.suite)} · ${esc(r.branch || "")} · <span class="mono">${esc((r.head || "").slice(0, 10))}</span> · ${esc(r.where)} · started ${ago(r.startedAt)}</span>` : ""}
-      <span>${lg.done ? `exit <span class="${lg.done.code === 0 ? "ok" : "bad"}">${lg.done.code}</span>` : `<span class="run">running (refreshes every 3 s)</span>`}</span></div>
+      <span>${lg.done ? `exit <span class="${lg.done.code === 0 ? "ok" : "bad"}">${lg.done.code ?? "—"}</span>` : `<span class="run">running (refreshes every 3 s)</span>`}</span></div>
     ${r ? `<div class="card"><h2>Shards</h2>${shards || '<p class="muted">No Boat shards (a local run).</p>'}<p class="muted mono">${esc(r.worktree)}</p></div>` : ""}
-    <div class="card"><h2>Log${lg.truncated ? " (the last 2 MB)" : ""}</h2><pre class="log" id="log">${esc(lg.text)}${lg.done?.receipt ? "\n" + esc(lg.done.receipt) : ""}</pre></div>`;
+    <div class="card"><h2>Log${lg.truncated ? " (the last 2 MB)" : ""}</h2>${lg.noLog ? `<p class="muted">No log: ${esc(lg.noLog)}. The daemon keeps logs only for Boat runs.</p>` : `<pre class="log" id="log">${esc(lg.text)}${lg.done?.receipt ? "\n" + esc(lg.done.receipt) : ""}</pre>`}</div>`;
   $("#back").onclick = () => go("runs");
-  const p = $("#log"); if (state.logAtBottom) p.scrollTop = p.scrollHeight;
-  return !lg.done;
+  const p = $("#log"); if (p && state.logAtBottom) p.scrollTop = p.scrollHeight;
+  return !lg.done && !(lg.noLog && !r);
 }
 
-async function viewBoxes() {
+async function viewBoxes(my) {
   const [st, bx] = await Promise.all([api("/api/status").catch(() => null), api("/api/boxes")]);
+  fresh(my);
   pills(st);
   const byName = {}; for (const b of st?.boat?.boxes || []) byName[b.name] = b;
   const cls = s => s === "busy" ? "run" : s === "idle" ? "ok" : s === "quarantined" ? "bad" : "muted";
@@ -197,8 +206,9 @@ async function viewBoxes() {
     <table><tr><th>box</th><th>size</th><th>state</th><th class="num">units used</th><th class="num">score</th><th class="num">shards</th><th class="num">probe</th><th class="num">steal</th><th>last repo</th><th>notes</th></tr>${rows}</table></div>`;
 }
 
-async function viewUsage() {
+async function viewUsage(my) {
   const u = await api("/api/usage", { days: state.days, repo: state.repo });
+  fresh(my);
   const t = u.today || {};
   const repos = [...new Set(u.days.flatMap(d => Object.keys(d.repos)))].sort();
   const dayRows = u.days.slice().reverse().flatMap(d => Object.entries(d.repos).map(([repo, x]) => `<tr><td>${esc(d.day)}</td><td>${esc(repo)}</td><td class="num">${x.runs}</td><td class="num">${x.boat}</td><td class="num">${x.local}</td><td class="num ${x.failed ? "bad" : ""}">${x.failed}</td><td class="num">${num(x.cpuMin / 60, 1)}</td><td class="num">${num(x.shardHours, 2)}</td><td class="num">${num(x.boxHours, 2)}</td></tr>`)).join("");
@@ -226,19 +236,18 @@ function go(view, run) {
   render();
 }
 
-let gen = 0;
 async function render() {
   clearTimeout(timer);
   const my = ++gen;
   for (const b of document.querySelectorAll("#nav button")) b.classList.toggle("on", b.dataset.v === (state.view === "run" ? "runs" : state.view));
   let again = 0;
   try {
-    if (state.view === "runs") { await viewRuns(); again = 5000; }
-    else if (state.view === "run") { again = (await viewRun()) ? 3000 : 0; }
-    else if (state.view === "boxes") { await viewBoxes(); again = 5000; }
-    else if (state.view === "usage") { await viewUsage(); again = 60000; }
+    if (state.view === "runs") { await viewRuns(my); again = 5000; }
+    else if (state.view === "run") { again = (await viewRun(my)) ? 3000 : 0; }
+    else if (state.view === "boxes") { await viewBoxes(my); again = 5000; }
+    else if (state.view === "usage") { await viewUsage(my); again = 60000; }
   } catch (e) {
-    if (my !== gen) return;
+    if (e === STALE || my !== gen) return;
     $("#main").innerHTML = `<div class="card"><p class="err">${esc(e.message)}</p><p class="muted">Trying again in 10 s.</p></div>`;
     again = 10000;
   }

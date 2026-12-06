@@ -195,8 +195,10 @@ export function listenAll(handler: ReturnType<typeof webHandler>, addrs: string[
     const tryListen = () => s.listen(port, host)
     s.on('listening', () => log(`test-broker-web: listening on http://${a}/ui/`))
     s.on('error', (e) => {
+      if (s.listening) return log(`test-broker-web: ${a}: ${(e as Error).message}`)
       log(`test-broker-web: cannot listen on ${a}: ${(e as Error).message}; trying again in 30 s`)
-      setTimeout(tryListen, 30000).unref()
+      // not unref'd: with every address failing, this timer is what keeps the process up to try again
+      setTimeout(tryListen, 30000)
     })
     tryListen()
     return s

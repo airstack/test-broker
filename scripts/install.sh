@@ -25,6 +25,7 @@ if [ ! -d "$dest" ]; then
   echo "$sha" > "$tmp/RELEASE"
   mv "$tmp" "$dest"
 fi
+touch "$dest"
 # the daemon restarts (and cancels its Boat runs) only when a file it runs changed since the release it runs now
 prev=$(cat "$base/current/RELEASE" 2>/dev/null || true)
 restart_daemon=1
@@ -40,14 +41,14 @@ ln -sfn "$base/current/bin/test-broker" "$HOME/.local/bin/test-broker"
 unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 mkdir -p "$unit_dir"
 path="$(dirname "$node")${boat:+:$(dirname "$boat")}${gh:+:$(dirname "$gh")}:/usr/local/bin:/usr/bin:/bin"
+unit_old=$(cat "$unit_dir/test-brokerd.service" 2>/dev/null || true)
 sed -e "s|@BIN@|$base/current/bin/test-brokerd|" -e "s|@PATH@|$path|" "$src/scripts/test-brokerd.service" > "$unit_dir/test-brokerd.service"
+[ "$unit_old" = "$(cat "$unit_dir/test-brokerd.service")" ] || restart_daemon=1
 systemctl --user daemon-reload
 systemctl --user enable test-brokerd.service >/dev/null
 if [ "$restart_daemon" = 1 ]; then
   systemctl --user restart test-brokerd.service
-  echo "$sha" > "$base/daemon-release"
 else
-  [ -s "$base/daemon-release" ] || echo "$prev" > "$base/daemon-release"
   echo "install: only the web view or the client changed since ${prev:0:7}: test-brokerd keeps running (no run cancelled)"
 fi
 for _ in $(seq 50); do "$HOME/.local/bin/test-broker" status --json >/dev/null 2>&1 && break; sleep 0.2; done
@@ -62,6 +63,15 @@ systemctl --user daemon-reload
 systemctl --user enable test-broker-web.service >/dev/null
 systemctl --user restart test-broker-web.service
 echo "test-broker ${sha:0:7} installed; daemon: $(systemctl --user is-active test-brokerd.service); web: $(systemctl --user is-active test-broker-web.service)"
-# old releases: keep the newest 3, and always the one the running daemon was started from
-keep=$(cat "$base/daemon-release" 2>/dev/null || echo none)
-ls -1dt "$base"/releases/*/ 2>/dev/null | tail -n +4 | { grep -v "/$keep/\$" || true; } | xargs -r rm -rf
+# old releases: keep the newest 3, the one `current` names, and the one the running daemon was started from (a
+# skipped restart, a crash restart or a reboot can leave it on another release; it reads files from it at run time)
+keep=" $(readlink -f "$base/current") "
+pid=$(systemctl --user show -p MainPID --value test-brokerd.service 2>/dev/null || echo 0)
+if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/cmdline" ]; then
+  keep="$keep$(tr '\0' '\n' < "/proc/$pid/cmdline" | grep -o "$base/releases/[^/]*" | head -1 || true) "
+fi
+ls -1dt "$base"/releases/*/ 2>/dev/null | tail -n +4 | while IFS= read -r d; do
+  d=${d%/}
+  case "$keep" in *" $d "*) continue ;; esac
+  rm -rf "$d"
+done
