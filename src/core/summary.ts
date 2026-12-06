@@ -6,6 +6,8 @@ export type ShardResult = {
   where: string
   /** exit code; null = no result (box lost, setup failed, cancelled) */
   code: number | null
+  /** no result, and Boat or the box is the cause (a lost connection, a sandbox Boat was updating), not the tests (#26) */
+  infra?: boolean
   secs: number
   log: string
   reason?: string

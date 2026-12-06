@@ -48,3 +48,16 @@ test('a 401 error frame marks the state unauthorized (signed out); other errors 
   parseFrames('{"error":"sandbox not found","status":404}\n', s2)
   assert.equal(s2.unauthorized, undefined)
 })
+
+test("Boat's not-ready error frames set notReady (#26); other errors do not", () => {
+  const up = newFrameState()
+  parseFrames('{"error":"Sandbox bx_1 is not ready (state: updating). Run `boat resume bx_1`, then retry.","event":"error"}\n', up)
+  assert.match(up.notReady ?? '', /state: updating/)
+  assert.equal(up.exitCode, undefined)
+  const stopped = newFrameState()
+  parseFrames('{"code":"machine_not_running","error":"Sandbox bx_1 is stopped.","event":"error","status":409}\n', stopped)
+  assert.equal(stopped.notReady, 'Sandbox bx_1 is stopped.')
+  const other = newFrameState()
+  parseFrames('{"error":"boom"}\n', other)
+  assert.equal(other.notReady, undefined)
+})

@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import type { Boat, Box, EnvInfo, ExecOpts, Starts } from '../src/core/boat.ts'
+import type { Boat, Box, EnvInfo, ExecOpts, ExecResult, Starts } from '../src/core/boat.ts'
 
 type FakeBox = Box & { home: string }
 
@@ -35,6 +35,9 @@ export class FakeBoat implements Boat {
   failStarts = 0
   /** Boxes whose every exec fails like an unreachable box. */
   unreachable = new Set<string>()
+  /** Boxes Boat is updating: every exec and scp gets Boat's "not ready (state: updating)" error, like the real CLI (#26). */
+  updating = new Set<string>()
+  private notReadyText = (id: string) => `Sandbox ${id} is not ready (state: updating). Run \`boat resume ${id}\`, then retry.`
   /** Boxes whose every exec hangs until its timeout or signal. */
   hang = new Set<string>()
   /** A pending promise per op: the op waits for it (the test resolves it to let the op finish). */
@@ -44,7 +47,7 @@ export class FakeBoat implements Boat {
    * `o.onData`.
    */
   /** a code, or a code and the output the call returns (onData gets the streamed part) */
-  onCommand?: (id: string, cmd: string, o: ExecOpts) => Promise<number | { code: number; out: string } | undefined> | number | { code: number; out: string } | undefined
+  onCommand?: (id: string, cmd: string, o: ExecOpts) => Promise<number | ExecResult | undefined> | number | ExecResult | undefined
   /** environments `envInfo` knows: a new box is pinned to its environment's version */
   envs: Record<string, { version: number; injects: string[] }> = {}
   failEnvInfo = false
@@ -168,6 +171,7 @@ export class FakeBoat implements Boat {
     return remote.replace(/^\/home\/user/, this.get(id).home)
   }
   async scp(local: string, id: string, remote: string, _o?: { timeoutSec?: number; signal?: AbortSignal }) {
+    if (this.updating.has(id)) throw new Error(`boat scp failed (1): {"code":"machine_not_running","error":"${this.notReadyText(id)}","status":409}`)
     const dest = this.path(id, remote)
     // like real `boat scp`: the destination directory must already exist
     if (!existsSync(dirname(dest))) throw new Error(`boat scp failed (1): scp: dest open "${remote}": No such file or directory`)
@@ -178,9 +182,10 @@ export class FakeBoat implements Boat {
     copyFileSync(this.path(id, remote), local)
   }
 
-  async exec(id: string, cmd: string, o: ExecOpts = {}): Promise<{ code: number | null; out: string; unauthorized?: boolean }> {
+  async exec(id: string, cmd: string, o: ExecOpts = {}): Promise<ExecResult> {
     const b = this.get(id)
     if (b.state === 'stopped') return { code: 1, out: 'sandbox is stopped\n' }
+    if (this.updating.has(id)) return { code: null, out: `[boat] ${this.notReadyText(id)}\n`, notReady: this.notReadyText(id) }
     if (this.unreachable.has(id)) return { code: 255, out: 'connection refused\n' }
     if (this.hang.has(id))
       return new Promise<{ code: number; out: string }>((resolve) => {
