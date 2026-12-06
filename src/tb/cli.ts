@@ -292,7 +292,7 @@ async function cmdRun(argv: string[]): Promise<number> {
     }
     if (a.decision === 'busy') {
       c.close()
-      if (notStartedRun) warn(`Boat run ${notStartedRun} did not start, and this suite does not run here instead: not run. Ask again in about ${a.busy.retryAfterSec}s.`)
+      if (a.busy.noFallback) warn(`Boat run ${notStartedRun} gave no test result (not started, or box faults only), and this heavy suite does not run here instead: not run. Ask again in about ${a.busy.retryAfterSec}s.`)
       else warn(`busy — not started. Retry in about ${a.busy.retryAfterSec}s, ask with fewer --cpus, or run the direct command.`)
       for (const r of a.busy.reasons) warn(`  ${describeReason(r)}`)
       if (a.busy.boatWhy) warn(`  boat: ${a.busy.boatWhy}`)

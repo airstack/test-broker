@@ -283,8 +283,8 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   `Boat run <run> not started: asking again without Boat` in place of its `RESULT: FAIL`, after its `not started:
   <why>` line.
 - **A heavy suite does not fall back (#31).** When the suite is heavy (the steering class: `heavy` in the suite, else
-  learned from its past runs), the ask again without Boat answers busy: the client prints `Boat run <run> did not
-  start, and this suite does not run here instead: not run` and exits 75, with no `RESULT:` line. A heavy suite run
+  learned from its past runs), the ask again without Boat answers busy: the client prints `Boat run <run> gave no
+  test result (not started, or box faults only), and this heavy suite does not run here instead: not run` and exits 75, with no `RESULT:` line. A heavy suite run
   here while the machine is busy gave test timeouts, and a false red on a gate run. `TEST_BROKER_LOCAL_FALLBACK=1`
   allows the fallback for one call.
 - **Outage pause:** `boat.outageFails` (3) failed box starts within `boat.outageWindowMin` (5), on at least 2 boxes,

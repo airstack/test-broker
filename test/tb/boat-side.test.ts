@@ -409,7 +409,7 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     assert.equal(r4.code, 75, r4.err)
     assert.doesNotMatch(r4.out, /LOCAL/)
     assert.doesNotMatch(r4.out, /^RESULT:/m)
-    assert.match(r4.err, /Boat run tb-\S+ did not start, and this suite does not run here instead: not run/)
+    assert.match(r4.err, /Boat run tb-\S+ gave no test result \(not started, or box faults only\), and this heavy suite does not run here instead: not run/)
     assert.match(r4.err, /heavy suite: it does not fall back to this machine/)
     // the caller may allow it
     t.boat.gate.resume = new Promise(() => {})
