@@ -596,8 +596,8 @@ JSON (fields are added, never renamed; read this, not runs.db, whose schema may 
     suite, shape (whole | narrowed: suite args were given), argsN
     where (boat | local | advised), boatWhy (why a run went local)
     startedAt, endedAt (ISO), secs, exitCode (75 busy and 76 advised never reach here as runs; 3 = Boat did not
-      start in time: the caller then usually ran it local, as the next run), endedHow (done | released | not
-      started | error | advised)
+      start in time, or no test failed and only Boat or box faults ended it: the caller then usually ran it local,
+      as the next run), endedHow (done | released | not started | infra | error | advised)
     cpus, cpuMin (CPUs x minutes), planHours (Boat shards), heavy (the learned class at the ask)
     steer { checks[] { check, mode (log | advise), message }, advised, confirm } or null
     shards[] { name, box, size, units, memMb, secs, code, peakRamMb, cpuMean, cpuP95, how (reused | shared |

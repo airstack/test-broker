@@ -97,6 +97,8 @@ type ShardRun = {
 
 /** how long a box Boat said was not ready (updating, #26) gets no new shards */
 export const NOT_READY_HOLD_MS = 10 * 60_000
+/** a second not-ready hold of a box within this long charges it (Boat's updates are rare and short) */
+export const NOT_READY_REPEAT_MS = 2 * 60 * 60_000
 
 /** what in a failed shard's output means the box's disk or filesystem failed, not the code under test */
 /** the key of a slot's incomplete installs in a row (#20): each repo has its own checkout in the slot */
@@ -472,11 +474,12 @@ export class BoatRuns implements BoatSide, Runs {
         this.d.log(`pool environment ${env}: env set failed: ${(e as Error).message.slice(0, 200)}`)
       }
     }
-    if (!('none' in g)) this.lastGate.set(env, g)
     if ('none' in g) return { none: g.none.replace(/^boat: public environment/, 'Boat: pool environment').replace('--safe-for-third-parties true', '--safe-for-third-parties true --proxy-ai-credentials false') }
-    // a box Boat said was not ready (updating, #26) gets no new shards for a while
+    // a box Boat said was not ready (updating, #26) gets no new shards for a while (peeks see the same filter)
     const allow = g.allow
-    return { ...g, allow: (b) => !this.isNotReady(b.name) && allow(b) }
+    const gate: BoxFilter = { ...g, allow: (b) => !this.isNotReady(b.name) && allow(b) }
+    this.lastGate.set(env, gate)
+    return gate
   }
 
   /** Boat said this box's sandbox was not ready (updating) in the last NOT_READY_HOLD_MS (#26). */
@@ -491,8 +494,17 @@ export class BoatRuns implements BoatSide, Runs {
   /** Boat said the box's sandbox is not ready (it is updating it): not a box fault, and the box is not charged. It gets
    *  no new shards for NOT_READY_HOLD_MS (#26). */
   private markNotReady(name: string, why: string) {
-    if (!this.isNotReady(name)) this.d.log(`box ${name}: Boat says its sandbox is not ready (${why.slice(0, 200)}): no new shards for ${NOT_READY_HOLD_MS / 60_000} min; not a box fault`)
-    this.notReadyUntil.set(name, this.d.now() + NOT_READY_HOLD_MS)
+    const now = this.d.now()
+    const held = this.isNotReady(name)
+    if (!held) this.d.log(`box ${name}: Boat says its sandbox is not ready (${why.slice(0, 200)}): no new shards for ${NOT_READY_HOLD_MS / 60_000} min; not a box fault`)
+    this.notReadyUntil.set(name, now + NOT_READY_HOLD_MS)
+    // a sandbox that is still not ready after its hold (Boat left it stopped, or stuck updating) is the box's fault
+    // after all: each such hold charges it, so infraFailLimit of them in a row quarantine it
+    if (held) return
+    const seen = (this.notReadySeen.get(name) ?? []).filter((t) => now - t < NOT_READY_REPEAT_MS)
+    seen.push(now)
+    this.notReadySeen.set(name, seen)
+    if (seen.length > 1) this.pool.charge(name, `Boat said its sandbox was not ready ${seen.length} times in ${NOT_READY_REPEAT_MS / 60_000} min: ${why.slice(0, 150)}`)
   }
 
   private async reserve(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry> {
@@ -556,6 +568,8 @@ export class BoatRuns implements BoatSide, Runs {
   private lost = new Map<string, string[]>()
   /** box → until when it gets no new shards: Boat said its sandbox was not ready (updating, #26) */
   private notReadyUntil = new Map<string, number>()
+  /** box → when its not-ready holds began (the last NOT_READY_REPEAT_MS): a second one charges the box (#26) */
+  private notReadySeen = new Map<string, number[]>()
   /** box starts in flight: shards that share a box wait on one start */
   private starting = new Map<string, Promise<void>>()
 
@@ -1748,8 +1762,9 @@ export class BoatRuns implements BoatSide, Runs {
           // a killed shard (deadline, silence, maxSec) still left its files; a lost box answers nothing, so don't wait on it
           // (a cancel aborts s.fetch: no one is left to read them)
           if (sig.aborted && code !== 255) await this.fetchArtifacts(run, s, id, o.cfg)
-          // a lost connection twice (not a kill of ours): Boat or the box, not the tests (#26)
-          return result(null, s.why ?? (code === 255 ? 'connection to the box lost (exit 255)' : 'no exit status from boat exec'), !sig.aborted && !signedOut)
+          // no exit status twice (not a kill of ours): Boat or the box, not the tests (#26). Not exit 255: a test command
+          // can exit 255 itself
+          return result(null, s.why ?? (code === 255 ? 'connection to the box lost (exit 255)' : 'no exit status from boat exec'), !sig.aborted && !signedOut && code === null)
         }
         // an infra code of the repo's remote script: the box failed, not the code under test. Charge it, so a broken
         // box (git gone, a full disk) is quarantined after infraFailLimit in a row and gets no more shards

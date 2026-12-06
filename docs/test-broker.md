@@ -293,7 +293,10 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   its exit status, and every later call gets Boat's error `Sandbox <id> is not ready (state: updating)` (or a 409
   `machine_not_running`). test-brokerd reads that error in the shard's exec, in the kill after a lost exec, in an
   upload or in a probe. Then the box is **not charged** (it is not broken), it gets no new shards for 10 min, and the
-  shard runs once more on another box at once (not again on the same box). Before, the retry went to the same box,
+  shard runs once more on another box at once (not again on the same box). A box that is not ready again after its
+  hold (within 2 h) is charged each time, so a sandbox Boat leaves stopped or stuck is quarantined in the end. A shard
+  that lost its exit status twice is a Boat or box fault too; exit 255 twice is not (a test command can exit 255).
+  Before, the retry went to the same box,
   failed at once, and the box was quarantined; on 2026-12-05 this quarantined healthy boxes and failed runs.
 - **No test failed:** a run whose only failed shards lost their box (to a box Boat was updating, or a connection lost
   twice) ends as **not started** (exit 3), not as a failure. Its receipt says `RESULT: FAIL (no test failed: Boat or
