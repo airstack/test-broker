@@ -125,33 +125,39 @@ kill_group() {
 }
 
 # The tracked regular files of checkout <dir> that differ from its HEAD, which must be <sha>, and are not newer than
-# <mark> (the run wrote those: a test may change a tracked file); an empty <mark>: every tracked file. One path a line.
-# Prints nothing when <dir> is not a checkout at <sha>. When hashing fails it prints nothing and returns 2 (no answer
-# is better than a wrong one).
+# <mark> (the run wrote those: a test may change a tracked file); an empty <mark>: every tracked file, and a missing
+# one counts too. One path a line. A file matches when its hash equals the blob with git's filters (eol, smudge/clean)
+# or without them (a blob committed with CRLF before a `text=auto`: git checks it out as is). Prints nothing when <dir>
+# is not a checkout at <sha>. When hashing fails it prints nothing and returns 2 (no answer is better than a wrong one).
 stale_files() {
-  local dir="$1" sha="$2" mark="$3" head want list hashes meta p n
+  local dir="$1" sha="$2" mark="$3" head want list hashes raw meta p n
   [ -n "$sha" ] && [ -e "$dir/.git" ] && { [ -z "$mark" ] || [ -e "$mark" ]; } || return 0
   head=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null) || return 0
   want=$(git -C "$dir" rev-parse -q --verify "$sha^{commit}" 2>/dev/null) || return 0
   [ "$head" = "$want" ] || return 0
-  list=$(mktemp) && hashes=$(mktemp) || return 2
+  list=$(mktemp) && hashes=$(mktemp) && raw=$(mktemp) || return 2
   (
     cd "$dir" || exit 1
-    git ls-tree -r --full-tree HEAD | while IFS=$'\t' read -r meta p; do
+    git -c core.quotePath=false ls-tree -r --full-tree HEAD | while IFS=$'\t' read -r meta p; do
       case "$meta" in "100644 blob "* | "100755 blob "*) ;; *) continue ;; esac
-      # a quoted path (a tab, a newline, a non-ASCII byte under core.quotePath) is skipped
+      # a quoted path (a tab, a newline or a quote in it) is skipped
       case "$p" in \"*) continue ;; esac
-      [ -f "$p" ] && [ ! -L "$p" ] || continue
+      if [ ! -f "$p" ] || [ -L "$p" ]; then
+        # gone, or not a regular file: a run may delete a file; a fresh checkout may not
+        [ -n "$mark" ] || printf '%s\n' "$p" >&3
+        continue
+      fi
       [ -z "$mark" ] || [ ! "$p" -nt "$mark" ] || continue
       printf '%s\t%s\n' "${meta##* }" "$p"
-    done > "$list"
+    done 3>&1 > "$list"
     cut -f2- "$list" | git hash-object --stdin-paths > "$hashes" 2>/dev/null || exit 1
+    cut -f2- "$list" | git hash-object --no-filters --stdin-paths > "$raw" 2>/dev/null || exit 1
     n=$(wc -l < "$list")
-    [ "$n" = "$(wc -l < "$hashes")" ] || exit 1
-    paste "$hashes" "$list" | awk -F'\t' '$1 != $2 { print $3 }'
+    [ "$n" = "$(wc -l < "$hashes")" ] && [ "$n" = "$(wc -l < "$raw")" ] || exit 1
+    paste "$hashes" "$raw" "$list" | awk -F'\t' '$1 != $3 && $2 != $3 { print $4 }'
   )
   local st=$?
-  rm -f "$list" "$hashes"
+  rm -f "$list" "$hashes" "$raw"
   [ "$st" = 0 ] || return 2
 }
 

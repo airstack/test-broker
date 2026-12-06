@@ -301,6 +301,29 @@ test('verify tree (#25): a file of another tree is caught before the tests even 
   assert.equal(existsSync(join(dir, 'left.ts')), false)
 })
 
+test('verify tree (#25): a deleted tracked file is put back; a CRLF blob under text=auto is no mismatch', () => {
+  const d = slot(tmp(), 0, 'exit 0\n')
+  const { dir } = checkout(d)
+  const git = (...args: string[]) => spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).stdout.trim()
+  // a CRLF blob committed before .gitattributes said text=auto: git checks it out as is, and hashing it with the eol
+  // filter would differ
+  writeFileSync(join(dir, 'crlf.txt'), 'a\r\nb\r\n')
+  git('add', 'crlf.txt')
+  git('commit', '-qm', 'crlf')
+  writeFileSync(join(dir, '.gitattributes'), '* text=auto\n')
+  git('add', '.gitattributes')
+  git('commit', '-qm', 'attrs')
+  const c = git('rev-parse', 'HEAD')
+  let r = spawnSync('bash', [join(d, 'cib-wrap.sh'), '--verify-tree', dir, c], { encoding: 'utf8' })
+  assert.equal(r.status, 0, r.stdout)
+  assert.doesNotMatch(r.stdout, /differed/)
+  spawnSync('rm', ['-f', join(dir, 'g.ts')])
+  r = spawnSync('bash', [join(d, 'cib-wrap.sh'), '--verify-tree', dir, c], { encoding: 'utf8' })
+  assert.equal(r.status, 0, r.stdout)
+  assert.match(r.stdout, /1 tracked file\(s\) in \S+ differed from [0-9a-f]{12} after the checkout \(git kept them\): g\.ts/)
+  assert.equal(readFileSync(join(dir, 'g.ts'), 'utf8'), 'g\n')
+})
+
 test('verify tree (#25): a checkout at another commit, or no checkout, is exit 98 (a box fault)', () => {
   const d = slot(tmp(), 0, 'exit 0\n')
   const { dir, a } = checkout(d)
