@@ -20,6 +20,7 @@ if [ -n "$last" ]; then
   [ "$(git rev-list -n1 "$last")" != "$(git rev-parse HEAD)" ] || { echo "release: HEAD is already $last" >&2; exit 1; }
 fi
 git tag -a "$v" -m "test-broker $v"
-git push -q origin "refs/tags/$v"
-gh release create "$v" --verify-tag --title "$v" --generate-notes ${last:+--notes-start-tag "$last"}
+git push -q origin "refs/tags/$v" || { echo "release: the push failed; the tag is local only. Fix it, then: git push origin $v, or git tag -d $v and run again" >&2; exit 1; }
+gh release create "$v" --verify-tag --title "$v" --generate-notes ${last:+--notes-start-tag "$last"} \
+  || { echo "release: $v is pushed but has no GitHub release; make it with: gh release create $v --verify-tag --title $v --generate-notes${last:+ --notes-start-tag $last}" >&2; exit 1; }
 echo "release: $v is $(git rev-parse --short HEAD)${last:+ (since $last)}; install it with scripts/install.sh"

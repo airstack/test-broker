@@ -25,10 +25,11 @@ if [ ! -d "$dest" ]; then
   rm -rf "$tmp" && mkdir -p "$tmp"
   git -C "$src" archive HEAD | tar -x -C "$tmp"
   echo "$sha" > "$tmp/RELEASE"
-  echo "$version" > "$tmp/VERSION"
   mv "$tmp" "$dest"
 fi
 touch "$dest"
+# every install: the sha may have got its tag since its folder was made (install, then release.sh, then install)
+echo "$version" > "$dest/VERSION.tmp" && mv -f "$dest/VERSION.tmp" "$dest/VERSION"
 # the daemon restarts (and cancels its Boat runs) only when a file it runs changed since the release it runs now
 prev=$(cat "$base/current/RELEASE" 2>/dev/null || true)
 restart_daemon=1
