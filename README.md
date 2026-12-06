@@ -48,8 +48,11 @@ not installed by default. See [ci/README.md](ci/README.md).
    test-broker status
    ```
 
-To update, run `git pull` and then `scripts/install.sh` again. The install refuses a checkout with uncommitted
-changes. A restart cancels running Boat runs; local commands go on, without a lease.
+To update, run `git checkout main && git pull` and then `scripts/install.sh` again. To install a given release, check out its tag first
+(`git checkout v0.2.0`; the list: `git tag -l 'v*'` or the GitHub releases page). To roll back, install an older tag.
+The install prints the version it installed and writes it to `~/.local/share/test-broker/current/VERSION`. The
+install refuses a checkout with uncommitted changes. A restart cancels running Boat runs; local commands go on,
+without a lease. The daemon restarts only when a file it runs changed.
 
 To uninstall:
 

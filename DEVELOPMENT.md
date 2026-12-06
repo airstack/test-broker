@@ -17,6 +17,22 @@ For someone changing the code. What it does and how to use it: [README.md](READM
 - A few ci-broker tests need Docker (local container runs); they fail on a machine without it or with a different
   user-namespace setup.
 
+## Releases
+
+- The git tag is the version: `vX.Y.Z` (semver), an annotated tag on a commit of `main`. `package.json` has no
+  version, so a release needs no version-bump PR.
+- Cut one from `main` at `origin/main`, after the PRs it holds are merged:
+  ```bash
+  git checkout main && git pull
+  scripts/release.sh v0.3.0
+  scripts/install.sh
+  ```
+  `release.sh` checks the tag is above the last one, pushes it, and makes a GitHub release whose notes list the
+  PRs merged since the last tag. `install.sh` prints the version (`git describe`; a commit after the last tag
+  shows as `v0.2.0-3-gabc1234`).
+- Bump: patch for fixes, minor for new features or behavior changes, major once there is a stable interface to
+  break (`test-broker usage --json`, the CLI's exit codes).
+
 ## Layout
 
 | dir | what | may import |
