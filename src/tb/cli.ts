@@ -36,6 +36,8 @@ const USAGE = `test-broker — fast admission for local test runs (never queues)
         the repo's advice (a heavy run steered off; TEST_BROKER_CONFIRM="<why>" runs it anyway). --json prints the answer as one JSON line on stdout first.
         --force-load skips the load check (never a lock). Daemon down: runs <command> directly; daemon up but no answer
         in 60s (or an error): runs it directly with TEST_BROKER_CPUS at a quarter of the machine.
+        A Boat run that does not start (exit 3) runs here instead, and prints RESULT: LOCAL-PASS|LOCAL-FAIL; a heavy
+        suite does not: it exits ${EXIT_BUSY} (TEST_BROKER_LOCAL_FALLBACK=1 lets it run here).
   test-broker ask <suite> [--cpus N] [--no-boat] [--json]
         peek: what a run would get now, here and on Boat (per shard: now, a wait for a busy box, a resume or a
         create, and its usual time), the pool, today's budget and the steering checks. Takes no lease, no claim and
@@ -259,12 +261,13 @@ async function cmdRun(argv: string[]): Promise<number> {
   // a Boat run that did not start: the run here gives the RESULT line, and names it (#3)
   let notStartedRun: string | null = null
   const result = (code: number) => {
-    if (notStartedRun) process.stdout.write(`\nRESULT: ${code === 0 ? 'PASS' : 'FAIL'} (local fallback; Boat run ${notStartedRun} not started)\n`)
+    // LOCAL-PASS / LOCAL-FAIL: a script that reads `RESULT: PASS|FAIL` as a gate result does not take this one (#31)
+    if (notStartedRun) process.stdout.write(`\nRESULT: LOCAL-${code === 0 ? 'PASS' : 'FAIL'} (local fallback; Boat run ${notStartedRun} not started)\n`)
     return code
   }
   for (;;) {
     const confirm = process.env.TEST_BROKER_CONFIRM?.trim() || undefined
-    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, noBoat, forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}), ...(notStartedRun ? { fallbackOf: notStartedRun } : {}) }, pid: process.pid, hold: true })
+    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, noBoat, forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}), ...(notStartedRun ? { fallbackOf: notStartedRun } : {}), ...(process.env.TEST_BROKER_LOCAL_FALLBACK === '1' ? { allowLocal: true } : {}) }, pid: process.pid, hold: true })
     // the daemon answers in about a second; a slow one must not hold the dev up (closing drops what it would grant)
     const answer = c.next()
     let m = await within(answer, SLOW_ANSWER_MS)
@@ -289,7 +292,8 @@ async function cmdRun(argv: string[]): Promise<number> {
     }
     if (a.decision === 'busy') {
       c.close()
-      warn(`busy — not started. Retry in about ${a.busy.retryAfterSec}s, ask with fewer --cpus, or run the direct command.`)
+      if (a.busy.noFallback) warn(`Boat run ${notStartedRun} gave no test result (not started, or box faults only), and this heavy suite does not run here instead: not run. Ask again in about ${a.busy.retryAfterSec}s.`)
+      else warn(`busy — not started. Retry in about ${a.busy.retryAfterSec}s, ask with fewer --cpus, or run the direct command.`)
       for (const r of a.busy.reasons) warn(`  ${describeReason(r)}`)
       if (a.busy.boatWhy) warn(`  boat: ${a.busy.boatWhy}`)
       warn(`  ${boxLine(a)}`)

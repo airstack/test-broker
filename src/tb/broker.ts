@@ -7,7 +7,7 @@ import { availableParallelism, freemem, loadavg } from 'node:os'
 import { admitLocal, freeCpus, leasedCpus, type AskFlags, type Box, type BusyReason, type Lease } from './admit.ts'
 import { History } from './history.ts'
 import type { RunsDb, UsageSteer } from './runs-db.ts'
-import { adviceText, judge, type SteerVerdict } from './steer.ts'
+import { adviceText, heavyClass, judge, type SteerVerdict } from './steer.ts'
 import { buildSnapshot } from '../core/snapshot.ts'
 import type { MachineConfig } from './machine-config.ts'
 import { loadRepoConfig, pickPassEnv, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
@@ -21,7 +21,7 @@ export type BoxView = { nproc: number; load1: number; leasedCpus: number; freeCp
 export type Answer =
   | { decision: 'boat'; boat: { run: string; shards: number; follow: string }; box: BoxView }
   | { decision: 'local'; local: { lease: string; cpus: number; locks: string[] }; box: BoxView; boatWhy?: string; peek?: PeekInfo }
-  | { decision: 'busy'; busy: { reasons: BusyReason[]; retryAfterSec: number; boatWhy?: string }; box: BoxView; peek?: PeekInfo }
+  | { decision: 'busy'; busy: { reasons: BusyReason[]; retryAfterSec: number; boatWhy?: string; noFallback?: true }; box: BoxView; peek?: PeekInfo }
   | { decision: 'error'; error: string }
   /** steered: not run; `message` is the facts and the repo's advice; rerun with TEST_BROKER_CONFIRM to run it */
   | { decision: 'advise'; advise: { message: string; checks: string[] } }
@@ -167,6 +167,24 @@ export class Broker {
           void gitInfo(req.root).then((g) => this.record(() => this.d.usage!.setGit(rid, g)))
         })
         return { decision: 'advise', advise: { message: adviceText(v, cfg.advice, suite.name), checks: v.reasons.filter((r) => r.mode === 'advise').map((r) => r.check) } }
+      }
+    }
+    // #31: a heavy suite whose Boat run did not start does not fall back to this machine, unless the caller allows it.
+    // A local run of a heavy suite on a busy machine gives timeouts, and a caller can take its RESULT for a gate result
+    if (typeof req.flags.fallbackOf === 'string' && !req.flags.allowLocal && !dryRun) {
+      // the suite's own `heavy` first: it needs no runs.db
+      let heavy = suite.heavy ?? verdict?.heavy ?? null
+      if (heavy == null && this.d.usage) {
+        try {
+          heavy = heavyClass(this.d.usage, this.cfg.steer, { repo, suite, shape }).heavy
+        } catch (e) {
+          this.d.log(`steer: ${(e as Error).message}`)
+        }
+      }
+      if (heavy) {
+        const boatWhy = `Boat run ${req.flags.fallbackOf} not started, and \`${suite.name}\` is a heavy suite: it does not fall back to this machine (TEST_BROKER_LOCAL_FALLBACK=1 allows it)`
+        this.d.log(`ask ${repo} ${suite.name}: busy (Boat run ${req.flags.fallbackOf} not started; heavy: no local fallback)`)
+        return { decision: 'busy', busy: { reasons: [], retryAfterSec: 60, boatWhy, noFallback: true }, box: this.boxView() }
       }
     }
     let boatWhy: string | undefined

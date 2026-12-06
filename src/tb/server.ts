@@ -28,7 +28,7 @@ export interface Runs {
 export type RunEvent = { t: 'log'; shard: string; data: string } | { t: 'state'; shard?: string; state: string; message?: string } | { t: 'done'; code: number; receipt: string; notStarted?: boolean }
 
 export type Req =
-  | { op: 'ask'; root: string; suite: string; flags?: { cpus?: number; noBoat?: boolean; forceLoad?: boolean; confirm?: string; fallbackOf?: string }; pid?: number; args?: string[]; env?: Record<string, string>; hold?: boolean }
+  | { op: 'ask'; root: string; suite: string; flags?: { cpus?: number; noBoat?: boolean; forceLoad?: boolean; confirm?: string; fallbackOf?: string; allowLocal?: boolean }; pid?: number; args?: string[]; env?: Record<string, string>; hold?: boolean }
   | { op: 'done'; lease: string; code: number }
   | { op: 'status' }
   | { op: 'logs'; run: string; follow?: boolean }

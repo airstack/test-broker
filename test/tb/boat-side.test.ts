@@ -362,9 +362,9 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
   const sock = join(t.root, 'tb.sock')
   await server.listen(sock)
   const BIN = join(import.meta.dirname, '..', '..', 'bin', 'test-broker')
-  const cli = (args: string[]) =>
+  const cli = (args: string[], env: Record<string, string> = {}) =>
     new Promise<{ code: number; out: string; err: string }>((resolve) => {
-      const p = spawn(BIN, args, { cwd: t.work, env: { ...process.env, TEST_BROKER_SOCKET: sock } })
+      const p = spawn(BIN, args, { cwd: t.work, env: { ...process.env, TEST_BROKER_SOCKET: sock, ...env } })
       let out = ''
       let err = ''
       p.stdout.on('data', (d) => (out += d))
@@ -387,7 +387,7 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     assert.match(r2.err, /Boat did not start in time; asking again without Boat/)
     assert.match(r2.out, /LOCAL cpus=2/)
     // #3: the Boat run's not-started receipt gives no RESULT line; the run here gives it, and names the Boat run
-    assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: PASS \(local fallback; Boat run (tb-\S+) not started\)$/m)![0]])
+    assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: LOCAL-PASS \(local fallback; Boat run (tb-\S+) not started\)$/m)![0]])
     assert.match(r2.out, /^Boat run tb-\S+ not started: asking again without Boat$/m)
     // the local run is recorded as the Boat run's fallback, not as the caller's --no-boat
     const fb = usage.runsSince(0).filter((x) => x.whereRan === 'local')
@@ -397,8 +397,26 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
     const r3 = await cli(['run', 'all', '--', 'sh', '-c', 'exit 4'])
     assert.equal(r3.code, 4, r3.err)
-    assert.match(r3.out, /^RESULT: FAIL \(local fallback; Boat run tb-\S+ not started\)$/m)
+    assert.match(r3.out, /^RESULT: LOCAL-FAIL \(local fallback; Boat run tb-\S+ not started\)$/m)
     assert.doesNotMatch(r3.out, /^RESULT: PASS/m)
+    // #31: a heavy suite does not fall back to this machine: busy (75), no RESULT line, no local run
+    const doc = JSON.parse(readFileSync(join(t.work, '.test-broker.json'), 'utf8'))
+    doc.suites.all.heavy = true
+    writeFileSync(join(t.work, '.test-broker.json'), JSON.stringify(doc))
+    t.boat.gate.resume = new Promise(() => {})
+    for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
+    const r4 = await cli(['run', 'all', '--', 'sh', '-c', 'echo LOCAL'])
+    assert.equal(r4.code, 75, r4.err)
+    assert.doesNotMatch(r4.out, /LOCAL/)
+    assert.doesNotMatch(r4.out, /^RESULT:/m)
+    assert.match(r4.err, /Boat run tb-\S+ gave no test result \(not started, or box faults only\), and this heavy suite does not run here instead: not run/)
+    assert.match(r4.err, /heavy suite: it does not fall back to this machine/)
+    // the caller may allow it
+    t.boat.gate.resume = new Promise(() => {})
+    for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
+    const r5 = await cli(['run', 'all', '--', 'sh', '-c', 'echo LOCAL'], { TEST_BROKER_LOCAL_FALLBACK: '1' })
+    assert.equal(r5.code, 0, r5.err)
+    assert.match(r5.out, /^RESULT: LOCAL-PASS \(local fallback; Boat run tb-\S+ not started\)$/m)
   } finally {
     await server.close()
   }
