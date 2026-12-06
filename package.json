@@ -1,6 +1,5 @@
 {
   "name": "test-broker",
-  "version": "0.1.0-beta.1",
   "private": true,
   "type": "module",
   "description": "Fast admission for local test runs: run here with N CPUs, offload to Boat sandboxes, or say busy. Includes the opt-in ci-broker (GitHub runner broker, experimental).",
