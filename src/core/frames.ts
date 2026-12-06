@@ -1,8 +1,14 @@
 // `boat exec --timeout 0` (and --json) prints one JSON frame per line. Turn the frames back into the command's output
 // and remember its exit code. Lines that aren't JSON pass through unchanged.
 
-/** unauthorized: Boat sent a 401 error frame (signed out on this host); the exec never ran */
-export type FrameState = { buf: string; exitCode?: number; unauthorized?: boolean }
+/** unauthorized: Boat sent a 401 error frame (signed out on this host); the exec never ran. notReady: Boat's error
+ *  that the sandbox is not running or not ready (for example `state: updating` while Boat updates it, #26) */
+export type FrameState = { buf: string; exitCode?: number; unauthorized?: boolean; notReady?: string }
+
+/** Boat's answer that a sandbox is not ready for a call (a 409 `machine_not_running`, or "not ready (state: …)" /
+ *  "is updating"): the box is busy with Boat's own work, not broken (#26). Matches an error's text or its JSON. */
+export const NOT_READY_RE = /"code"\s*:\s*"machine_not_running"|is not ready \(state: |\bis updating\b|\(state: updating\)/
+export const isNotReadyText = (s: string) => NOT_READY_RE.test(s)
 
 export const newFrameState = (): FrameState => ({ buf: '' })
 
@@ -28,7 +34,11 @@ function frame(line: string, s: FrameState): string {
     s.unauthorized = true
     return '[boat] 401: Boat is signed out on this host (the operator signs in again)\n'
   }
-  if (f.error !== undefined) return `[boat] ${typeof f.error === 'string' ? f.error : JSON.stringify(f.error)}\n`
+  if (f.error !== undefined) {
+    const text = typeof f.error === 'string' ? f.error : JSON.stringify(f.error)
+    if (f.code === 'machine_not_running' || isNotReadyText(text)) s.notReady = text.slice(0, 300)
+    return `[boat] ${text}\n`
+  }
   return ''
 }
 

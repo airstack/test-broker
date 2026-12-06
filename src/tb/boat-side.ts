@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { CliBoat, type Boat } from '../core/boat.ts'
+import { CliBoat, isNotReady, type Boat } from '../core/boat.ts'
 import { BoxesDb } from '../core/boxes-db.ts'
 import { BoatPool, type BoxFilter, type Placed, type PoolCfg, type PoolResource } from '../core/boatpool.ts'
 import type { BoxRow } from '../core/boxes-db.ts'
@@ -90,7 +90,15 @@ type ShardRun = {
   /** a cancel or a run-wide kill (start deadline, maxSec, an error): set even when the shard was already killed, so a
    *  hung shard never runs again after one */
   stop: string | null
+  /** its box failed under it for a reason of Boat's (its sandbox was not ready: Boat was updating it, #26): it runs
+   *  again on another box, and the box is not charged */
+  notReady?: boolean
 }
+
+/** how long a box Boat said was not ready (updating, #26) gets no new shards */
+export const NOT_READY_HOLD_MS = 10 * 60_000
+/** a second not-ready hold of a box within this long charges it (Boat's updates are rare and short) */
+export const NOT_READY_REPEAT_MS = 2 * 60 * 60_000
 
 /** what in a failed shard's output means the box's disk or filesystem failed, not the code under test */
 /** the key of a slot's incomplete installs in a row (#20): each repo has its own checkout in the slot */
@@ -466,10 +474,37 @@ export class BoatRuns implements BoatSide, Runs {
         this.d.log(`pool environment ${env}: env set failed: ${(e as Error).message.slice(0, 200)}`)
       }
     }
-    if (!('none' in g)) this.lastGate.set(env, g)
-    return 'none' in g
-      ? { none: g.none.replace(/^boat: public environment/, 'Boat: pool environment').replace('--safe-for-third-parties true', '--safe-for-third-parties true --proxy-ai-credentials false') }
-      : g
+    if ('none' in g) return { none: g.none.replace(/^boat: public environment/, 'Boat: pool environment').replace('--safe-for-third-parties true', '--safe-for-third-parties true --proxy-ai-credentials false') }
+    // a box Boat said was not ready (updating, #26) gets no new shards for a while (peeks see the same filter)
+    const allow = g.allow
+    const gate: BoxFilter = { ...g, allow: (b) => !this.isNotReady(b.name) && allow(b) }
+    this.lastGate.set(env, gate)
+    return gate
+  }
+
+  /** Boat said this box's sandbox was not ready (updating) in the last NOT_READY_HOLD_MS (#26). */
+  isNotReady(name: string): boolean {
+    const until = this.notReadyUntil.get(name)
+    if (until == null) return false
+    if (this.d.now() < until) return true
+    this.notReadyUntil.delete(name)
+    return false
+  }
+
+  /** Boat said the box's sandbox is not ready (it is updating it): not a box fault, and the box is not charged. It gets
+   *  no new shards for NOT_READY_HOLD_MS (#26). */
+  private markNotReady(name: string, why: string) {
+    const now = this.d.now()
+    const held = this.isNotReady(name)
+    if (!held) this.d.log(`box ${name}: Boat says its sandbox is not ready (${why.slice(0, 200)}): no new shards for ${NOT_READY_HOLD_MS / 60_000} min; not a box fault`)
+    this.notReadyUntil.set(name, now + NOT_READY_HOLD_MS)
+    // a sandbox that is still not ready after its hold (Boat left it stopped, or stuck updating) is the box's fault
+    // after all: each such hold charges it, so infraFailLimit of them in a row quarantine it
+    if (held) return
+    const seen = (this.notReadySeen.get(name) ?? []).filter((t) => now - t < NOT_READY_REPEAT_MS)
+    seen.push(now)
+    this.notReadySeen.set(name, seen)
+    if (seen.length > 1) this.pool.charge(name, `Boat said its sandbox was not ready ${seen.length} times in ${NOT_READY_REPEAT_MS / 60_000} min: ${why.slice(0, 150)}`)
   }
 
   private async reserve(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry> {
@@ -531,6 +566,10 @@ export class BoatRuns implements BoatSide, Runs {
   private hangs = new Map<string, number[]>()
   /** per box slot (`<box>#<slot>`): attempts whose exec ended with no status (or was killed), fenced by the next */
   private lost = new Map<string, string[]>()
+  /** box → until when it gets no new shards: Boat said its sandbox was not ready (updating, #26) */
+  private notReadyUntil = new Map<string, number>()
+  /** box → when its not-ready holds began (the last NOT_READY_REPEAT_MS): a second one charges the box (#26) */
+  private notReadySeen = new Map<string, number[]>()
   /** box starts in flight: shards that share a box wait on one start */
   private starting = new Map<string, Promise<void>>()
 
@@ -1104,8 +1143,19 @@ export class BoatRuns implements BoatSide, Runs {
     }
     const sum = summarize(first)
     const head = [...(run.tree ? [treeLine(run.tree)] : []), ...(o.cfg.boat!.passEnv.length ? [envLine(o.cfg.boat!.passEnv, o.env ?? {})] : [])]
-    this.finish(run, notStarted ? 3 : sum.pass ? 0 : 1, [...head, sum.text].join('\n'), notStarted)
-    this.endUsage(run, notStarted ? 3 : sum.pass ? 0 : 1, notStarted ? 'not started' : 'done', first)
+    // no test failed: every shard that did not pass lost its box to Boat or a lost connection (#26). Not a FAIL of the
+    // code: the run ends as not started (exit 3), so the client asks again and runs it (here, or on Boat)
+    const failed = first.filter((r) => r.code !== 0)
+    const infraOnly = !notStarted && failed.length > 0 && failed.every((r) => r.infra)
+    if (infraOnly) {
+      const text = sum.text.replace(/RESULT: FAIL$/, 'RESULT: FAIL (no test failed: Boat or box faults only; ask again)')
+      this.d.log(`run ${run.id}: Boat or box faults only (${failed.map((r) => r.name).join(', ')}): ends as not started`)
+      this.finish(run, 3, [...head, text].join('\n'), true)
+      this.endUsage(run, 3, 'infra', first)
+    } else {
+      this.finish(run, notStarted ? 3 : sum.pass ? 0 : 1, [...head, sum.text].join('\n'), notStarted)
+      this.endUsage(run, notStarted ? 3 : sum.pass ? 0 : 1, notStarted ? 'not started' : 'done', first)
+    }
     rmSync(dir, { recursive: true, force: true })
   }
 
@@ -1432,9 +1482,10 @@ export class BoatRuns implements BoatSide, Runs {
     s.log += `\ntest-broker: ${say}\n`
     this.emit(run, { t: 'log', shard: name, data: `test-broker: ${say}\n` })
     s.boxFault = null
+    s.notReady = false
     const second = await this.shardOn(run, s, o, snap, silentSec)
     if (hung) this.hangVerdict(run, from, name, silentSec, second.code !== null && !s.boxFault, !!s.boxFault && s.hung)
-    if (s.boxFault) return { ...second, reason: `box fault on ${from} (${fault}), and again on ${s.box} (${s.boxFault}): it may be the tests, not the boxes` }
+    if (s.boxFault) return { ...second, reason: `box fault on ${from} (${fault}), and again on ${s.box} (${s.boxFault})${second.infra ? '' : ': it may be the tests, not the boxes'}` }
     return second.code === 0 ? { ...second, reason: `ran again on ${s.box} after a box fault on ${from}: ${fault}` } : second
   }
 
@@ -1528,11 +1579,22 @@ export class BoatRuns implements BoatSide, Runs {
 
   private async shardOn(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; env?: Record<string, string>; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
     const name = s.shard.name
-    const result = (code: number | null, reason?: string): ShardResult => ({
-      name, size: s.size, where: `boat:${s.box}${this.d.cfg.boat.packing ? ` slot ${s.slot}` : ''} (${s.how})`, code, secs: Math.round((this.d.now() - s.t0) / 1000), log: s.log, ...(reason ? { reason } : {}),
+    const result = (code: number | null, reason?: string, infra = false): ShardResult => ({
+      name, size: s.size, where: `boat:${s.box}${this.d.cfg.boat.packing ? ` slot ${s.slot}` : ''} (${s.how})`, code, secs: Math.round((this.d.now() - s.t0) / 1000), log: s.log, ...(reason ? { reason } : {}), ...(infra ? { infra: true } : {}),
       ...(s.artifacts ? { artifacts: s.artifacts } : {}),
     })
     const state = (st: string, message?: string) => this.emit(run, { t: 'state', shard: name, state: st, ...(message ? { message } : {}) })
+    // Boat said the box's sandbox is not ready (it is updating it, #26): not a box fault and not the tests. The box is
+    // not charged and gets no new shards for a while; the shard runs again on another box (shard())
+    const notReady = (why: string) => {
+      this.markNotReady(s.box, why)
+      s.notReady = true
+      s.boxFault = `Boat: sandbox not ready (${why.replace(/\s+/g, ' ').slice(0, 160)})`
+      const say = `test-broker: ${s.boxFault} on box ${s.box}: Boat's own work on the box, not the code under test\n`
+      s.log += `\n${say}`
+      this.emit(run, { t: 'log', shard: name, data: say })
+      return result(null, s.boxFault, true)
+    }
     const sig = s.ac.signal
     let id: string | null = null
     let ran = false
@@ -1562,7 +1624,7 @@ export class BoatRuns implements BoatSide, Runs {
       try {
         const dir = slotDir(s.slot)
         const mk = await this.d.boat.exec(id, `mkdir -p "$HOME/cib/${s.slot}" "$HOME/cib/extra"`, { timeoutSec: 60 })
-        if (mk.code !== 0) throw new Error(`mkdir exited ${mk.code}`)
+        if (mk.code !== 0) throw new Error(mk.notReady ? `mkdir: ${mk.notReady}` : `mkdir exited ${mk.code}`)
         await this.d.boat.scp(this.d.wrapScript, id, `${dir}/cib-wrap.sh`)
         await this.d.boat.scp(join(o.cfg.root, o.cfg.boat!.remoteScript), id, `${dir}/remote.sh`)
         if (sn.bundle) await this.d.boat.scp(sn.bundle, id, `${dir}/snapshot.bundle`, { timeoutSec: SEED_UPLOAD_SEC, signal: sig })
@@ -1572,6 +1634,7 @@ export class BoatRuns implements BoatSide, Runs {
         if (sig.aborted) return result(null, s.why ?? 'cancelled')
         // a seed that could not be built here is this machine's fault, not the box's
         if (e instanceof LocalSeedError) return result(null, `seed bundle failed: ${e.message}`)
+        if (isNotReady(e) || (e as Error).message.startsWith('mkdir: ')) return notReady(`upload: ${(e as Error).message}`)
         if (!isUnauthorized(e)) this.pool.charge(s.box, `upload failed: ${(e as Error).message}`)
         return this.startFailed(run, s, `upload to ${s.box} failed: ${(e as Error).message}`, result)
       }
@@ -1621,6 +1684,8 @@ export class BoatRuns implements BoatSide, Runs {
         let carry = ''
         // Boat answered 401 (signed out on this host): the shard never ran, and running it again cannot help
         let signedOut = false
+        // Boat's error that the sandbox is not ready (updating, #26)
+        let unready: string | undefined
         try {
           const ex = await this.d.boat.exec(id, cmd, {
             signal: sig,
@@ -1654,6 +1719,7 @@ export class BoatRuns implements BoatSide, Runs {
             },
           })
           code = ex.code
+          unready = ex.notReady
           if (ex.unauthorized) {
             signedOut = true
             s.why ??= this.auth.why() ?? 'Boat answered 401 (signed out on this host?): the operator must run `boat login`; agents: do not run it, run here or wait (reason: boat-auth)'
@@ -1669,7 +1735,11 @@ export class BoatRuns implements BoatSide, Runs {
           // its exec may still reach the box: every later attempt on this slot fences it first (the kill below may be
           // lost too)
           this.lost.set(slotKey, [...fence, attemptId].slice(-20))
-          await this.d.boat.exec(id, kill, { timeoutSec: 60 }).catch(() => {})
+          const killed = await this.d.boat.exec(id, kill, { timeoutSec: 60 }).catch(() => null)
+          // the exec, or the kill after it, found the sandbox not ready (Boat updates it, #26): a retry on this box fails
+          // at once, so not on this box, and the box is not charged
+          unready ??= killed?.notReady
+          if (!sig.aborted && !signedOut && unready) return notReady(unready)
           if (!sig.aborted) this.pool.charge(s.box, code === 255 ? 'connection lost (exit 255)' : 'no exit status')
           // a lost connection (Boat drops an exec now and then): once more on the same box; the wrapper kills what is left
           if (!sig.aborted && attempt === 1 && !signedOut) {
@@ -1692,7 +1762,9 @@ export class BoatRuns implements BoatSide, Runs {
           // a killed shard (deadline, silence, maxSec) still left its files; a lost box answers nothing, so don't wait on it
           // (a cancel aborts s.fetch: no one is left to read them)
           if (sig.aborted && code !== 255) await this.fetchArtifacts(run, s, id, o.cfg)
-          return result(null, s.why ?? (code === 255 ? 'connection to the box lost (exit 255)' : 'no exit status from boat exec'))
+          // no exit status twice (not a kill of ours): Boat or the box, not the tests (#26). Not exit 255: a test command
+          // can exit 255 itself
+          return result(null, s.why ?? (code === 255 ? 'connection to the box lost (exit 255)' : 'no exit status from boat exec'), !sig.aborted && !signedOut && code === null)
         }
         // an infra code of the repo's remote script: the box failed, not the code under test. Charge it, so a broken
         // box (git gone, a full disk) is quarantined after infraFailLimit in a row and gets no more shards
@@ -2136,6 +2208,11 @@ export class BoatRuns implements BoatSide, Runs {
         this.track(this.d.boat.exec(id, probeKillCommand(), { timeoutSec: 30 }).catch(() => {}))
         this.d.log(`box ${name}: probe stopped (the box left idle)`)
         return { box: name, aborted: true, result: null, faults: [], secs }
+      }
+      // Boat is updating the sandbox (#26): no probe result, and not a box fault
+      if (r.notReady) {
+        this.markNotReady(name, `probe: ${r.notReady}`)
+        return { box: name, aborted: false, result: null, faults: [], secs }
       }
       const res = parseProbe(r.out)
       const faults = r.code === 124 ? [`the probe timed out after ${c.probeTimeoutSec}s`] : r.code !== 0 ? [`the probe exec failed (${r.code == null ? 'no exit status' : `exit ${r.code}`})`] : probeFaults(res, c.probeMinFreeGb)

@@ -14,7 +14,7 @@ export const RUNS_VERSION = 4
 /** runs that ended with nothing (or not all) of the suite run for a reason of test-broker's or Boat's: a Boat run that
  *  never started (exit 3), a broker error (exit 2), a run cut by a daemon restart. Steering never counts them as heavy
  *  runs, nor learns a suite's cost from them. An advised ask (where_ran 'advised') ran nothing either. */
-const NOT_RUN = `where_ran <> 'advised' AND coalesce(ended_how, '') NOT IN ('not started', 'error', 'daemon restart')`
+const NOT_RUN = `where_ran <> 'advised' AND coalesce(ended_how, '') NOT IN ('not started', 'infra', 'error', 'daemon restart')`
 
 const RUNS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS runs (

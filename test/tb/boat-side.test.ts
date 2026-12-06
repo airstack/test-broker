@@ -455,20 +455,27 @@ test('suite args go to passArgs shards only', async () => {
   assert.deepEqual(t.runs.pool.boxes().map((b) => b.env), ['tbx-h1-shared', 'tbx-h1-shared'])
 })
 
-test('a lost connection runs the shard once more on the same box; a second loss fails it', async () => {
-  for (const losses of [1, 2]) {
+test('a lost connection runs the shard once more on the same box; a second loss: exit 255 fails it, no exit status ends it as not started (#26)', async () => {
+  for (const [losses, lost] of [[1, 255], [2, 255], [2, null]] as const) {
     const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
     idleBoxes(t, 1)
     await t.runs.pool.reconcile()
-    let left = losses
-    t.boat.onCommand = (_id, cmd) => (cmd.includes('cib-wrap.sh" ') && !cmd.includes('--kill') && left-- > 0 ? 255 : undefined)
+    let left: number = losses
+    t.boat.onCommand = (_id, cmd) => (cmd.includes('cib-wrap.sh" ') && !cmd.includes('--kill') && left-- > 0 ? { code: lost, out: '' } : undefined)
     const a = await t.ask()
     assert.ok('run' in a)
     const ev = t.collect(a.run)
     await until(() => ev.some((e) => e.t === 'done'), 'done')
     const done = ev.find((e) => e.t === 'done')!
     assert.ok(ev.some((e) => e.t === 'state' && e.state === 'retrying'))
-    assert.equal(done.t === 'done' && done.code, losses === 1 ? 0 : 1, done.t === 'done' ? done.receipt : '')
+    // exit 255 twice may be the test command's own code: a failure. No exit status twice: no test failed, so the run
+    // ends as not started and the client asks again (#26)
+    const want = losses === 1 ? 0 : lost === 255 ? 1 : 3
+    assert.equal(done.t === 'done' && done.code, want, done.t === 'done' ? done.receipt : '')
+    if (want === 3) {
+      assert.ok(done.t === 'done' && done.notStarted)
+      assert.match(done.t === 'done' ? done.receipt : '', /RESULT: FAIL \(no test failed: Boat or box faults only; ask again\)/)
+    }
   }
 })
 
@@ -1909,6 +1916,86 @@ test('signed out (#14): a 401 on the shard exec is not run again, charges no box
   assert.doesNotMatch(r.out + r.receipt, /run `boat login`"/)
   assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
   assert.equal(t.runs.status().auth.signedOut, true)
+})
+
+// ---- a sandbox Boat is updating (#26)
+
+test('updating (#26): a lost exec on a box Boat is updating runs the shard on another box, not the same one; the box is not charged', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
+  const b = poolBox(t)
+  await t.runs.pool.reconcile()
+  let wraps = 0
+  t.boat.onCommand = (id, cmd) => {
+    if (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill') || id !== b.id) return undefined
+    wraps++
+    // Boat starts updating the sandbox under the shard: the exec ends with no exit status, the kill gets "not ready"
+    t.boat.updating.add(id)
+    return { code: null, out: '' }
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.receipt)
+  assert.equal(wraps, 1, 'not run again on the updating box')
+  assert.match(r.out, /Boat: sandbox not ready \(Sandbox bx_\d+ is not ready \(state: updating\)/)
+  assert.match(r.receipt, /ran again on .* after a box fault on /)
+  const row = t.runs.pool.boxes().find((x) => x.name === b.name)!
+  assert.equal(row.infraFails, 0, 'not charged')
+  assert.notEqual(row.state, 'quarantined')
+  assert.equal(t.runs.isNotReady(b.name), true, 'no new shards for a while')
+  assert.ok(t.logs.some((l) => /Boat says its sandbox is not ready .*not a box fault/.test(l)))
+})
+
+test('updating (#26): an upload to a box Boat is updating moves the shard to another box, and charges no box', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
+  const b = poolBox(t)
+  await t.runs.pool.reconcile()
+  t.boat.updating.add(b.id)
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.receipt)
+  assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
+  // the next run does not pick the updating box while the hold lasts
+  t.boat.updating.delete(b.id)
+  const before = t.boat.calls.filter((c) => c === `exec ${b.id}`).length
+  const a2 = await t.ask()
+  assert.ok('run' in a2, JSON.stringify(a2))
+  assert.equal((await runToEnd(t, a2.run)).code, 0)
+  assert.equal(t.boat.calls.filter((c) => c === `exec ${b.id}`).length, before, 'no shard on the held box')
+})
+
+test('updating (#26): a box still not ready after its hold is charged, so a sandbox Boat leaves stuck is quarantined in the end', async () => {
+  let now = Date.now()
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }], now: () => now })
+  const b = poolBox(t)
+  await t.runs.pool.reconcile()
+  const mark = (t.runs as unknown as { markNotReady: (n: string, why: string) => void }).markNotReady.bind(t.runs)
+  const fails = () => t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails
+  mark(b.name, 'state: updating')
+  mark(b.name, 'state: updating')
+  assert.equal(fails(), 0, 'one hold: not charged')
+  now += 11 * 60_000
+  assert.equal(t.runs.isNotReady(b.name), false, 'the hold ends')
+  mark(b.name, 'state: updating')
+  assert.equal(fails(), 1, 'not ready again after its hold: charged')
+})
+
+test('updating (#26): with no other box, a shard on an updating box ends the run as not started, not FAIL', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }], cfg: (c) => (c.boat.maxBoxes = 1) })
+  const b = poolBox(t)
+  await t.runs.pool.reconcile()
+  t.boat.onCommand = (id, cmd) => {
+    if (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill')) return undefined
+    t.boat.updating.add(id)
+    return { code: null, out: '' }
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 3, r.receipt)
+  assert.match(r.receipt, /no test failed: Boat or box faults only/)
+  assert.equal(t.runs.pool.boxes().find((x) => x.name === b.name)!.infraFails, 0)
 })
 
 // ---- OOM kills (#18)
