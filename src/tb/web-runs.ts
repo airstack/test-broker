@@ -26,14 +26,11 @@ export type RunRow = {
   planHours: number | null
   /** the sum over its shards; null: no shard printed a test count (a local run, typecheck, lint) */
   tests: { passed: number; failed: number; skipped: number } | null
-  /** failing test names its shards gave (at most 20) */
-  failing: string[]
   boxes: string[]
 }
 
 export function runRow(r: UsageRun): RunRow {
   let tests: RunRow['tests'] = null
-  const failing: string[] = []
   for (const s of r.shards ?? []) {
     const t = s.log?.tests
     if (t) {
@@ -42,13 +39,12 @@ export function runRow(r: UsageRun): RunRow {
       tests.failed += t.failed
       tests.skipped += t.skipped
     }
-    for (const f of s.log?.failing ?? []) if (failing.length < 20) failing.push(f)
   }
   return {
     id: r.id, repo: r.repo, worktree: r.root, branch: r.branch, head: r.head, suite: r.suite, shape: r.shape, argsN: r.argsN, where: r.whereRan, boatWhy: r.boatWhy,
     startedAt: new Date(r.startedAt).toISOString(), secs: r.endedAt != null ? Math.round((r.endedAt - r.startedAt) / 1000) : null,
     exitCode: r.exitCode, endedHow: r.endedHow, result: runResult(r), planHours: r.planHours == null ? null : Math.round(r.planHours * 100) / 100,
-    tests, failing, boxes: (r.shards ?? []).map((s) => s.box),
+    tests, boxes: (r.shards ?? []).map((s) => s.box),
   }
 }
 

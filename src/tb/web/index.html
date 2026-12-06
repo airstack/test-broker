@@ -234,8 +234,8 @@ let shown = [];
 function tipHtml(r) {
   const t = r.tests;
   return `<b>${t.passed + t.failed + t.skipped} tests</b> · <span class="ok">${t.passed} passed</span> · <span class="${t.failed ? "bad" : "muted"}">${t.failed} failed</span> · <span class="muted">${t.skipped} skipped</span>`
-    + (r.failing.length ? `<div style="margin-top:6px"><b class="bad">Failing:</b>${r.failing.map(f => `<div class="mono">${esc(f)}</div>`).join("")}</div>` : "")
-    + (r.boxes.length > 1 ? `<div class="muted" style="margin-top:6px">summed over ${r.boxes.length} shards</div>` : "");
+    + (r.boxes.length > 1 ? `<div class="muted" style="margin-top:4px">summed over ${r.boxes.length} shards</div>` : "")
+    + (r.tests.failed ? `<div class="muted" style="margin-top:4px">click the row for the failing tests</div>` : "");
 }
 function showTip(e) {
   const td = e.target.closest?.("[data-tip]"), tip = $("#tip");
@@ -250,7 +250,7 @@ document.addEventListener("mouseover", showTip);
 
 const COLS = [
   ["run", "run"], ["started", "started"], ["repo", "repo"], ["suite", "suite"], ["where", "where"],
-  ["tests", "ok / fail / skip", "num", "Passed / failed / skipped, summed over the run's shards. Hover a cell for the total and the failing tests. — : no test count (a local run, typecheck, lint). Sorts by failed, then passed."],
+  ["tests", "ok / fail / skip", "num", "Passed / failed / skipped, summed over the run's shards. Hover a cell for the total; the run page lists the failing tests. — : no test count (a local run, typecheck, lint). Sorts by failed, then passed."],
   ["time", "time", "num", "Wall-clock time from the start of the run to its end"],
   ["planHours", "plan h", "num", "Boat quota the run used, in plan hours: 1 = 4 CPUs for an hour (a default box for an hour; a large box uses 2 an hour). Summed over the shards. 0: a local run."],
   ["result", "result", "", "Sorts failed, advised, other, running, passed"],

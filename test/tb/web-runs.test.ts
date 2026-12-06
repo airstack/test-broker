@@ -43,7 +43,6 @@ test('web runs: the range, the filters and the counts; tests summed over shards'
   assert.deepEqual(p.counts, { all: 3, failed: 1, advised: 1, passed: 1, running: 0, other: 0 })
   assert.deepEqual(p.runs.map((r) => r.id), ['r2', 'r3', 'r4'])
   assert.deepEqual(p.runs[0].tests, { passed: 15, failed: 3, skipped: 1 })
-  assert.deepEqual(p.runs[0].failing, ['t0', 't1'])
   assert.deepEqual(p.repos, ['o/a', 'o/b'])
   assert.deepEqual(runsPage(d, q('from=2026-12-05'), NOW).runs.map((r) => r.id), ['r1'])
   assert.equal(runsPage(d, q('from=2026-12-05&to=2026-12-06'), NOW).total, 4)
