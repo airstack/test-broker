@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>test-broker</title>
+<!--BRIDGE_API-->
+<style>
+:root { color-scheme: light dark; --bg: #f7f7f8; --card: #fff; --text: #1d1d20; --muted: #6b6b75; --line: #e3e3e8; --ok: #1a7f37; --bad: #c62828; --warn: #a15c00; --run: #1f6feb; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+@media (prefers-color-scheme: dark) { :root { --bg: #151517; --card: #1e1e21; --text: #e6e6ea; --muted: #9a9aa5; --line: #303036; --ok: #3fb950; --bad: #f47067; --warn: #d29922; --run: #58a6ff; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; z-index: 2; }
+header h1 { font-size: 16px; margin: 0 8px 0 0; }
+nav { display: flex; gap: 4px; }
+nav button, .btn { background: none; border: 1px solid transparent; color: var(--muted); padding: 5px 10px; border-radius: 6px; cursor: pointer; font: inherit; }
+nav button.on { color: var(--text); border-color: var(--line); background: var(--bg); }
+.btn { border-color: var(--line); color: var(--text); }
+.pills { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.pill { padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); font-size: 12px; color: var(--muted); white-space: nowrap; }
+.pill.ok { color: var(--ok); } .pill.bad { color: var(--bad); border-color: var(--bad); } .pill.warn { color: var(--warn); }
+main { padding: 16px; max-width: 1500px; margin: 0 auto; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 16px; overflow-x: auto; }
+.card h2 { font-size: 14px; margin: 0 0 8px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.tile .k { color: var(--muted); font-size: 12px; } .tile .v { font-size: 20px; font-weight: 600; } .tile .s { color: var(--muted); font-size: 12px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; vertical-align: top; }
+th { color: var(--muted); font-weight: 500; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.click { cursor: pointer; } tr.click:hover td { background: var(--bg); }
+.mono { font-family: var(--mono); font-size: 12px; }
+.muted { color: var(--muted); }
+.ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .run { color: var(--run); }
+.wrap { white-space: normal; max-width: 420px; }
+pre.log { font-family: var(--mono); font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 10px; margin: 0; max-height: 70vh; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+input, select { font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--text); }
+.err { color: var(--bad); }
+dialog { border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--text); max-width: 420px; width: 90%; }
+dialog::backdrop { background: rgba(0,0,0,.4); }
+</style>
+</head>
+<body>
+<header>
+  <h1>test-broker</h1>
+  <nav id="nav">
+    <button data-v="runs" class="on">Runs</button>
+    <button data-v="boxes">Boxes</button>
+    <button data-v="usage">Usage</button>
+  </nav>
+  <div class="pills" id="pills"></div>
+</header>
+<main id="main"><p class="muted">Loading…</p></main>
+
+<dialog id="login">
+  <form method="dialog">
+    <p id="loginmsg" style="margin-top:0"></p>
+    <input type="password" id="token" autocomplete="off" style="width:100%" required>
+    <p class="row" style="margin-bottom:0"><button class="btn" value="ok">Save</button></p>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+const STORE = "test-broker-web.token";
+const META = document.querySelector('meta[name="tb-bridge-api"]');
+// Inside the proxy panel the page is at /v0/resource/plugins/<plugin>/<panel path>/ and its data comes through the
+// management route the bridge forwards: /v0/management/<plugin>/<panel path>/api?path=/api/... (or the configured one).
+const RES = /^\/v0\/resource\/plugins\/([^/]+)\/(.+?)\/?$/.exec(location.pathname);
+const BRIDGED = !!RES;
+const API_BASE = META ? META.content : RES ? `/v0/management/${RES[1]}/${RES[2]}/api` : null;
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const num = (n, d = 1) => n == null ? "—" : Number(n).toFixed(d);
+const ago = iso => { if (!iso) return "—"; const s = (Date.now() - Date.parse(iso)) / 1000; return s < 90 ? `${Math.round(s)}s ago` : s < 5400 ? `${Math.round(s / 60)}m ago` : s < 129600 ? `${(s / 3600).toFixed(1)}h ago` : `${Math.round(s / 86400)}d ago`; };
+const dur = s => s == null ? "—" : s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${(s / 60).toFixed(1)}m` : `${(s / 3600).toFixed(1)}h`;
+const shortWt = w => String(w ?? "").split("/").slice(-1)[0];
+const shortBox = b => String(b ?? "").replace(/^tbx-[^-]+-[^-]+-/, "");
+
+function token() { return localStorage.getItem(STORE) || ""; }
+let pendingAsk = null;
+function askToken(msg) {
+  if (pendingAsk) return pendingAsk;
+  pendingAsk = new Promise(resolve => {
+    $("#loginmsg").textContent = msg || (BRIDGED ? "Enter the proxy management key. It is kept in this browser only." : "Enter the test-broker web token (~/.config/test-broker/web-token). It is kept in this browser only.");
+    $("#token").value = "";
+    const dlg = $("#login");
+    dlg.onclose = () => { const v = $("#token").value.trim(); if (v) localStorage.setItem(STORE, v); pendingAsk = null; resolve(v); };
+    dlg.showModal();
+  });
+  return pendingAsk;
+}
+
+async function api(path, params = {}) {
+  const q = new URLSearchParams();
+  if (BRIDGED) q.set("path", path);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") q.set(k, v);
+  const url = (BRIDGED ? API_BASE : path) + (q.toString() ? "?" + q : "");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let t = token();
+    if (!t) t = await askToken();
+    const res = await fetch(url, { headers: { "Authorization": "Bearer " + t } });
+    if (res.status === 401) {
+      if (token() === t) localStorage.removeItem(STORE);
+      if (!token()) await askToken("That key was not accepted. Try again.");
+      continue;
+    }
+    const text = await res.text();
+    let data; try { data = JSON.parse(text); } catch { data = { error: text.slice(0, 200) }; }
+    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    return data;
+  }
+  throw new Error("unauthorized");
+}
+
+const state = { view: "runs", run: null, days: 7, repo: "", logAtBottom: true };
+let timer = null;
+
+function pills(st) {
+  const P = [];
+  if (!st) { $("#pills").innerHTML = `<span class="pill bad">daemon: no answer</span>`; return; }
+  P.push(`<span class="pill ok">daemon up</span>`);
+  const b = st.boat;
+  if (b) {
+    if (b.auth?.signedOut) P.push(`<span class="pill bad">Boat signed out</span>`);
+    if (b.outage?.paused) P.push(`<span class="pill bad">Boat outage pause${b.outage.until ? " until " + new Date(b.outage.until).toLocaleTimeString() : ""}</span>`);
+    const by = {}; for (const x of b.boxes || []) by[x.state] = (by[x.state] || 0) + 1;
+    P.push(`<span class="pill">boxes: ${Object.entries(by).map(([k, v]) => `${v} ${esc(k)}`).join(", ") || "none"}</span>`);
+    const live = (b.runs || []).filter(r => !r.done).length;
+    P.push(`<span class="pill ${live ? "run" : ""}">${live} run(s) live</span>`);
+  }
+  if (st.box) P.push(`<span class="pill">local: load ${num(st.box.load1)} / ${st.box.nproc} CPUs, ${st.box.leasedCpus} leased</span>`);
+  $("#pills").innerHTML = P.join("");
+}
+
+function codeCell(r) {
+  if (r.endedAt == null && r.exitCode == null) return `<span class="run">running</span>`;
+  const c = r.exitCode;
+  const cls = c === 0 ? "ok" : c === 3 || c === 76 ? "warn" : "bad";
+  return `<span class="${cls}">${c ?? "—"}</span>${r.endedHow && r.endedHow !== "done" ? ` <span class="muted">${esc(r.endedHow)}</span>` : ""}`;
+}
+
+async function viewRuns() {
+  const [st, u] = await Promise.all([api("/api/status").catch(() => null), api("/api/usage", { days: 1, runs: 1, repo: state.repo })]);
+  pills(st);
+  const live = (st?.boat?.runs || []).filter(r => !r.done);
+  const liveRows = live.map(r => `<tr class="click" data-run="${esc(r.id)}"><td class="mono">${esc(r.id)}</td><td>${esc(r.repo)}</td><td>${esc(r.suite)}</td><td>${r.shards.map(s => `${esc(s.name)} → ${esc(shortBox(s.box))}${s.started ? "" : " <span class=muted>(starting)</span>"}`).join("<br>")}</td></tr>`).join("");
+  const runs = u.runs || [];
+  const rows = runs.slice(0, 300).map(r => `<tr class="click" data-run="${esc(r.id)}">
+    <td class="mono">${esc(r.id)}</td><td>${ago(r.startedAt)}</td><td>${esc(r.suite)}${r.shape === "narrowed" ? ` <span class="muted">(${r.argsN} args)</span>` : ""}</td>
+    <td>${esc(r.where)}${r.boatWhy ? ` <span class="muted wrap">${esc(r.boatWhy)}</span>` : ""}</td><td class="num">${dur(r.secs)}</td><td>${codeCell(r)}</td>
+    <td class="num">${num(r.planHours, 2)}</td><td>${esc(r.branch || "")}</td><td class="muted">${esc(shortWt(r.worktree))}</td>
+    <td>${(r.shards || []).map(s => esc(shortBox(s.box))).join(", ")}</td></tr>`).join("");
+  $("#main").innerHTML = `
+    <div class="card"><h2>Live Boat runs (${live.length})</h2>${live.length ? `<table><tr><th>run</th><th>repo</th><th>suite</th><th>shards → box</th></tr>${liveRows}</table>` : `<p class="muted">No Boat run is running now.</p>`}</div>
+    <div class="card"><div class="row"><h2 style="margin:0">Runs today (UTC), newest first: ${runs.length}</h2>
+      <input id="repo" placeholder="owner/name (all repos)" value="${esc(state.repo)}" size="24"></div>
+      <table><tr><th>run</th><th>started</th><th>suite</th><th>where</th><th class="num">time</th><th>exit</th><th class="num">plan h</th><th>branch</th><th>worktree</th><th>boxes</th></tr>${rows}</table>
+      ${runs.length > 300 ? `<p class="muted">Showing the newest 300.</p>` : ""}</div>`;
+  for (const tr of document.querySelectorAll("tr[data-run]")) tr.onclick = () => go("run", tr.dataset.run);
+  const repo = $("#repo"); repo.onchange = () => { state.repo = repo.value.trim(); render(); };
+}
+
+async function viewRun() {
+  const id = state.run;
+  const [lg, u] = await Promise.all([api("/api/log", { run: id }), api("/api/usage", { days: 3, runs: 1 }).catch(() => null)]);
+  const r = (u?.runs || []).find(x => x.id === id);
+  const pre = $("#log");
+  if (pre) state.logAtBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+  const shards = r?.shards?.length ? `<table><tr><th>shard</th><th>box</th><th>size</th><th class="num">time</th><th>exit</th><th>how</th><th>tests</th><th>failing</th></tr>${r.shards.map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${esc(shortBox(s.box))}</td><td>${esc(s.size)}</td><td class="num">${dur(s.secs)}</td><td class="${s.code === 0 ? "ok" : s.code == null ? "run" : "bad"}">${s.code ?? "—"}</td><td>${esc(s.how)}</td><td>${s.log?.tests ? `${s.log.tests.passed} ok, ${s.log.tests.failed} failed, ${s.log.tests.skipped} skipped` : "—"}</td><td class="wrap mono">${(s.log?.failing || []).map(esc).join("<br>")}</td></tr>`).join("")}</table>` : "";
+  $("#main").innerHTML = `
+    <div class="row"><button class="btn" id="back">← Runs</button><strong class="mono">${esc(id)}</strong>
+      ${r ? `<span>${esc(r.repo)} · ${esc(r.suite)} · ${esc(r.branch || "")} · <span class="mono">${esc((r.head || "").slice(0, 10))}</span> · ${esc(r.where)} · started ${ago(r.startedAt)}</span>` : ""}
+      <span>${lg.done ? `exit <span class="${lg.done.code === 0 ? "ok" : "bad"}">${lg.done.code}</span>` : `<span class="run">running (refreshes every 3 s)</span>`}</span></div>
+    ${r ? `<div class="card"><h2>Shards</h2>${shards || '<p class="muted">No Boat shards (a local run).</p>'}<p class="muted mono">${esc(r.worktree)}</p></div>` : ""}
+    <div class="card"><h2>Log${lg.truncated ? " (the last 2 MB)" : ""}</h2><pre class="log" id="log">${esc(lg.text)}${lg.done?.receipt ? "\n" + esc(lg.done.receipt) : ""}</pre></div>`;
+  $("#back").onclick = () => go("runs");
+  const p = $("#log"); if (state.logAtBottom) p.scrollTop = p.scrollHeight;
+  return !lg.done;
+}
+
+async function viewBoxes() {
+  const [st, bx] = await Promise.all([api("/api/status").catch(() => null), api("/api/boxes")]);
+  pills(st);
+  const byName = {}; for (const b of st?.boat?.boxes || []) byName[b.name] = b;
+  const cls = s => s === "busy" ? "run" : s === "idle" ? "ok" : s === "quarantined" ? "bad" : "muted";
+  const rows = bx.boxes.map(b => { const x = byName[b.name] || {}; return `<tr>
+    <td class="mono">${esc(b.name)}</td><td>${esc(b.size)}</td><td class="${cls(b.state)}">${esc(b.state)}</td>
+    <td class="num">${x.units != null ? `${x.unitsUsed}/${x.units}` : "—"}</td><td class="num">${b.score != null ? b.score.toFixed(2) : "—"}</td><td class="num">${b.samples}</td>
+    <td class="num">${b.probe ? b.probe.score.toFixed(2) : "—"}</td><td class="num">${b.steal ? Math.round(b.steal.pct) + "%" : "—"}</td><td>${esc(x.lastRepo || "")}</td>
+    <td class="wrap">${[b.slow ? `slow${b.slowMin != null ? ` for ${b.slowMin} min` : ""}` : "", b.drain ? `drained (${esc(b.drain.by)}: ${esc(b.drain.reason)})` : "", b.infraFails ? `${b.infraFails} infra fail(s)` : "", x.reason ? esc(x.reason) : "", b.probing ? "probing now" : ""].filter(Boolean).join("; ")}</td></tr>`; }).join("");
+  const s = bx.speed;
+  $("#main").innerHTML = `<div class="card"><h2>Boat boxes (${bx.boxes.length})</h2>
+    <p class="muted">Speed: mode ${esc(s.mode)}; slow at ${s.slowAt}× after ${s.minSamples}+ shards. Score: time against the other boxes (1 = average, higher = slower).</p>
+    <table><tr><th>box</th><th>size</th><th>state</th><th class="num">units used</th><th class="num">score</th><th class="num">shards</th><th class="num">probe</th><th class="num">steal</th><th>last repo</th><th>notes</th></tr>${rows}</table></div>`;
+}
+
+async function viewUsage() {
+  const u = await api("/api/usage", { days: state.days, repo: state.repo });
+  const t = u.today || {};
+  const repos = [...new Set(u.days.flatMap(d => Object.keys(d.repos)))].sort();
+  const dayRows = u.days.slice().reverse().flatMap(d => Object.entries(d.repos).map(([repo, x]) => `<tr><td>${esc(d.day)}</td><td>${esc(repo)}</td><td class="num">${x.runs}</td><td class="num">${x.boat}</td><td class="num">${x.local}</td><td class="num ${x.failed ? "bad" : ""}">${x.failed}</td><td class="num">${num(x.cpuMin / 60, 1)}</td><td class="num">${num(x.shardHours, 2)}</td><td class="num">${num(x.boxHours, 2)}</td></tr>`)).join("");
+  const suiteRows = (u.suites || []).slice(0, 25).map(s => `<tr><td>${esc(s.repo)}</td><td>${esc(s.suite)}</td><td>${esc(s.shape)}</td><td class="num">${s.runs}</td><td class="num">${num(s.medianCpuMin, 1)}</td><td class="num">${num(s.shardHours, 2)}</td><td class="num">${s.boat}</td><td class="num">${s.local}</td><td>${s.heavy ? "heavy" : ""}</td></tr>`).join("");
+  const pct = t.target ? Math.round(100 * t.boxHours / t.target) : null;
+  $("#main").innerHTML = `
+    <div class="row"><label>Days <select id="days">${[1, 3, 7, 14, 30, 90].map(n => `<option ${n === state.days ? "selected" : ""}>${n}</option>`).join("")}</select></label>
+      <label>Repo <select id="urepo"><option value="">all</option>${repos.concat(state.repo && !repos.includes(state.repo) ? [state.repo] : []).map(r => `<option ${r === state.repo ? "selected" : ""}>${esc(r)}</option>`).join("")}</select></label>
+      <span class="muted">Plan hours: 1 = a default Boat box for an hour; a large box is 2 per hour. Days are UTC.</span></div>
+    <div class="tiles">
+      <div class="tile"><div class="k">Box hours today</div><div class="v ${pct != null && pct > 100 ? "bad" : ""}">${num(t.boxHours, 1)}</div><div class="s">target ${num(t.target, 1)}${pct != null ? ` (${pct}%)` : ""}</div></div>
+      <div class="tile"><div class="k">Boat, last 24 h</div><div class="v">${num(t.boatLast24h, 1)}</div><div class="s">plan hours</div></div>
+      <div class="tile"><div class="k">Plan hours left</div><div class="v">${num(t.hoursLeft, 1)}</div><div class="s">${t.walletHours != null ? `+ ${num(t.walletHours, 0)} from the wallet` : ""}</div></div>
+      <div class="tile"><div class="k">Days left in period</div><div class="v">${num(t.daysLeft, 1)}</div><div class="s">${t.at ? "Boat checked " + ago(new Date(t.at).toISOString()) : ""}</div></div>
+    </div>
+    <div class="card"><h2>Per day and repo</h2><table><tr><th>day</th><th>repo</th><th class="num">runs</th><th class="num">Boat</th><th class="num">local</th><th class="num">failed</th><th class="num">CPU h</th><th class="num">shard h</th><th class="num">box h</th></tr>${dayRows}</table></div>
+    <div class="card"><h2>Costliest suites</h2><table><tr><th>repo</th><th>suite</th><th>shape</th><th class="num">runs</th><th class="num">median CPU min</th><th class="num">shard h</th><th class="num">Boat</th><th class="num">local</th><th></th></tr>${suiteRows}</table></div>`;
+  $("#days").onchange = e => { state.days = Number(e.target.value); render(); };
+  $("#urepo").onchange = e => { state.repo = e.target.value; render(); };
+}
+
+function go(view, run) {
+  state.view = view; state.run = run || null; state.logAtBottom = true;
+  location.hash = view === "run" ? "run=" + encodeURIComponent(run) : view;
+  render();
+}
+
+let gen = 0;
+async function render() {
+  clearTimeout(timer);
+  const my = ++gen;
+  for (const b of document.querySelectorAll("#nav button")) b.classList.toggle("on", b.dataset.v === (state.view === "run" ? "runs" : state.view));
+  let again = 0;
+  try {
+    if (state.view === "runs") { await viewRuns(); again = 5000; }
+    else if (state.view === "run") { again = (await viewRun()) ? 3000 : 0; }
+    else if (state.view === "boxes") { await viewBoxes(); again = 5000; }
+    else if (state.view === "usage") { await viewUsage(); again = 60000; }
+  } catch (e) {
+    if (my !== gen) return;
+    $("#main").innerHTML = `<div class="card"><p class="err">${esc(e.message)}</p><p class="muted">Trying again in 10 s.</p></div>`;
+    again = 10000;
+  }
+  if (my === gen && again) timer = setTimeout(() => { if (!document.hidden && !$("#login").open) render(); else timer = setTimeout(render, again); }, again);
+}
+
+for (const b of document.querySelectorAll("#nav button")) b.onclick = () => go(b.dataset.v);
+function fromHash() {
+  const h = decodeURIComponent(location.hash.slice(1));
+  if (h.startsWith("run=")) { state.view = "run"; state.run = h.slice(4); }
+  else if (["runs", "boxes", "usage"].includes(h)) state.view = h;
+}
+window.onhashchange = () => { const v = state.view, r = state.run; fromHash(); if (v !== state.view || r !== state.run) render(); };
+fromHash();
+render();
+</script>
+</body>
+</html>

@@ -136,6 +136,25 @@ Boat is off by default. To turn it on:
 Code goes to a box as a git bundle of your working tree (a snapshot), never from GitHub. The boxes' Boat environment
 injects no secrets.
 
+## Web view (read-only)
+
+`scripts/install.sh` also runs `test-broker-web`, a read-only web page of the daemon: live and recent runs, a run's
+log (it refreshes while the run goes on), the Boat boxes and usage. It is its own service, so a fault in it never
+touches the daemon or its runs. It has no route that changes anything.
+
+- Open `http://127.0.0.1:18100/ui/` and enter the token from `~/.config/test-broker/web-token` (made at install).
+  The browser keeps it.
+- To listen on more addresses (for example your Tailscale address), set them in `~/.config/test-broker/web.json`,
+  then run `systemctl --user restart test-broker-web`:
+  ```json
+  { "listen": ["127.0.0.1:18100", "100.64.0.1:18100"] }
+  ```
+  An address that is not up yet (Tailscale not started) is tried again every 30 s.
+- Behind a proxy panel bridge (for example the CLIProxyAPI usage-server plugin), the bridge sends the token as
+  `X-Bridge-Token`. The page finds its data path from its own URL, or from `"bridgeApi": "/v0/management/..."` in
+  `web.json`.
+- `journalctl --user -u test-broker-web` is its log.
+
 ## Where things are
 
 | path | what |
@@ -144,6 +163,7 @@ injects no secrets.
 | `~/.local/state/test-broker/` | state: `runs.db` (run history), `boxes.db`, run logs, `test-brokerd.log` |
 | `$XDG_RUNTIME_DIR/test-broker.sock` | the daemon's socket |
 | `journalctl --user -u test-brokerd` | the service log |
+| `~/.config/test-broker/web.json`, `web-token` | the web view's addresses and token |
 
 The full reference (Boat pools, packing, the warm pool, steering, slow boxes, usage reports) is in
 [docs/test-broker.md](docs/test-broker.md).

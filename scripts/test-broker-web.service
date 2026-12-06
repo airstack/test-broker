@@ -1,0 +1,13 @@
+# written by scripts/install.sh; do not edit (re-run the install)
+[Unit]
+Description=test-broker-web (read-only web view of test-brokerd)
+
+[Service]
+Environment=PATH=@PATH@
+ExecStart=@BIN@
+Restart=always
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -63,9 +63,9 @@ const USAGE = `test-broker — fast admission for local test runs (never queues)
         steering counts; --runs lists every run (worktree, branch, suite, cost, result, steering)
 `
 
-type Msg = { t: 'answer'; answer: Answer } | { t: 'run'; run: string; event: RunEvent } | { t: 'status'; [k: string]: unknown } | { t: 'ok' } | { t: 'reset'; boxes: number } | { t: 'boxes'; [k: string]: unknown } | { t: 'drain'; box: string; state: string; deleted: boolean } | { t: 'undrain'; box: string; was: { by: string; reason: string } } | { t: 'probe'; [k: string]: unknown } | { t: 'end' } | { t: 'error'; error: string }
+export type Msg = { t: 'answer'; answer: Answer } | { t: 'run'; run: string; event: RunEvent } | { t: 'status'; [k: string]: unknown } | { t: 'ok' } | { t: 'reset'; boxes: number } | { t: 'boxes'; [k: string]: unknown } | { t: 'drain'; box: string; state: string; deleted: boolean } | { t: 'undrain'; box: string; was: { by: string; reason: string } } | { t: 'probe'; [k: string]: unknown } | { t: 'end' } | { t: 'error'; error: string }
 
-class Conn {
+export class Conn {
   private buf = ''
   private waiters: ((m: Msg | null) => void)[] = []
   private queue: (Msg | null)[] = []
