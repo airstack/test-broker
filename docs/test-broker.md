@@ -277,9 +277,16 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   and runs the suite here. Before, it ended as a failure (exit 1), so callers saw failing tests during a Boat outage
   (2026-11-23, 06:10-06:27 UTC) and wrote `--no-boat` into briefs. A failed resume charges the box like a failed
   upload: after `infraFailLimit` (3) in a row it is quarantined, and the next shard gets another box.
-- The output of such a fallback has one `RESULT:` line, from the run here: `RESULT: PASS (local fallback; Boat run
-  <run> not started)` (or `FAIL`), and the exit code is the run's. The not-started Boat receipt says
-  `Boat run <run> not started: asking again without Boat` in place of its `RESULT: FAIL`.
+- The output of such a fallback has one `RESULT:` line, from the run here: `RESULT: LOCAL-PASS (local fallback; Boat
+  run <run> not started)` (or `LOCAL-FAIL`), and the exit code is the run's. `LOCAL-` keeps a script that reads
+  `RESULT: PASS|FAIL` as a gate result from taking a local fallback for one (#31). The not-started Boat receipt says
+  `Boat run <run> not started: asking again without Boat` in place of its `RESULT: FAIL`, after its `not started:
+  <why>` line.
+- **A heavy suite does not fall back (#31).** When the suite is heavy (the steering class: `heavy` in the suite, else
+  learned from its past runs), the ask again without Boat answers busy: the client prints `Boat run <run> did not
+  start, and this suite does not run here instead: not run` and exits 75, with no `RESULT:` line. A heavy suite run
+  here while the machine is busy gave test timeouts, and a false red on a gate run. `TEST_BROKER_LOCAL_FALLBACK=1`
+  allows the fallback for one call.
 - **Outage pause:** `boat.outageFails` (3) failed box starts within `boat.outageWindowMin` (5), on at least 2 boxes,
   pause Boat for `boat.outagePauseMin` (5): asks get "Boat paused until HH:MM UTC" and run here. Then the next ask
   tries Boat; if that start fails, the pause starts again at once; a start that works clears it. `test-broker status`
