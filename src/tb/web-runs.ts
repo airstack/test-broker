@@ -10,12 +10,13 @@ export const RESULTS: RunResult[] = ['failed', 'advised', 'passed', 'running', '
 export const SORTS = ['run', 'started', 'repo', 'suite', 'where', 'tests', 'time', 'planHours', 'result', 'branch', 'boxes'] as const
 export type RunSort = (typeof SORTS)[number]
 
-/** failed: the tests ran and failed. other: it ended with no test result (not started, a box fault, cut short) */
+/** failed: the tests ran and failed. other: it ended with no test result (not started, a box fault, cut short, killed
+ *  by a signal: exit above 128) */
 export function runResult(r: Pick<UsageRun, 'whereRan' | 'exitCode' | 'endedAt' | 'endedHow'>): RunResult {
   if (r.whereRan === 'advised' || r.exitCode === 76) return 'advised'
   if (r.endedAt == null) return 'running'
   if (r.exitCode === 0) return 'passed'
-  if (r.endedHow === 'done' && r.exitCode != null && r.exitCode !== 3) return 'failed'
+  if (r.endedHow === 'done' && r.exitCode != null && r.exitCode !== 3 && r.exitCode <= 128) return 'failed'
   return 'other'
 }
 
@@ -55,9 +56,11 @@ export function parseRunsQuery(q: URLSearchParams, now = Date.now()): RunsQuery 
   const today = new Date(now).toISOString().slice(0, 10)
   const from = q.get('from') || today
   const to = q.get('to') || from
-  if (!DATE.test(from) || !DATE.test(to) || Number.isNaN(Date.parse(from)) || Number.isNaN(Date.parse(to))) return 'from and to take YYYY-MM-DD'
+  // a real day: Date.parse rolls 2026-02-31 over to March, so it must give the same day back
+  const real = (d: string) => DATE.test(d) && !Number.isNaN(Date.parse(d)) && new Date(d).toISOString().slice(0, 10) === d
+  if (!real(from) || !real(to)) return 'from and to take YYYY-MM-DD'
   if (to < from) return 'to is before from'
-  if ((Date.parse(to) - Date.parse(from)) / DAY > 366) return 'the range takes at most 366 days'
+  if ((Date.parse(to) - Date.parse(from)) / DAY + 1 > 366) return 'the range takes at most 366 days'
   const repo = q.get('repo') || undefined
   if (repo && !/^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/.test(repo)) return 'repo must be owner/name'
   const result = (q.get('result') || undefined) as RunResult | undefined

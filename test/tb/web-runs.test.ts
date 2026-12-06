@@ -31,6 +31,7 @@ test('web runs: result classes', () => {
   assert.equal(r('boat', 3, 'done'), 'other', 'exit 3: no test failed, a box fault ended it')
   assert.equal(r('boat', 1, 'daemon restart'), 'other')
   assert.equal(r('local', null, 'released'), 'other')
+  assert.equal(r('local', 143, 'done'), 'other', 'killed by a signal')
 })
 
 test('web runs: the range, the filters and the counts; tests summed over shards', () => {
@@ -69,4 +70,7 @@ test('web runs: the sort covers the whole range, not the page; no value goes las
 test('web runs: query defaults and errors', () => {
   assert.deepEqual(q(''), { from: '2026-12-06', to: '2026-12-06', repo: undefined, result: undefined, sort: 'started', dir: 'desc', limit: 300, offset: 0 })
   assert.match(parseRunsQuery(new URLSearchParams('from=2024-01-01&to=2026-01-01'), NOW) as string, /366/)
+  assert.match(parseRunsQuery(new URLSearchParams('from=2025-01-01&to=2026-01-02'), NOW) as string, /366/, '367 days')
+  assert.equal(typeof parseRunsQuery(new URLSearchParams('from=2025-01-01&to=2026-01-01'), NOW), 'object', '366 days')
+  assert.match(parseRunsQuery(new URLSearchParams('from=2026-02-31'), NOW) as string, /YYYY-MM-DD/)
 })
