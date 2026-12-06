@@ -256,6 +256,15 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   fault in every repo (it charges the box and runs the shard once more on another box, below), and the receipt says
   `box tree mismatch`. Seen 2026-12-01 on a resumed box: three typechecks of other branches compiled `mint-vault.ts`
   from an earlier run's snapshot. A checkout at another commit (the script did not check out) is not checked.
+- **Tree check before the tests (#25):** the check above runs after the script, and it trusts every file the run
+  wrote, the checkout's own writes too. A remote script calls `bash "$(dirname "$0")/cib-wrap.sh" --verify-tree
+  <checkout> <sha>` right after its checkout. It hashes every tracked regular file (none exempt) and compares it with
+  the commit, and it lists untracked files that are not ignored. A file that differs is rewritten from the commit and
+  checked again; an untracked one is removed; the log names them (`tree check: … differed … (git kept them)`). The
+  run log gets `cib-wrap: tree verified: HEAD <sha>, tree <tree> (<n> tracked files)`. It exits 98 (a box fault: the
+  shard runs on another box) when the checkout is not at the commit, when hashing fails, or when a file still differs.
+  Seen 2026-12-05 (tb-775): a typecheck on a box seeded from a bundle passed a commit with a compile error; the same
+  tree failed on another box and locally. The slot's run before had tested a commit with the old file.
 - **Box faults in a run**: a shard that fails with an I/O fault in its output (`Input/output error`, `EIO`,
   `Read-only file system`, `No space left on device`; a passing shard's output never counts) or with one of the
   repo's infra exit codes ran on a box that failed under it. An I/O fault quarantines the box at once (once its other

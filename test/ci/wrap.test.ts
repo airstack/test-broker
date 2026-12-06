@@ -275,6 +275,67 @@ test('stale tree: files the run wrote or deleted, a checkout at another sha, and
   assert.equal(r.status, 5, r.stdout)
 })
 
+test('verify tree (#25): a clean checkout passes with one line naming its commit and tree', () => {
+  const d = slot(tmp(), 0, 'exit 0\n')
+  const { dir, b } = checkout(d)
+  const tree = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD^{tree}'], { encoding: 'utf8' }).stdout.trim()
+  const r = spawnSync('bash', [join(d, 'cib-wrap.sh'), '--verify-tree', dir, b], { encoding: 'utf8' })
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  assert.equal(r.stdout, `cib-wrap: tree verified: HEAD ${b.slice(0, 12)}, tree ${tree.slice(0, 12)} (4 tracked files)\n`)
+})
+
+test('verify tree (#25): a file of another tree is caught before the tests even with a new mtime, and rewritten; untracked files go', () => {
+  // the remote script checks out, verifies, then "type-checks": it must see the tested commit's f.ts
+  const d = slot(tmp(), 0, 'here="$(dirname "$0")"; bash "$here/cib-wrap.sh" --verify-tree "$here/me__app" "$1" || exit $?; cat "$here/me__app/f.ts"; exit 0\n')
+  const { dir, b } = checkout(d)
+  // the older tree's content, written just now: the check after the run would take it for the run's own write
+  writeFileSync(join(dir, 'f.ts'), 'export function f(a: string) {}\n')
+  writeFileSync(join(dir, 'left.ts'), 'old\n')
+  const r = spawnSync('bash', [join(d, 'cib-wrap.sh'), b], { encoding: 'utf8', env: { ...process.env, CIB_REPO: 'me/app' } })
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  assert.match(r.stdout, /tree check: 1 untracked file\(s\) in \S+ after the checkout \(removed\): left\.ts/)
+  assert.match(r.stdout, new RegExp(`tree check: 1 tracked file\\(s\\) in \\S+ differed from ${b.slice(0, 12)} after the checkout \\(git kept them\\): f\\.ts`))
+  assert.match(r.stdout, /tree check: rewrote them/)
+  assert.match(r.stdout, /tree verified: /)
+  assert.match(r.stdout, /export function f\(a: string, b: string\) \{\}/)
+  assert.equal(existsSync(join(dir, 'left.ts')), false)
+})
+
+test('verify tree (#25): a deleted tracked file is put back; a CRLF blob under text=auto is no mismatch', () => {
+  const d = slot(tmp(), 0, 'exit 0\n')
+  const { dir } = checkout(d)
+  const git = (...args: string[]) => spawnSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).stdout.trim()
+  // a CRLF blob committed before .gitattributes said text=auto: git checks it out as is, and hashing it with the eol
+  // filter would differ
+  writeFileSync(join(dir, 'crlf.txt'), 'a\r\nb\r\n')
+  git('add', 'crlf.txt')
+  git('commit', '-qm', 'crlf')
+  writeFileSync(join(dir, '.gitattributes'), '* text=auto\n')
+  git('add', '.gitattributes')
+  git('commit', '-qm', 'attrs')
+  const c = git('rev-parse', 'HEAD')
+  let r = spawnSync('bash', [join(d, 'cib-wrap.sh'), '--verify-tree', dir, c], { encoding: 'utf8' })
+  assert.equal(r.status, 0, r.stdout)
+  assert.doesNotMatch(r.stdout, /differed/)
+  spawnSync('rm', ['-f', join(dir, 'g.ts')])
+  r = spawnSync('bash', [join(d, 'cib-wrap.sh'), '--verify-tree', dir, c], { encoding: 'utf8' })
+  assert.equal(r.status, 0, r.stdout)
+  assert.match(r.stdout, /1 tracked file\(s\) in \S+ differed from [0-9a-f]{12} after the checkout \(git kept them\): g\.ts/)
+  assert.equal(readFileSync(join(dir, 'g.ts'), 'utf8'), 'g\n')
+})
+
+test('verify tree (#25): a checkout at another commit, or no checkout, is exit 98 (a box fault)', () => {
+  const d = slot(tmp(), 0, 'exit 0\n')
+  const { dir, a } = checkout(d)
+  let r = spawnSync('bash', [join(d, 'cib-wrap.sh'), '--verify-tree', dir, a], { encoding: 'utf8' })
+  assert.equal(r.status, 98, r.stdout)
+  assert.match(r.stdout, /tree check: \S+ is at [0-9a-f]{40}, not [0-9a-f]{40}: a box fault/)
+  r = spawnSync('bash', [join(d, 'cib-wrap.sh'), '--verify-tree', join(d, 'nothing'), a], { encoding: 'utf8' })
+  assert.equal(r.status, 98, r.stdout)
+  // the mode takes no slot lock and touches no run state
+  assert.equal(existsSync(join(d, 'run.pid')), false)
+})
+
 test('CPU steal (#13): after the script, one line gives the box\'s steal over the run, parsed by test-broker', async () => {
   const { parseStealLine } = await import('../../src/tb/steal.ts')
   // some busy work, so the line has ticks to report

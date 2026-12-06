@@ -132,6 +132,9 @@ gitc checkout --quiet --force --detach "$SHA" || exit 92
 git reset --quiet --hard
 git clean -fdq
 echo "HEAD: $(git log --oneline -1)"
+# Every tracked file must be the commit's (#25): git trusts its cached stat and can keep a file of an earlier run's
+# tree. The wrapper hashes them all, rewrites one that differs, and exits 98 (a box fault) if it cannot.
+bash "$(dirname "${BASH_SOURCE[0]}")/cib-wrap.sh" --verify-tree "$WT" "$SHA" || exit 98
 
 # Slot-scoped scratch: temp dirs in RAM, and a port range per slot.
 export TMPDIR="/dev/shm/cib-$NAME-$SLOT"
