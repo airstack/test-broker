@@ -6,8 +6,8 @@
 <title>test-broker</title>
 <!--BRIDGE_API-->
 <style>
-:root { color-scheme: light dark; --bg: #f7f7f8; --card: #fff; --text: #1d1d20; --muted: #6b6b75; --line: #e3e3e8; --ok: #1a7f37; --bad: #c62828; --warn: #a15c00; --run: #1f6feb; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-@media (prefers-color-scheme: dark) { :root { --bg: #151517; --card: #1e1e21; --text: #e6e6ea; --muted: #9a9aa5; --line: #303036; --ok: #3fb950; --bad: #f47067; --warn: #d29922; --run: #58a6ff; } }
+:root { color-scheme: light; --bg: #f7f7f8; --card: #fff; --text: #1d1d20; --muted: #6b6b75; --line: #e3e3e8; --ok: #1a7f37; --bad: #c62828; --warn: #a15c00; --run: #1f6feb; --bad-bg: rgba(198,40,40,.07); --warn-bg: rgba(161,92,0,.08); --hover: #f0f0f3; --tip: #fff; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+:root[data-theme="dark"] { color-scheme: dark; --bg: #151517; --card: #1e1e21; --text: #e6e6ea; --muted: #9a9aa5; --line: #303036; --ok: #3fb950; --bad: #f47067; --warn: #d29922; --run: #58a6ff; --bad-bg: rgba(244,112,103,.13); --warn-bg: rgba(210,153,34,.12); --hover: #26262a; --tip: #2a2a2e; }
 * { box-sizing: border-box; }
 body { margin: 0; font: 14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
 header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; z-index: 2; }
@@ -16,7 +16,10 @@ nav { display: flex; gap: 4px; }
 nav button, .btn { background: none; border: 1px solid transparent; color: var(--muted); padding: 5px 10px; border-radius: 6px; cursor: pointer; font: inherit; }
 nav button.on { color: var(--text); border-color: var(--line); background: var(--bg); }
 .btn { border-color: var(--line); color: var(--text); }
-.pills { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+/* own line, left: the proxy panel's floating widget sits at the top right */
+.pills { display: flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; padding-right: 280px; }
+.pills:empty { display: none; }
+@media (max-width: 760px) { .pills { padding-right: 0; } }
 .pill { padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); font-size: 12px; color: var(--muted); white-space: nowrap; }
 .pill.ok { color: var(--ok); } .pill.bad { color: var(--bad); border-color: var(--bad); } .pill.warn { color: var(--warn); }
 main { padding: 16px; max-width: 1500px; margin: 0 auto; }
@@ -29,7 +32,20 @@ table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; vertical-align: top; }
 th { color: var(--muted); font-weight: 500; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-tr.click { cursor: pointer; } tr.click:hover td { background: var(--bg); }
+tr.click { cursor: pointer; } tr.click:hover td { background: var(--hover); }
+tr.failed td { background: var(--bad-bg); } tr.failed td:first-child { box-shadow: inset 3px 0 var(--bad); }
+tr.advised td { background: var(--warn-bg); } tr.advised td:first-child { box-shadow: inset 3px 0 var(--warn); }
+th.sort { cursor: pointer; user-select: none; } th.sort:hover, th.sorted { color: var(--text); }
+th .ar { font-size: 10px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg button { background: none; border: 0; border-right: 1px solid var(--line); padding: 4px 9px; font: inherit; font-size: 13px; color: var(--text); cursor: pointer; }
+.seg button:last-child { border-right: 0; }
+.seg button.on { background: var(--run); color: #fff; }
+.seg button.on.bad { background: var(--bad); } .seg button.on.warn { background: var(--warn); } .seg button.on.ok { background: var(--ok); }
+.seg button .n { opacity: .75; font-size: 12px; }
+.hint { border-bottom: 1px dotted var(--muted); }
+#tip { position: fixed; z-index: 10; display: none; background: var(--tip); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; box-shadow: 0 4px 16px rgba(0,0,0,.25); font-size: 12px; max-width: 420px; pointer-events: none; }
+#tip .mono { word-break: break-all; }
 .mono { font-family: var(--mono); font-size: 12px; }
 .muted { color: var(--muted); }
 .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .run { color: var(--run); }
@@ -53,6 +69,7 @@ dialog::backdrop { background: rgba(0,0,0,.4); }
   <div class="pills" id="pills"></div>
 </header>
 <main id="main"><p class="muted">Loading…</p></main>
+<div id="tip"></div>
 
 <dialog id="login">
   <form method="dialog">
@@ -115,12 +132,58 @@ async function api(path, params = {}) {
   throw new Error("unauthorized");
 }
 
-const state = { view: "runs", run: null, days: 7, repo: "", logAtBottom: true };
+// Theme: the proxy panel's (the page is in its iframe, same origin), else the OS setting. The panel's theme button
+// changes the panel, not the OS, so a page that reads only prefers-color-scheme does not follow it.
+const MQ = window.matchMedia("(prefers-color-scheme: dark)");
+function lum(c) {
+  const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?/.exec(c || "");
+  if (!m || (m[4] !== undefined && Number(m[4]) < 0.5)) return null;
+  return (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255;
+}
+function panelDark() {
+  try {
+    if (window.parent === window) return null;
+    const d = window.parent.document, w = window.parent;
+    for (const el of [d.documentElement, d.body]) {
+      if (!el) continue;
+      const a = ["data-theme", "data-color-scheme", "data-mode", "data-bs-theme"].map(k => (el.getAttribute(k) || "").toLowerCase()).join(" ");
+      if (/dark/.test(a)) return true;
+      if (/light/.test(a)) return false;
+      if (el.classList.contains("dark") || el.classList.contains("theme-dark") || el.classList.contains("dark-mode")) return true;
+      if (el.classList.contains("light") || el.classList.contains("theme-light") || el.classList.contains("light-mode")) return false;
+    }
+    // no marker: the first solid background behind the frame
+    for (let el = window.frameElement; el; el = el.parentElement) {
+      const l = lum(w.getComputedStyle(el).backgroundColor);
+      if (l != null) return l < 0.5;
+    }
+    const cs = w.getComputedStyle(d.documentElement).colorScheme;
+    return cs === "dark" ? true : cs === "light" ? false : null;
+  } catch { return null; }
+}
+function applyTheme() {
+  const dark = panelDark() ?? MQ.matches;
+  if ((document.documentElement.dataset.theme === "dark") !== dark) document.documentElement.dataset.theme = dark ? "dark" : "light";
+}
+applyTheme();
+MQ.addEventListener("change", applyTheme);
+try {
+  if (window.parent !== window) {
+    const d = window.parent.document, o = new MutationObserver(applyTheme);
+    for (const el of [d.documentElement, d.body]) if (el) o.observe(el, { attributes: true });
+    setInterval(applyTheme, 2000); // a theme set on an element deeper in the panel
+  }
+} catch {}
+
+const utcDay = (t = Date.now()) => new Date(t).toISOString().slice(0, 10);
+const addDays = (day, n) => utcDay(Date.parse(day) + n * 86400000);
+const PRESETS = { today: () => [utcDay(), utcDay()], yesterday: () => [addDays(utcDay(), -1), addDays(utcDay(), -1)], d7: () => [addDays(utcDay(), -6), utcDay()], d30: () => [addDays(utcDay(), -29), utcDay()] };
+const state = { view: "runs", run: null, days: 7, repo: "", logAtBottom: true,
+  preset: "today", from: utcDay(), to: utcDay(), result: "", sort: "started", dir: "desc", limit: 300 };
 let timer = null;
 let gen = 0;
 const STALE = new Error("stale");
 function fresh(my) { if (my !== gen) throw STALE; }
-const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 function pills(st) {
   const P = [];
@@ -139,40 +202,134 @@ function pills(st) {
   $("#pills").innerHTML = P.join("");
 }
 
-function codeCell(r) {
-  if (r.endedAt == null && r.exitCode == null) return `<span class="run">running</span>`;
-  const c = r.exitCode;
-  const cls = c === 0 ? "ok" : c === 3 || c === 76 ? "warn" : "bad";
-  return `<span class="${cls}">${c ?? "—"}</span>${r.endedHow && r.endedHow !== "done" ? ` <span class="muted">${esc(r.endedHow)}</span>` : ""}`;
+function resultCell(r) {
+  const how = r.endedHow && r.endedHow !== "done" && r.endedHow !== "advised" ? esc(r.endedHow) : "";
+  switch (r.result) {
+    case "running": return `<span class="run">running</span>`;
+    case "passed": return `<span class="ok">PASS</span>`;
+    case "failed": return `<span class="bad"><b>FAIL</b> (${r.exitCode})</span>`;
+    case "advised": return `<span class="warn">ADVISED</span>`;
+    default: return `<span class="warn">${how || "ended"}${r.exitCode != null ? ` (${r.exitCode})` : ""}</span>`;
+  }
+}
+function testsCell(r, i) {
+  const t = r.tests;
+  if (!t) return `<td class="num muted">${r.result === "running" ? "…" : "—"}</td>`;
+  return `<td class="num" data-tip="${i}"><span class="ok">${t.passed}</span> / <span class="${t.failed ? "bad" : "muted"}">${t.failed ? `<b>${t.failed}</b>` : 0}</span> / <span class="muted">${t.skipped}</span></td>`;
+}
+function startedCell(iso) {
+  const t = Date.parse(iso), s = (Date.now() - t) / 1000, d = new Date(t);
+  const hm = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const txt = s < 5400 ? ago(iso) : utcDay(t) === utcDay() ? hm : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${hm}`;
+  return `<td title="${esc(d.toLocaleString())}">${txt}</td>`;
+}
+// each box once, with its shard count; more than 2 boxes: the first 2 and "+N" (hover for all)
+function boxesCell(r) {
+  if (!r.boxes.length) return `<td>${r.where === "local" ? '<span class="muted">local</span>' : ""}</td>`;
+  const n = new Map(); for (const b of r.boxes) n.set(shortBox(b), (n.get(shortBox(b)) || 0) + 1);
+  const all = [...n].map(([b, k]) => k > 1 ? `${b} ×${k}` : b);
+  return `<td title="${esc(all.join("\n"))}">${esc(all.slice(0, 2).join(", "))}${all.length > 2 ? ` <span class="muted">+${all.length - 2}</span>` : ""}</td>`;
+}
+let shown = [];
+function tipHtml(r) {
+  const t = r.tests;
+  return `<b>${t.passed + t.failed + t.skipped} tests</b> · <span class="ok">${t.passed} passed</span> · <span class="${t.failed ? "bad" : "muted"}">${t.failed} failed</span> · <span class="muted">${t.skipped} skipped</span>`
+    + (r.failing.length ? `<div style="margin-top:6px"><b class="bad">Failing:</b>${r.failing.map(f => `<div class="mono">${esc(f)}</div>`).join("")}</div>` : "")
+    + (r.boxes.length > 1 ? `<div class="muted" style="margin-top:6px">summed over ${r.boxes.length} shards</div>` : "");
+}
+function showTip(e) {
+  const td = e.target.closest?.("[data-tip]"), tip = $("#tip");
+  if (!td || !shown[td.dataset.tip]) { tip.style.display = "none"; return; }
+  tip.innerHTML = tipHtml(shown[td.dataset.tip]);
+  tip.style.display = "block";
+  const b = td.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.max(8, Math.min(b.right - w, innerWidth - w - 8)) + "px";
+  tip.style.top = (b.bottom + 4 + h > innerHeight ? b.top - h - 4 : b.bottom + 4) + "px";
+}
+document.addEventListener("mouseover", showTip);
+
+const COLS = [
+  ["run", "run"], ["started", "started"], ["repo", "repo"], ["suite", "suite"], ["where", "where"],
+  ["tests", "tests: ok / fail / skip", "num", "Passed / failed / skipped, summed over the run's shards. Hover a cell for the total and the failing tests. — : no test count (a local run, typecheck, lint). Sorts by failed, then passed."],
+  ["time", "time", "num", "Wall-clock time from the start of the run to its end"],
+  ["planHours", "plan h", "num", "Boat quota the run used, in plan hours: 1 = 4 CPUs for an hour (a default box for an hour; a large box uses 2 an hour). Summed over the shards. 0: a local run."],
+  ["result", "result", "", "Sorts failed, advised, other, running, passed"],
+  ["branch", "branch", "", "Hover a branch for its worktree"], ["boxes", "boxes"],
+];
+const DESC_FIRST = new Set(["started", "tests", "time", "planHours"]);
+
+function runsSkeleton() {
+  $("#main").innerHTML = `
+    <div class="card" id="live"></div>
+    <div class="card">
+      <div class="row">
+        <h2 style="margin:0">Runs</h2>
+        <span class="seg" id="presets">${[["today", "Today"], ["yesterday", "Yesterday"], ["d7", "7 days"], ["d30", "30 days"]].map(([k, l]) => `<button data-p="${k}">${l}</button>`).join("")}</span>
+        <label class="muted">from <input type="date" id="from"></label><label class="muted">to <input type="date" id="to"></label>
+        <span class="muted" title="Days run from 00:00 UTC. Start times show in your own time zone.">(UTC days)</span>
+        <select id="repo"><option value="">all repos</option></select>
+      </div>
+      <div class="row"><span class="seg" id="results"></span><span id="runserr" class="err"></span></div>
+      <div id="runstable"></div>
+    </div>`;
+  for (const b of document.querySelectorAll("#presets button")) b.onclick = () => { state.preset = b.dataset.p; [state.from, state.to] = PRESETS[b.dataset.p](); state.limit = 300; render(); };
+  const dates = () => { const f = $("#from").value, t = $("#to").value; if (!f || !t) return; state.preset = ""; state.from = f <= t ? f : t; state.to = f <= t ? t : f; state.limit = 300; render(); };
+  $("#from").onchange = dates; $("#to").onchange = dates;
+  $("#repo").onchange = e => { state.repo = e.target.value; state.limit = 300; render(); };
 }
 
 async function viewRuns(my) {
-  const [st, u] = await Promise.all([api("/api/status").catch(() => null), api("/api/usage", { days: 1, runs: 1, repo: state.repo }).catch(e => ({ runs: [], err: e.message }))]);
+  if (state.preset) [state.from, state.to] = PRESETS[state.preset](); // "today" moves at midnight UTC
+  const q = { from: state.from, to: state.to, repo: state.repo, result: state.result, sort: state.sort, dir: state.dir, limit: state.limit };
+  const [st, u] = await Promise.all([api("/api/status").catch(() => null), api("/api/runs", q).catch(e => ({ runs: [], err: e.message }))]);
   fresh(my);
   pills(st);
+  if (!$("#runstable")) runsSkeleton();
   const live = (st?.boat?.runs || []).filter(r => !r.done);
-  const liveRows = live.map(r => `<tr class="click" data-run="${esc(r.id)}"><td class="mono">${esc(r.id)}</td><td>${esc(r.repo)}</td><td>${esc(r.suite)}</td><td>${r.shards.map(s => `${esc(s.name)} → ${esc(shortBox(s.box))}${s.started ? "" : " <span class=muted>(starting)</span>"}`).join("<br>")}</td></tr>`).join("");
-  const runs = u.runs || [];
-  const rows = runs.slice(0, 300).map(r => `<tr class="click" data-run="${esc(r.id)}">
-    <td class="mono">${esc(r.id)}</td><td>${ago(r.startedAt)}</td><td>${esc(r.suite)}${r.shape === "narrowed" ? ` <span class="muted">(${r.argsN} args)</span>` : ""}</td>
-    <td>${esc(r.where)}${r.boatWhy ? ` <span class="muted wrap">${esc(r.boatWhy)}</span>` : ""}</td><td class="num">${dur(r.secs)}</td><td>${codeCell(r)}</td>
-    <td class="num">${num(r.planHours, 2)}</td><td>${esc(r.branch || "")}</td><td class="muted">${esc(shortWt(r.worktree))}</td>
-    <td>${(r.shards || []).map(s => esc(shortBox(s.box))).join(", ")}</td></tr>`).join("");
-  $("#main").innerHTML = `
-    <div class="card"><h2>Live Boat runs (${live.length})</h2>${live.length ? `<table><tr><th>run</th><th>repo</th><th>suite</th><th>shards → box</th></tr>${liveRows}</table>` : `<p class="muted">No Boat run is running now.</p>`}</div>
-    <div class="card"><div class="row"><h2 style="margin:0">Runs today (UTC), newest first: ${runs.length}</h2>
-      <input id="repo" placeholder="owner/name (all repos)" value="${esc(state.repo)}" size="24">${u.err ? `<span class="err">${esc(u.err)}</span>` : ""}</div>
-      <table><tr><th>run</th><th>started</th><th>suite</th><th>where</th><th class="num">time</th><th>exit</th><th class="num">plan h</th><th>branch</th><th>worktree</th><th>boxes</th></tr>${rows}</table>
-      ${runs.length > 300 ? `<p class="muted">Showing the newest 300.</p>` : ""}</div>`;
+  $("#live").innerHTML = `<h2>Live Boat runs (${live.length})</h2>${live.length ? `<table><tr><th>run</th><th>repo</th><th>suite</th><th>shards → box</th></tr>${live.map(r => `<tr class="click" data-run="${esc(r.id)}"><td class="mono">${esc(r.id)}</td><td>${esc(r.repo)}</td><td>${esc(r.suite)}</td><td>${r.shards.map(s => `${esc(s.name)} → ${esc(shortBox(s.box))}${s.started ? "" : " <span class=muted>(starting)</span>"}`).join("<br>")}</td></tr>`).join("")}</table>` : `<p class="muted" style="margin:0">No Boat run is running now.</p>`}`;
+  // the filter bar: set it only where it differs, so a refresh does not close an open date picker
+  for (const b of document.querySelectorAll("#presets button")) b.classList.toggle("on", b.dataset.p === state.preset);
+  for (const [id, v] of [["from", state.from], ["to", state.to]]) if (document.activeElement !== $("#" + id) && $("#" + id).value !== v) $("#" + id).value = v;
+  const repos = (u.repos || []).concat(state.repo && !(u.repos || []).includes(state.repo) ? [state.repo] : []);
+  const opts = `<option value="">all repos${u.repos ? ` (${u.repos.length})` : ""}</option>` + repos.map(r => `<option value="${esc(r)}">${esc(r)}</option>`).join("");
+  const sel = $("#repo");
+  if (sel.dataset.opts !== opts && document.activeElement !== sel) { sel.innerHTML = opts; sel.dataset.opts = opts; }
+  sel.value = state.repo;
+  const c = u.counts || {};
+  $("#results").innerHTML = [["", "all", ""], ["failed", "failed", "bad"], ["advised", "advised", "warn"], ["passed", "passed", "ok"], ["running", "running", ""], ["other", "other", ""]]
+    .map(([k, l, cls]) => `<button data-r="${k}" class="${cls} ${state.result === k ? "on" : ""}" ${k === "other" ? 'title="Ended with no test result: Boat did not start, a box fault, a daemon restart, cut short"' : ""}>${l} <span class="n">${c[k || "all"] ?? 0}</span></button>`).join("");
+  for (const b of document.querySelectorAll("#results button")) b.onclick = () => { state.result = b.dataset.r; state.limit = 300; render(); };
+  $("#runserr").textContent = u.err || "";
+  shown = u.runs || [];
+  const head = COLS.map(([k, l, cls = "", tip]) => `<th class="sort ${cls} ${state.sort === k ? "sorted" : ""}" data-s="${k}" ${tip ? `title="${esc(tip)}"` : ""}>${tip ? `<span class="hint">${esc(l)}</span>` : esc(l)}${state.sort === k ? ` <span class="ar">${state.dir === "asc" ? "▲" : "▼"}</span>` : ""}</th>`).join("");
+  const rows = shown.map((r, i) => `<tr class="click ${r.result === "failed" || r.result === "advised" ? r.result : ""}" data-run="${esc(r.id)}">
+    <td class="mono">${esc(r.id)}</td>${startedCell(r.startedAt)}<td>${esc(r.repo)}</td>
+    <td>${esc(r.suite)}${r.shape === "narrowed" ? ` <span class="muted">(${r.argsN} args)</span>` : ""}</td>
+    <td>${r.boatWhy ? `<span class="hint" title="${esc(r.boatWhy)}">${esc(r.where)}</span>` : esc(r.where)}</td>
+    ${testsCell(r, i)}<td class="num">${r.result === "advised" ? "—" : dur(r.secs)}</td><td class="num">${r.result === "advised" ? "—" : num(r.planHours, 2)}</td><td>${resultCell(r)}</td>
+    <td title="${esc(r.worktree)}">${esc(r.branch || "")}</td>${boxesCell(r)}</tr>`).join("");
+  const more = u.total > shown.length;
+  $("#runstable").innerHTML = `<table><tr>${head}</tr>${rows}</table>
+    <p class="muted">${u.total != null ? `${shown.length} of ${u.total} run(s), sorted over all ${u.total}.` : ""} ${more && state.limit < 2000 ? `<button class="btn" id="more">Show ${Math.min(300, u.total - shown.length)} more</button>` : ""}</p>`;
+  if (!shown.length && !u.err) $("#runstable").insertAdjacentHTML("afterbegin", `<p class="muted">No runs in this range${state.result ? " with this result" : ""}.</p>`);
+  for (const th of document.querySelectorAll("th[data-s]")) th.onclick = () => {
+    const k = th.dataset.s;
+    if (state.sort === k) state.dir = state.dir === "asc" ? "desc" : "asc";
+    else { state.sort = k; state.dir = DESC_FIRST.has(k) ? "desc" : "asc"; }
+    render();
+  };
+  if ($("#more")) $("#more").onclick = () => { state.limit = Math.min(2000, state.limit + 300); render(); };
   for (const tr of document.querySelectorAll("tr[data-run]")) tr.onclick = () => go("run", tr.dataset.run);
-  const repo = $("#repo"); repo.onchange = () => { const v = repo.value.trim(); if (v && !REPO_RE.test(v)) { alert("Use owner/name, or leave it empty for all repos."); return; } state.repo = v; render(); };
+  $("#tip").style.display = "none";
+  // today only: every 5 s; a longer range is costlier to read (30 days: about 1 s); a past range does not change
+  return state.to < utcDay() ? 0 : state.from === state.to ? 5000 : 30000;
 }
 
 async function viewRun(my) {
   const id = state.run;
-  const [lg0, u] = await Promise.all([api("/api/log", { run: id }).catch(e => ({ text: "", noLog: e.message, done: null })), api("/api/usage", { days: 3, runs: 1 }).catch(() => null)]);
+  const [lg0, u] = await Promise.all([api("/api/log", { run: id }).catch(e => ({ text: "", noLog: e.message, done: null })), api("/api/run", { run: id }).catch(() => null)]);
   fresh(my);
-  const r = (u?.runs || []).find(x => x.id === id);
+  const r = u;
   const ended = r ? r.endedAt != null : false;
   const lg = lg0.noLog && ended ? { ...lg0, done: { code: r.exitCode, receipt: "" } } : lg0;
   const pre = $("#log");
@@ -231,6 +388,8 @@ async function viewUsage(my) {
 }
 
 function go(view, run) {
+  if (view !== state.view) $("#main").innerHTML = "";
+  $("#tip").style.display = "none";
   state.view = view; state.run = run || null; state.logAtBottom = true;
   location.hash = view === "run" ? "run=" + encodeURIComponent(run) : view;
   render();
@@ -242,7 +401,7 @@ async function render() {
   for (const b of document.querySelectorAll("#nav button")) b.classList.toggle("on", b.dataset.v === (state.view === "run" ? "runs" : state.view));
   let again = 0;
   try {
-    if (state.view === "runs") { await viewRuns(my); again = 5000; }
+    if (state.view === "runs") { again = (await viewRuns(my)) || 30000; } // a past range: the live card still refreshes
     else if (state.view === "run") { again = (await viewRun(my)) ? 3000 : 0; }
     else if (state.view === "boxes") { await viewBoxes(my); again = 5000; }
     else if (state.view === "usage") { await viewUsage(my); again = 60000; }
