@@ -67,7 +67,7 @@ test('web: /ui/ and /healthz need no token; every /api/ route does', async (t) =
   assert.equal((await fetch(`${s.base}/healthz`)).status, 200)
   const root = await fetch(`${s.base}/`, { redirect: 'manual' })
   assert.equal(root.status, 302)
-  for (const p of ['/api/status', '/api/boxes', '/api/usage', '/api/log?run=tb-1']) {
+  for (const p of ['/api/status', '/api/boxes', '/api/usage', '/api/log?run=tb-1', '/api/runs', '/api/run?run=r1']) {
     assert.equal((await fetch(`${s.base}${p}`)).status, 401, p)
     assert.equal((await fetch(`${s.base}${p}`, { headers: { Authorization: 'Bearer wrong-token-xxxxxxxx' } })).status, 401, p)
   }
@@ -124,6 +124,24 @@ test('web: usage reads runs.db; bad days and repo are refused', async (t) => {
   assert.equal(u.runs[0].id, 'r1')
   assert.equal((await fetch(`${s.base}/api/usage?days=0`, { headers: h })).status, 400)
   assert.equal((await fetch(`${s.base}/api/usage?repo=nope`, { headers: h })).status, 400)
+})
+
+test('web: the runs table and one run read runs.db; bad queries are refused', async (t) => {
+  const s = await setup()
+  t.after(s.close)
+  const h = { Authorization: `Bearer ${TOKEN}` }
+  const r = await fetch(`${s.base}/api/runs`, { headers: h })
+  assert.equal(r.status, 200)
+  const u = await r.json()
+  assert.deepEqual(u.runs.map((x: { id: string }) => x.id), ['r1'])
+  assert.equal(u.counts.running, 1)
+  assert.deepEqual(u.repos, ['o/a'])
+  const one = await fetch(`${s.base}/api/run?run=r1`, { headers: h })
+  assert.equal(one.status, 200)
+  assert.equal((await one.json()).repo, 'o/a')
+  assert.equal((await fetch(`${s.base}/api/run?run=r9`, { headers: h })).status, 404)
+  for (const q of ['from=yesterday', 'from=2026-12-06&to=2026-12-01', 'sort=nope', 'result=nope', 'dir=up', 'limit=0', 'repo=nope'])
+    assert.equal((await fetch(`${s.base}/api/runs?${q}`, { headers: h })).status, 400, q)
 })
 
 test('web: the daemon down is 503, not a crash', async (t) => {

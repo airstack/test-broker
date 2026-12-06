@@ -8,6 +8,9 @@
 //   GET /api/boxes      the pool's boxes with speed and drains
 //   GET /api/usage      ?days=1..366 &repo=owner/name &runs=1: the same JSON as `test-broker usage --json`
 //   GET /api/log        ?run=<id>: the run's log so far, the last 2 MB
+//   GET /api/runs       ?from=&to= (UTC days, YYYY-MM-DD) &repo= &result= &sort= &dir= &limit= &offset=: the runs
+//                       table, sorted and filtered over the whole range (src/tb/web-runs.ts)
+//   GET /api/run        ?run=<id>: one run as `test-broker usage --runs --json` gives it
 //
 // Every /api/ request needs the token in ~/.config/test-broker/web-token, as `X-Bridge-Token: <t>` (from a proxy
 // bridge) or `Authorization: Bearer <t>` (a browser that reaches this process directly).
@@ -20,7 +23,8 @@ import { fileURLToPath } from 'node:url'
 import { Conn, type Msg } from './cli.ts'
 import { configDir, socketPath, stateDir } from './machine-config.ts'
 import { RunsDb } from './runs-db.ts'
-import { usageReport } from './usage.ts'
+import { runView, usageReport } from './usage.ts'
+import { parseRunsQuery, runsPage } from './web-runs.ts'
 
 export const DEFAULT_LISTEN = '127.0.0.1:18100'
 const LOG_CAP = 2 << 20
@@ -154,6 +158,21 @@ export function webHandler(d: WebDeps): (req: IncomingMessage, res: ServerRespon
       const err = m.find((x) => x.t === 'error')
       if (err && err.t === 'error') return json(res, /^no run /.test(err.error) ? 404 : 502, { error: err.error })
       return json(res, 200, logView(run, m))
+    }
+    if (p === '/api/runs' || p === '/api/run') {
+      const rq = p === '/api/runs' ? parseRunsQuery(q) : null
+      if (typeof rq === 'string') return json(res, 400, { error: rq })
+      const run = q.get('run') ?? ''
+      if (!rq && !RUN_ID.test(run)) return json(res, 400, { error: 'run must be a run id' })
+      if (!existsSync(d.runsDb)) return json(res, 404, { error: 'no usage recorded yet' })
+      const db = new RunsDb(d.runsDb, { readOnly: true })
+      try {
+        if (rq) return json(res, 200, runsPage(db, rq))
+        const r = db.run(run)
+        return r ? json(res, 200, runView(r)) : json(res, 404, { error: `no run ${run} in runs.db` })
+      } finally {
+        db.close()
+      }
     }
     if (p === '/api/usage') {
       const days = q.has('days') ? Number(q.get('days')) : 7

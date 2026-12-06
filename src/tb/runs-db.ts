@@ -229,6 +229,17 @@ export class RunsDb {
     this.raw.prepare('INSERT OR REPLACE INTO plan (t, hours_left, period_end, last24h_hours, starts_used, active, wallet_hours) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(p.t, p.hoursLeft, p.periodEnd, p.last24hHours, p.startsUsed, p.active, p.walletHours ?? null)
   }
+  /** runs started in [from, to), oldest first */
+  runsBetween(from: number, to: number): UsageRun[] {
+    return (this.raw.prepare('SELECT * FROM runs WHERE started_at >= ? AND started_at < ? ORDER BY started_at').all(from, to) as R[]).map(usageRow)
+  }
+  run(id: string): UsageRun | null {
+    return this.byIds([id])[0] ?? null
+  }
+  /** the repos with a run since t, the most recent first */
+  reposSince(t: number): string[] {
+    return (this.raw.prepare('SELECT repo, max(started_at) AS m FROM runs WHERE started_at >= ? GROUP BY repo ORDER BY m DESC').all(t) as R[]).map((x) => x.repo as string)
+  }
   runsSince(t: number): UsageRun[] {
     return (this.raw.prepare('SELECT * FROM runs WHERE started_at >= ? ORDER BY started_at').all(t) as R[]).map(usageRow)
   }

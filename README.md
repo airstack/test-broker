@@ -153,6 +153,12 @@ touches the daemon or its runs. It has no route that changes anything.
 - Behind a proxy panel bridge (for example the CLIProxyAPI usage-server plugin), the bridge sends the token as
   `X-Bridge-Token`. The page finds its data path from its own URL, or from `"bridgeApi": "/v0/management/..."` in
   `web.json`.
+- The runs table shows a range of UTC days, with a repo and a result filter (failed, advised, passed, running,
+  other). A click on a column header sorts every run in the range and filter, not only the rows shown; the page
+  shows 300 at a time. Tests are passed / failed / skipped summed over the run's shards (hover for the total;
+  the run page lists the failing tests). Plan h is the Boat quota the run used (1 = 4 CPUs for an hour).
+- Inside a proxy panel, the page follows the panel's light or dark theme (it reads the page around its frame);
+  opened directly, it follows the system setting.
 - `journalctl --user -u test-broker-web` is its log.
 
 ## Where things are
