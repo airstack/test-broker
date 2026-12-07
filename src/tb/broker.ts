@@ -159,11 +159,14 @@ export class Broker {
       if (verdict?.reasons.length && !dryRun) this.d.log(`steer ${repo} ${suite.name}: ${verdict.advised ? 'advised' : verdict.confirm ? 'confirmed' : 'would advise'} (${verdict.reasons.map((r) => `${r.check}:${r.mode}`).join(', ')})`)
       if (verdict?.advised && !dryRun) {
         const v = verdict
+        // its tree too (often worked out already), so the data shows a caller asking again on the same code
+        const t = await tree().catch(() => null)
         this.record(() => {
           const rid = `A-${++this.n}-${this.d.now().toString(36)}`
           this.d.usage!.startRun({ id: rid, repo, root: req.root, suite: suite.name, shape, argsN: (req.args ?? []).length, argsKey: ak, whereRan: 'advised', boatWhy: null, startedAt: this.d.now(), cpus: 0, shards: null })
           this.d.usage!.endRun(rid, { endedAt: this.d.now(), exitCode: EXIT_ADVISED, endedHow: 'advised', cpuMin: 0, planHours: 0 })
           this.d.usage!.setSteer(rid, v.heavy, strip(v))
+          if (t) this.d.usage!.setGit(rid, { tree: t })
           void gitInfo(req.root).then((g) => this.record(() => this.d.usage!.setGit(rid, g)))
         })
         return { decision: 'advise', advise: { message: adviceText(v, pickAdvice(suite.advice, cfg.advice, suite.name), suite.name), checks: v.reasons.filter((r) => r.mode === 'advise').map((r) => r.check) } }
