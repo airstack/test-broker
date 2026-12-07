@@ -73,11 +73,12 @@ export async function buildSnapshot(dir: string, o: { maxFileMb: number }): Prom
   try {
     const tmpIndex = join(tmp, 'index')
     if (existsSync(index)) {
-      copyFileSync(index, tmpIndex)
       // The copy keeps the index's time (whole seconds, never later). Git trusts a file's cached stat only when the
       // file is older than the index. With the copy's new time, an edit in the second of the last commit (same size)
-      // would look unchanged and be left out of the snapshot.
+      // would look unchanged and be left out of the snapshot. The time is read before the copy: if git replaces the
+      // index between the two, the copy only gets an older time, which is safe.
       const t = Math.floor(statSync(index).mtimeMs / 1000)
+      copyFileSync(index, tmpIndex)
       utimesSync(tmpIndex, t, t)
     }
     const env = { GIT_INDEX_FILE: tmpIndex }
