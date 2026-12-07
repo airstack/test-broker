@@ -85,8 +85,11 @@ export type SteerConfig = {
   heavyRuns: number
   /** a heavy run whose tree already passed this suite within this many hours */
   sameTreeHours: number
-  /** heavy runs per worktree per hour before advice */
+  /** heavy runs per worktree per hour before perWorktree logs (perWorktree never advises: a usage number only) */
   heavyPerWorktreePerHour: number
+  /** sameCode: a heavy run whose code (tree + args) already ran this many times within `sameCodeHours` */
+  sameCodeRuns: number
+  sameCodeHours: number
   /** today's box hours ÷ the daily target at which a repo above its fair share is advised (above 1: every heavy run) */
   softAt: number
   /** the window for fair share and for "other repos are active" */
@@ -94,8 +97,13 @@ export type SteerConfig = {
   /** plan hours kept back from the daily target (for the period's last days) */
   reserveHours: number
 }
-export const STEER_CHECKS = ['sameTree', 'perWorktree', 'budget'] as const
+export const STEER_CHECKS = ['sameTree', 'sameCode', 'perWorktree', 'budget'] as const
 export type SteerCheck = (typeof STEER_CHECKS)[number]
+/** a check's mode when `checks` does not name it, capped by `mode` (the others take `mode`): sameCode is new, so it
+ *  only logs until it is set to `advise` by name */
+export const STEER_CHECK_DEFAULTS: Partial<Record<SteerCheck, SteerMode>> = { sameCode: 'log' }
+/** checks that never advise (a configured `advise` acts as `log`): perWorktree counted runs, not waste (#37) */
+export const STEER_LOG_ONLY: readonly SteerCheck[] = ['perWorktree']
 
 export const MACHINE_DEFAULTS: MachineConfig = {
   budgetFactor: 1,
@@ -103,7 +111,7 @@ export const MACHINE_DEFAULTS: MachineConfig = {
   boat: { maxBoxes: 12, startsReserve: 20, startDeadlineSec: 90, silentSec: 600, idleStopMin: 15, shortIdleMin: 2, hintTtlMin: 60, maxWaitSec: 180, stoppedDeleteHours: 48, outageFails: 3, outageWindowMin: 5, outagePauseMin: 5, infraFailWindowSec: 30, ttlSec: 7 * 24 * 3600, artifactsMaxMb: 200, sizes: [...BOX_SIZES], owners: [], hostId: defaultHostId(), packing: false, infraExitCodes: {}, speed: { ...SPEED_DEFAULTS } },
   keepDays: 14,
   compressAfterHours: 24,
-  steer: { mode: 'log', checks: {}, heavyCpuMin: 15, heavyRuns: 8, sameTreeHours: 12, heavyPerWorktreePerHour: 2, softAt: 0.7, fairWindowHours: 3, reserveHours: 0 },
+  steer: { mode: 'log', checks: {}, heavyCpuMin: 15, heavyRuns: 8, sameTreeHours: 12, heavyPerWorktreePerHour: 2, sameCodeRuns: 2, sameCodeHours: 1, softAt: 0.7, fairWindowHours: 3, reserveHours: 0 },
 }
 
 export class MachineConfigError extends Error {}
@@ -201,7 +209,7 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
     if (!d.steer || typeof d.steer !== 'object' || Array.isArray(d.steer)) throw new MachineConfigError(`${where}.steer: must be an object`)
     const modes = ['off', 'log', 'advise']
     const lim: Record<Exclude<keyof SteerConfig, 'mode' | 'checks'>, [number, number]> = {
-      heavyCpuMin: [0, 10000], heavyRuns: [1, 100], sameTreeHours: [0, 24 * 14], heavyPerWorktreePerHour: [1, 100], softAt: [0.05, 10], fairWindowHours: [0.5, 48], reserveHours: [0, 10000],
+      heavyCpuMin: [0, 10000], heavyRuns: [1, 100], sameTreeHours: [0, 24 * 14], heavyPerWorktreePerHour: [1, 100], sameCodeRuns: [1, 100], sameCodeHours: [0.1, 24 * 14], softAt: [0.05, 10], fairWindowHours: [0.5, 48], reserveHours: [0, 10000],
     }
     for (const [k, v] of Object.entries(d.steer as Record<string, unknown>)) {
       if (k === 'mode') {

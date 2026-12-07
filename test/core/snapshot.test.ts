@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createWriteStream, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { createWriteStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { buildSnapshot, bundleStream, repoFromUrl } from '../../src/core/snapshot.ts'
@@ -81,6 +81,33 @@ test('head candidates: first-parent ancestors, then the merge-base with origin/<
   const s = await snap(work)
   assert.equal(s.headCandidates.length, 2)
   assert.equal(s.headCandidates[1], sha)
+})
+
+test('an edit in the same second as the last commit, with the same size, is in the snapshot (racy git)', async () => {
+  const sec = (ms: number) => Math.floor(ms / 1000)
+  for (let i = 0; ; i++) {
+    const { work, sha } = setup()
+    const f = join(work, 'f.txt')
+    // commit, then edit (same size) within one second: git compares file times in whole seconds
+    writeFileSync(f, 'v2\n')
+    sh(work, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qam', 'v2')
+    const before = statSync(f)
+    writeFileSync(f, 'v3\n')
+    const after = statSync(f)
+    const index = statSync(join(work, '.git', 'index'))
+    if (sec(before.mtimeMs) !== sec(after.mtimeMs) || sec(before.ctimeMs) !== sec(after.ctimeMs) || sec(index.mtimeMs) !== sec(after.mtimeMs)) {
+      assert.ok(i < 5, 'no commit and edit within one second')
+      continue
+    }
+    // the snapshot runs a second later (under load it often does): only the index's own time marks the entry as racy
+    await new Promise((r) => setTimeout(r, 1000 - (Date.now() % 1000) + 50))
+    assert.equal(sh(work, 'diff', '--name-only'), 'f.txt', 'git itself sees the edit')
+    const s = await snap(work)
+    assert.equal(s.dirty, true)
+    assert.notEqual(s.commit, sha)
+    assert.equal(sh(work, 'show', `${s.commit}:f.txt`), 'v3')
+    return
+  }
 })
 
 test('bundle round trip: unpushed base → daemon picks the pushed ancestor; stale remote-tracking ref skipped; remote bundle checks out with CIB_BASE', async () => {

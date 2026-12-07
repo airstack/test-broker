@@ -64,9 +64,12 @@ test('log summary: caps (failing names, sources) and a line with no end', () => 
 
 test('log summary: a long adversarial line is only counted (no slow pattern runs on it)', () => {
   const bad = '=' + ' 1 passed'.repeat(20_000) + 'x'
-  const t0 = Date.now()
+  // CPU time, not wall time: other work on the machine must not fail a test of cost
+  const c0 = process.cpuUsage()
   const r = feedAll(`${bad}\n${'Tests  '.repeat(10_000)}\n${' FAIL  ' + 'a > '.repeat(20_000)}\n`, 4096)
-  assert.ok(Date.now() - t0 < 1000, `took ${Date.now() - t0} ms`)
+  const c = process.cpuUsage(c0)
+  const ms = Math.round((c.user + c.system) / 1000)
+  assert.ok(ms < 1000, `took ${ms} ms of CPU`)
   assert.equal(r.tests, null)
   assert.deepEqual(r.failing, [])
 })

@@ -2,12 +2,15 @@
 // cost), and is it worth its cost now? Three checks, each `off`, `log` (recorded, never blocks) or `advise` (the ask is
 // answered with the repo's advice, exit 76, unless the caller gives a reason to run it anyway):
 //   sameTree    this exact tree already passed this suite recently
-//   perWorktree this worktree has run heavy suites too often in the last hour
+//   sameCode    this exact tree (and args) already ran this suite `sameCodeRuns` times in the last `sameCodeHours`, pass
+//               or fail: a rerun of unchanged code (an agent loop, a retry). A fix loop has a new tree each run. Only
+//               logs unless `checks.sameCode` is `advise`
+//   perWorktree this worktree has run heavy suites often in the last hour: log only (a usage number; it never advises)
 //   budget      today's Boat use is near the shared daily target, and this repo is using more than its fair share
 //               while other repos are testing too (a repo alone on Boat may use the budget; above the target, every
 //               heavy run is advised)
 import type { RunsDb, UsageSteer } from './runs-db.ts'
-import type { SteerCheck, SteerConfig, SteerMode } from './machine-config.ts'
+import { STEER_CHECK_DEFAULTS, STEER_LOG_ONLY, type SteerCheck, type SteerConfig, type SteerMode } from './machine-config.ts'
 import type { Suite } from './repo-config.ts'
 import { dayTarget, repoBoxHours } from './usage.ts'
 
@@ -28,11 +31,12 @@ const median = (a: number[]) => {
 const hhmm = (t: number) => new Date(t).toISOString().slice(11, 16)
 const pct = (x: number) => `${Math.round(x * 100)}%`
 
-/** the effective mode of a check: the per-check mode, never above the overall one */
+/** the effective mode of a check: the per-check mode (else the check's default, else the overall one), never above
+ *  the overall one; a log-only check never advises */
 export function checkMode(cfg: SteerConfig, c: SteerCheck): SteerMode {
   if (cfg.mode === 'off') return 'off'
-  const m = cfg.checks[c] ?? cfg.mode
-  return cfg.mode === 'log' && m === 'advise' ? 'log' : m
+  const m = cfg.checks[c] ?? STEER_CHECK_DEFAULTS[c] ?? cfg.mode
+  return m === 'advise' && (cfg.mode === 'log' || STEER_LOG_ONLY.includes(c)) ? 'log' : m
 }
 
 /**
@@ -45,8 +49,13 @@ export function heavyClass(db: RunsDb, cfg: SteerConfig, q: Pick<SteerAsk, 'repo
   return { heavy: m != null && m >= cfg.heavyCpuMin, medianCpuMin: m }
 }
 
+/** an earlier run in short, for a message: id, time, result, where */
+const ranText = (r: { id: string; startedAt: number; endedAt: number | null; exitCode: number | null; whereRan: string }) =>
+  `${r.id} at ${hhmm(r.startedAt)} UTC (${r.endedAt == null ? 'still running' : r.exitCode === 0 ? 'passed' : `failed, exit ${r.exitCode}`}, ${r.whereRan})`
+
 /**
- * Judge one ask. `tree` is asked for only when a run at this HEAD passed recently (working it out copies the index).
+ * Judge one ask. `tree` is asked for only when a run at this HEAD passed recently, or (sameCode) enough runs from this
+ * worktree or at this HEAD ran recently (working it out copies the index, about 0.1 s).
  * Never throws for a missing tree or snapshot: that check just has nothing to say.
  */
 export async function judge(db: RunsDb, cfg: SteerConfig, q: SteerAsk, tree: () => Promise<string | null>): Promise<SteerVerdict> {
@@ -65,6 +74,19 @@ export async function judge(db: RunsDb, cfg: SteerConfig, q: SteerAsk, tree: () 
         check: 'sameTree', mode: checkMode(cfg, 'sameTree'),
         message: `This exact code already passed \`${q.suite.name}\`${q.argsKey !== '-' ? ' with the same args' : ''}${cost} at ${hhmm(hit.endedAt!)} UTC (${hit.id}, ${hit.whereRan}${hit.root !== q.root ? `, from ${hit.root}` : ''}). Running it again tests nothing new.`,
       })
+  }
+
+  if (checkMode(cfg, 'sameCode') !== 'off') {
+    const since = q.now - cfg.sameCodeHours * H
+    if (db.ranNear(q.repo, q.suite.name, q.root, q.head, since, q.argsKey) >= cfg.sameCodeRuns) {
+      const t = await tree().catch(() => null)
+      const ran = t ? db.ranOnTree(q.repo, q.suite.name, t, since, q.argsKey) : []
+      if (ran.length >= cfg.sameCodeRuns)
+        v.reasons.push({
+          check: 'sameCode', mode: checkMode(cfg, 'sameCode'),
+          message: `This exact code${q.argsKey !== '-' ? ' with the same args' : ''} already ran \`${q.suite.name}\` ${ran.length} times in the last ${cfg.sameCodeHours} h${cost}: ${ran.map(ranText).join('; ')}. A rerun of unchanged code gives the same result, unless the test is flaky. Change the code first.`,
+        })
+    }
   }
 
   if (checkMode(cfg, 'perWorktree') !== 'off') {

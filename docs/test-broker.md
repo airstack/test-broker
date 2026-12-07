@@ -63,8 +63,9 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   `TEST_BROKER_CPUS`. Daemon down: the command runs directly, with a warning. Daemon up but no answer in 60 s (it
   says so after 10 s), or a config error: it runs directly with `TEST_BROKER_CPUS` at a quarter of nproc.
 - Usage: `~/.local/state/test-broker/runs.db` (SQLite, kept a year) records every admitted run (repo,
-  worktree, branch, HEAD, the snapshot tree for Boat runs, suite, shape `whole`/`narrowed`, where it ran and why,
-  exit code, CPUs × time, and per Boat shard its box, units, seconds and the `resources:` line), each pool box's
+  worktree, branch, HEAD, the tree (a Boat run's snapshot; with steering on, the working copy for a local run or an
+  advised ask), suite, shape `whole`/`narrowed`, where it ran and why, exit code, CPUs × time, and per Boat shard its
+  box, units, seconds and the `resources:` line), each pool box's
   state changes, and a `boat limits` snapshot every 15 min. Plan hours: 1 = 4 CPUs for an hour (a default box; a
   large one costs 2 an hour). `test-broker usage` prints per day and repo: runs, CPU-minutes, shard plan hours and box
   plan hours (a box's up time, idle tail included, charged to the repo it last ran: what Boat bills), the costliest
@@ -85,18 +86,28 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 - Steering, machine config `steer`. A run is **heavy** when the median CPU-minutes of its key's last
   `heavyRuns` (8) finished runs (repo + suite + shape) is at least `heavyCpuMin` (15). It is learned, so it follows a
   suite as it grows or shrinks; a suite's `"heavy": true|false` in `.test-broker.json` overrides it. A new key is not
-  heavy until it has a cost. Only heavy runs are judged, by three checks:
+  heavy until it has a cost. Only heavy runs are judged, by four checks:
   - `sameTree`: this exact tree (tracked and untracked files, as a Boat snapshot sees them) passed this suite with
     the same args (none, or the same narrowed args) within `sameTreeHours` (12), from any worktree;
+  - `sameCode`: this exact tree (with uncommitted changes) already ran this suite with the same args
+    `sameCodeRuns` (2) times in the last `sameCodeHours` (1), pass or fail, from any worktree. It catches a rerun of
+    unchanged code (an agent loop, a retry of a failure); a fix loop (run, fail, fix, run) has a new tree each run and
+    is never caught. The message names the earlier runs, their times and results. Runs that ran or still run count;
+    an advised ask, a run with no result (released, cut, not started) does not. The tree is worked out (about 0.1 s)
+    only when enough runs from this worktree or at this HEAD are in the window. **It only logs** unless
+    `steer.checks.sameCode` is `advise` (a new check starts in log mode, also under `steer.mode: "advise"`);
   - `perWorktree`: this worktree started `heavyPerWorktreePerHour` (2) heavy runs in the last hour (an advised ask
-    and a Boat run that never started, exit 3, do not count; neither counts toward a suite's heavy class);
+    and a Boat run that never started, exit 3, do not count; neither counts toward a suite's heavy class). **Log
+    only**: it counted runs, not waste (a fix loop hit it on the third run), so it never advises; a configured
+    `advise` acts as `log`. It stays as a number in `test-broker usage`;
   - `budget`: today's box plan hours ÷ the daily target (the plan's hours left at the day's first snapshot, less
     `reserveHours`, over the days left) is at least `softAt` (0.7) **and** this repo used more than its fair share
     (1 ÷ the repos that ran tests) of the last `fairWindowHours` (3) **while other repos are testing**; or the pressure
     is at least 1 (every heavy run). A repo alone on Boat may use the budget.
 
   `steer.mode` is `off`, `log` (the default: the verdict is recorded on the run, `test-broker usage` counts what it
-  would advise, nothing is blocked) or `advise`; `steer.checks` holds a check at a lower mode (`{"budget": "log"}`).
+  would advise, nothing is blocked) or `advise`; `steer.checks` sets a check's own mode (`{"budget": "log"}`,
+  `{"sameCode": "advise"}`), never above `steer.mode`.
   An advised run does not run: `run` exits **76** and prints the reasons, the advice (a suite's own `advice`, else
   the top-level `advice` in `.test-broker.json`: the repo's testing policy) and how to run it anyway. Advice that
   names the refused suite in a `code span` (e.g. "run `just test-changed`" when `test-changed` was refused) is

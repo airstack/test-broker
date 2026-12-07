@@ -647,9 +647,12 @@ test('review #5: a profile with an ssh resource holding a secret is an env-class
 
 test('re-review #2: buckets only for repos with a profile (unknown names share one); many names stay cheap; a global ceiling holds', async () => {
   const s = setup({ cfg: { trust: { ...TRUST_DEFAULTS, githubUsers: [VU], githubDoorPerMin: 1000, githubDoorPerMinTotal: 5 } as any } })
-  const t0 = Date.now()
+  // CPU time, not wall time: other work on the machine must not fail a test of cost (7 s wall at load 32)
+  const c0 = process.cpuUsage()
   for (let i = 0; i < 20_000; i++) await s.trust.admitGithub({ repo: `x/r${i}`, runId: '1', runAttempt: '1', ref: 'refs/heads/main' }, 'admit').catch(() => {})
-  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`)
+  const c = process.cpuUsage(c0)
+  const ms = Math.round((c.user + c.system) / 1000)
+  assert.ok(ms < 5000, `took ${ms} ms of CPU`)
   assert.ok((s.trust as any).doorReqs.size <= 3, `buckets: ${(s.trust as any).doorReqs.size}`)
   s.clock.t += 61_000
   const req = dispatch(s)

@@ -75,7 +75,7 @@ test-broker (`src/tb/`):
 | `machine-config.ts` | `~/.config/test-broker/config.json` over defaults; state and socket paths |
 | `runs-db.ts` | `runs.db`: every run, box state changes, `boat limits` snapshots, probes |
 | `usage.ts` | the `usage` report |
-| `steer.ts` | steering heavy runs (sameTree, perWorktree, budget) |
+| `steer.ts` | steering heavy runs (sameTree, sameCode, perWorktree (log only), budget) |
 | `eta.ts` | how long a shard takes (the queue's waits, the start cost) |
 | `warm.ts` | the warm pool's target |
 | `boxspeed.ts`, `probe.ts` | box speed scores, idle-box probes, box flags (drains) |

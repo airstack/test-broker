@@ -121,6 +121,30 @@ test('a process that left the group (setsid) dies with the run: on --kill, on a 
   }, 'the end-of-script kill')
 })
 
+test('a wrapper that ends after a new run took the slot leaves the new run and its run.pid and run.tok alone', async () => {
+  const home = tmp()
+  // the script runs until the file "go" is there
+  const d = slot(home, 0, `until [ -e "${'$'}{0%/*}/go" ]; do sleep 0.1; done; exit 0\n`)
+  const w = spawn('bash', [join(d, 'cib-wrap.sh'), 'x'], { stdio: 'ignore' })
+  const ended = new Promise((res) => w.on('close', res))
+  await until(() => existsSync(join(d, 'run.pid')) && existsSync(join(d, 'run.tok')), 'the run')
+  // A new run (the retry of a run the broker lost) owns the slot now: its group and token are in run.pid and run.tok.
+  // Under load, the lost run's wrapper can reach its end only after that.
+  const tok = 'a1b2c3d4e5f60718'
+  const other = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, CIB_RUN: tok } })
+  try {
+    writeFileSync(join(d, 'run.pid'), `${other.pid}\n`)
+    writeFileSync(join(d, 'run.tok'), `${tok}\n`)
+    writeFileSync(join(d, 'go'), '')
+    assert.equal(await ended, 0)
+    assert.ok(pidAlive(other.pid!), 'the new run is not killed')
+    assert.equal(readFileSync(join(d, 'run.pid'), 'utf8'), `${other.pid}\n`)
+    assert.equal(readFileSync(join(d, 'run.tok'), 'utf8'), `${tok}\n`)
+  } finally {
+    other.kill('SIGKILL')
+  }
+})
+
 function fakeBin(home: string, tools: Record<string, string>): string {
   const bin = join(home, 'bin')
   mkdirSync(bin, { recursive: true })
