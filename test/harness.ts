@@ -158,8 +158,12 @@ export function harness(o: { resources?: ResourceCfg[] | null; cfg?: Partial<Con
   return h
 }
 
-/** Wait for a condition by yielding to the event loop (no fixed sleeps). */
-export async function until(cond: () => boolean, what = 'condition', maxMs = 10_000): Promise<void> {
+/**
+ * Wait for a condition by yielding to the event loop (no fixed sleeps). 30 s: many waits are on runs that do real git
+ * and wrapper work (the wrapper scans /proc twice a run, about 1.2 s each at load 25). With other suites on the
+ * machine, such runs took 10.3-10.7 s. The limit only says when a hung test fails; a passing test never waits for it.
+ */
+export async function until(cond: () => boolean, what = 'condition', maxMs = 30_000): Promise<void> {
   const t0 = Date.now()
   while (!cond()) {
     if (Date.now() - t0 > maxMs) throw new Error(`timed out waiting for ${what}`)
