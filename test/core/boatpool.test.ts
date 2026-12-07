@@ -266,3 +266,23 @@ test('a resume Boat answers "not ready (state: updating)": not charged; the box 
   assert.deepEqual(r3, { box: bx.name, how: 'resumed' })
 })
 
+test('a resume that times out is counted once, the box is not resumed again for a while, and reconcile takes it as idle when it comes up (#31)', async () => {
+  const h = harness({ cfg: { infraFailLimit: 3 } })
+  const bx = h.boat.addBox('cib-tst-acme-default-aaaaaa', 'stopped')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  h.boat.resumeError = 'boat resume timed out after 120s'
+  await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  await assert.rejects(pool.start(bx.name), /timed out/)
+  let row = pool.boxes()[0]
+  assert.deepEqual([row.state, row.infraFails], ['stopped', 1])
+  assert.match(row.reason ?? '', /resume timed out \(Boat may still bring it up\)/)
+  assert.equal(pool.resumeHeld(bx.name), true)
+  // Boat brings it up a few minutes later: reconcile takes it as idle, and the timeout is not counted
+  h.advance(4 * 60_000)
+  bx.state = 'ready'
+  await pool.reconcile()
+  row = pool.boxes()[0]
+  assert.deepEqual([row.state, row.infraFails, row.reason], ['idle', 0, null])
+  assert.equal(pool.resumeHeld(bx.name), false)
+})

@@ -2,13 +2,13 @@
 // state change goes through setState(), which writes the DB synchronously before any await, so two scheduler steps
 // can never both pick a box and pending starts are always counted.
 import { randomBytes } from 'node:crypto'
-import { RUNNING_STATES, isNotReady, isUnauthorized, type Boat, type Box, type Starts } from './boat.ts'
+import { RUNNING_STATES, isNotReady, isTimedOut, isUnauthorized, type Boat, type Box, type Starts } from './boat.ts'
 import { TRANSITIONAL, type BoxRow, type BoxState, type BoxStore } from './boxes-db.ts'
 
 export const SIZES = ['small', 'default', 'large', 'xlarge']
 const TRANSITIONAL_STALE_MS = 10 * 60_000
-/** a box whose resume Boat answered "not ready" is not resumed again for this long (Boat is still working on it:
- *  reconcile takes it as idle once it is up) */
+/** a box whose resume timed out, or that Boat said was not ready, is not resumed again for this long (Boat may still
+ *  bring it up: reconcile then takes it as idle) */
 export const RESUME_HOLD_MS = 10 * 60_000
 /** infraFailWindowSec's default */
 export const INFRA_FAIL_WINDOW_SEC = 30
@@ -131,8 +131,9 @@ export class BoatPool {
   private hydrating = new Map<string, number>()
   /** box → when its last counted infra failure was (infraFailWindowSec) */
   private lastCounted = new Map<string, number>()
-  /** box → no resume until `until`: Boat said it was not ready */
-  private resumeHold = new Map<string, { until: number }>()
+  /** box → no resume until `until`: its resume timed out or Boat said it was not ready; `charged`: the timeout was
+   *  counted against the box (taken back when reconcile finds the box up) */
+  private resumeHold = new Map<string, { until: number; charged: boolean }>()
   constructor(d: PoolDeps) {
     this.d = d
   }
@@ -190,7 +191,7 @@ export class BoatPool {
       .sort((x, y) => x.since - y.since)
     while (q.length && this.boxes().length + adding > 2 * this.maxBoxes) this.deleteBox(q.shift()!, `make room: over ${2 * this.maxBoxes} boxes with the quarantined ones`)
   }
-  /** a stopped box that is not resumed now: Boat said it was not ready (RESUME_HOLD_MS) */
+  /** a stopped box that is not resumed now: its last resume timed out, or Boat said it was not ready (RESUME_HOLD_MS) */
   resumeHeld(name: string): boolean {
     const h = this.resumeHold.get(name)
     if (!h) return false
@@ -431,7 +432,7 @@ export class BoatPool {
         this.resumeHold.delete(name)
         this.setState(name, 'busy')
       } catch (e) {
-        if (!isUnauthorized(e) && isNotReady(e)) {
+        if (!isUnauthorized(e) && (isTimedOut(e) || isNotReady(e))) {
           this.resumeFault(name, e as Error)
           throw e
         }
@@ -448,14 +449,18 @@ export class BoatPool {
   }
 
   /**
-   * A resume that Boat answers with "not ready" (it is updating the sandbox) is Boat's state, not a box fault (#38): the
-   * box goes back to stopped, is not counted, and is not resumed again for RESUME_HOLD_MS. Reconcile takes it as idle
-   * once Boat lists it running.
+   * A resume that timed out, or that Boat answered with "not ready" (it is updating the sandbox), is not a hard failure:
+   * Boat may still bring the box up (#31). The box goes back to stopped and is not resumed again for RESUME_HOLD_MS;
+   * reconcile takes it as idle once Boat lists it running. A timeout is counted against the box once per hold (and the
+   * count is taken back if the box comes up); "not ready" is Boat's state, never counted (#38).
    */
   private resumeFault(name: string, e: Error) {
     const msg = e.message.split('\n')[0].slice(0, 200)
-    this.setState(name, 'stopped', { reason: `resume: Boat says the sandbox is not ready: ${msg}` })
-    this.resumeHold.set(name, { until: this.d.now() + RESUME_HOLD_MS })
+    const slow = isTimedOut(e)
+    const held = this.resumeHeld(name) ? this.resumeHold.get(name)! : null
+    this.setState(name, 'stopped', { reason: slow ? `resume timed out (Boat may still bring it up): ${msg}` : `resume: Boat says the sandbox is not ready: ${msg}` })
+    const charged = slow && !held?.charged ? this.charge(name, `resume timed out (Boat may still bring it up): ${msg}`) : false
+    this.resumeHold.set(name, { until: this.d.now() + RESUME_HOLD_MS, charged: charged || !!held?.charged })
     this.d.log(`box ${name}: not resumed again for ${RESUME_HOLD_MS / 60_000} min; reconcile takes it as idle if Boat brings it up`)
   }
 
@@ -555,6 +560,9 @@ export class BoatPool {
     const b = this.d.db.box(name)
     if (b && b.infraFails) this.d.db.updateBox(name, { infraFails: 0 })
     this.lastCounted.delete(name)
+    // nothing left to take back when the box comes up
+    const h = this.resumeHold.get(name)
+    if (h) h.charged = false
   }
 
   quarantine(name: string, why: string) {
@@ -618,8 +626,14 @@ export class BoatPool {
       }
       if (b.state === 'stopped' && row.state !== 'stopped') this.setState(row.name, 'stopped', { reason: row.state === 'busy' ? 'stopped under a running shard' : null })
       else if (isRunning(b) && row.state === 'stopped') {
-        const held = this.resumeHold.delete(row.name)
-        this.setState(row.name, 'idle', { lastUsed: now, ...(held ? { reason: null } : {}) })
+        // Boat brought up a box whose resume timed out (#31): the timeout was Boat being slow, not the box
+        const h = this.resumeHold.get(row.name)
+        this.resumeHold.delete(row.name)
+        if (h?.charged && row.infraFails > 0) {
+          this.d.db.updateBox(row.name, { infraFails: row.infraFails - 1 })
+          this.d.log(`box ${row.name}: up after its resume timed out: that failure is not counted`)
+        }
+        this.setState(row.name, 'idle', { lastUsed: now, ...(h ? { reason: null } : {}) })
       }
     }
     const known = new Set([...this.boxes().map((r) => r.name), ...before.keys()])

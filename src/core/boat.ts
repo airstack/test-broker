@@ -106,6 +106,11 @@ export function isNotReady(e: unknown): boolean {
   return isNotReadyText(e instanceof Error ? e.message : String(e))
 }
 
+/** A Boat CLI call that gave up waiting (`boat resume timed out after 120s`): Boat may still finish it. */
+export function isTimedOut(e: unknown): boolean {
+  return /\btimed out after \d+s\b/.test(e instanceof Error ? e.message : String(e))
+}
+
 /** Boat's CLI colours its messages; reasons and receipts want plain text. */
 const plain = (s: string) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
 

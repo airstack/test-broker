@@ -274,14 +274,29 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   stopped or new), and its time counts from there. The receipt names the cause: `ran again on <box> after a box fault
   on <box>: …` on a pass; `box fault on <box>: …; no other box to run it again` when none was free; and when the
   second box fails the same way, `… it may be the tests, not the boxes`.
-- A box start that fails (a create or resume error, or an upload to the box that fails) before any test ran there
-  ends the run as **not started** (exit 3), like a missed start deadline: `test-broker run` asks again without Boat
-  and runs the suite here. Before, it ended as a failure (exit 1), so callers saw failing tests during a Boat outage
-  (2026-11-23, 06:10-06:27 UTC) and wrote `--no-boat` into briefs. A failed resume charges the box like a failed
-  upload: after `infraFailLimit` (3) in a row it is quarantined, and the next shard gets another box.
-- **A resume that Boat answers "not ready" (#38)** (`state: updating`, or a 409 `machine_not_running`) is Boat's
-  state, not a box fault: it is never counted. The box goes back to `stopped` and is **not resumed again for 10 min**.
-  Reconcile (every 5 min) takes it as `idle` as soon as `boat list` shows it running.
+- **A box that does not start (#31 part 2):** when a shard's box start fails (a create or resume error, or a resume
+  that times out), only that shard is **placed again**: an idle or stopped box, a wait for a busy box (with
+  `boat.packing`), or a new box. It never goes to a box that did not start for this run. The run's other shards go
+  on, and shards already running are not touched. The output and the log say `box <box> did not start (<why>);
+  <shard> placed again on <box> (<how>)`; a pass says `placed again: box <box> did not start (<why>)` in the receipt.
+  The shard placed again has its **own start deadline** (`startDeadlineSec`) from then (a wait: from the end of its
+  wait); the run-wide deadline no longer judges it. The run ends as **not started** (exit 3) only when the shard has
+  no other box, or its second box does not start, or does not start in time. Each failed start still counts toward
+  the outage pause; a pause stops new asks, not the placing again of a shard in a run already under way (once per
+  shard). Seen 2026-12-07 08:56 UTC: one resume timed out after 120 s and run `tb-438` ended as not started
+  (a heavy suite: exit 75), while its other shards had boxes. Note: with the default `startDeadlineSec` (90) a
+  resume that times out (120 s) misses the run's deadline first; the shard is placed again only when the start
+  fails before the deadline (this host sets 180).
+- A start that fails ends the run as **not started** (exit 3), not as a failure: `test-broker run` asks again without
+  Boat (a light suite runs here). Before, it ended as a failure (exit 1), so callers saw failing tests during a Boat
+  outage (2026-11-23, 06:10-06:27 UTC) and wrote `--no-boat` into briefs. An upload to the box that fails still ends
+  the run as not started at once. A failed resume charges the box like a failed upload: after `infraFailLimit` (3)
+  in a row it is quarantined, and the next shard gets another box.
+- **A resume that times out, or that Boat answers "not ready" (#31, #38),** is not a hard failure: Boat may still
+  bring the box up. The box goes back to `stopped` and is **not resumed again for 10 min**. Reconcile (every 5 min)
+  takes it as `idle` as soon as `boat list` shows it running. A timeout is counted against the box once; when the
+  box comes up, that count is taken back. A "not ready (state: updating)" answer is Boat's state and is never
+  counted.
 - **One Boat event counts once (#38):** infra failures of one box within `boat.infraFailWindowSec` (machine config,
   default 30; 0 turns it off) of its last counted one count as **one**. Seen 2026-12-05 21:40 and 2026-12-06 00:17
   UTC: Boat updated the sandboxes, every packed shard on a box failed within about 3 s (`no exit status`, `upload
