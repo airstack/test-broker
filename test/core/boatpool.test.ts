@@ -197,3 +197,72 @@ test('a resumed or created box is not handed out until Boat says it is hydrated;
   assert.ok(logs.some((m) => /still not hydrated after 0s; going on/.test(m)), logs.join('\n'))
   assert.equal(pool.boxes().find((b) => b.name === c.box)?.state, 'busy')
 })
+
+test('infra failures of one box within infraFailWindowSec count as one; an I/O fault counts at once; a pass resets the window (#38)', async () => {
+  const name = 'cib-tst-acme-default-aaaaaa'
+  const h = harness({ cfg: { infraFailLimit: 3 } })
+  h.boat.addBox(name, 'ready')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  const fails = () => pool.boxes()[0].infraFails
+  // the incident (2026-12-06 00:17 UTC): Boat updated the sandbox, and every shard on the box failed within about 5 s
+  pool.setState(name, 'busy')
+  assert.equal(pool.charge(name, 'no exit status'), true)
+  h.advance(250)
+  assert.equal(pool.charge(name, 'no exit status'), false)
+  h.advance(4_800)
+  assert.equal(pool.charge(name, 'upload failed: mkdir exited null'), false)
+  assert.equal(fails(), 1)
+  pool.release(name, 'me/app')
+  assert.equal(pool.boxes()[0].state, 'idle', 'one Boat event does not quarantine the box')
+  // a failure past the window counts
+  h.advance(30_000)
+  assert.equal(pool.charge(name, 'no exit status'), true)
+  assert.equal(fails(), 2)
+  // an I/O fault is the box's own: it counts within the window too, and quarantines
+  h.advance(1_000)
+  pool.chargeHard(name, 'I/O fault')
+  assert.equal(pool.boxes()[0].state, 'quarantined')
+
+  // a pass in between resets the count and the window
+  const r = harness({ cfg: { infraFailLimit: 3 } })
+  r.boat.addBox(name, 'ready')
+  await r.d.c.pool!.reconcile()
+  r.d.c.pool!.charge(name, 'no exit status')
+  r.d.c.pool!.resetFails(name)
+  r.advance(1_000)
+  assert.equal(r.d.c.pool!.charge(name, 'no exit status'), true)
+  assert.equal(r.d.c.pool!.boxes()[0].infraFails, 1)
+
+  // infraFailWindowSec 0: each counts
+  const z = harness({ cfg: { infraFailLimit: 3, infraFailWindowSec: 0 } })
+  z.boat.addBox(name, 'ready')
+  await z.d.c.pool!.reconcile()
+  for (let i = 0; i < 3; i++) z.d.c.pool!.charge(name, 'no exit status')
+  assert.equal(z.d.c.pool!.boxes()[0].state, 'quarantined')
+})
+
+test('a resume Boat answers "not ready (state: updating)": not charged; the box is not resumed again for a while (#38)', async () => {
+  const h = harness()
+  const bx = h.boat.addBox('cib-tst-acme-default-aaaaaa', 'stopped')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  h.boat.resumeError = `boat resume failed (1): {"code":"machine_not_running","error":"Sandbox ${bx.id} is not ready (state: updating).","status":409}`
+  const r = await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  assert.deepEqual(r, { box: bx.name, how: 'resumed' })
+  await assert.rejects(pool.start(bx.name), /not ready/)
+  const row = pool.boxes()[0]
+  assert.deepEqual([row.state, row.infraFails], ['stopped', 0])
+  assert.match(row.reason ?? '', /Boat says the sandbox is not ready/)
+  assert.equal(pool.resumeHeld(bx.name), true)
+  // the next pick makes a new box rather than resume it again
+  h.boat.resumeError = null
+  const r2 = await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  assert.ok('box' in r2 && r2.how === 'created', JSON.stringify(r2))
+  // after the hold it is resumed again
+  h.advance(11 * 60_000)
+  assert.equal(pool.resumeHeld(bx.name), false)
+  const r3 = await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  assert.deepEqual(r3, { box: bx.name, how: 'resumed' })
+})
+

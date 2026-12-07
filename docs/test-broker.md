@@ -196,7 +196,7 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   timeout`, `ETIMEDOUT` or `Timeout >`, not a passing test's line such as `✓ … timed out`) while its own steal was
   at `stealSlowPct` or more is a **box fault**: the box is charged, the output says `box under CPU steal: <pct>%
   over the shard, and a timeout in its output (<line>)`, and the shard runs again on another box (the receipt names
-  it). Packed shards that fail this way at once each charge the box: `infraFailLimit` (3) of them quarantine it. A
+  it). Packed shards that fail this way within `boat.infraFailWindowSec` (30 s) count as one charge (#38). A
   failure with no timeout, or a timeout at low steal, stays the tests'. `test-broker boxes` shows each box's newest
   steal. `speed.mode` `off` ignores steal. Samples live in memory: a daemon restart forgets them.
 - **OOM kills** (issue 18, `src/tb/oom.ts`): when a box runs out of memory, the kernel's OOM killer stops a process,
@@ -279,6 +279,15 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   and runs the suite here. Before, it ended as a failure (exit 1), so callers saw failing tests during a Boat outage
   (2026-11-23, 06:10-06:27 UTC) and wrote `--no-boat` into briefs. A failed resume charges the box like a failed
   upload: after `infraFailLimit` (3) in a row it is quarantined, and the next shard gets another box.
+- **A resume that Boat answers "not ready" (#38)** (`state: updating`, or a 409 `machine_not_running`) is Boat's
+  state, not a box fault: it is never counted. The box goes back to `stopped` and is **not resumed again for 10 min**.
+  Reconcile (every 5 min) takes it as `idle` as soon as `boat list` shows it running.
+- **One Boat event counts once (#38):** infra failures of one box within `boat.infraFailWindowSec` (machine config,
+  default 30; 0 turns it off) of its last counted one count as **one**. Seen 2026-12-05 21:40 and 2026-12-06 00:17
+  UTC: Boat updated the sandboxes, every packed shard on a box failed within about 3 s (`no exit status`, `upload
+  failed: mkdir exited null`), and healthy boxes were quarantined until a manual reset. The log says `infra failure
+  within 30s of the last one counted: one failure with it`. An I/O fault (a box's own fault) counts at once. No
+  automatic recheck of a quarantined box: `test-broker reset` still clears quarantine.
 - The output of such a fallback has one `RESULT:` line, from the run here: `RESULT: LOCAL-PASS (local fallback; Boat
   run <run> not started)` (or `LOCAL-FAIL`), and the exit code is the run's. `LOCAL-` keeps a script that reads
   `RESULT: PASS|FAIL` as a gate result from taking a local fallback for one (#31). The not-started Boat receipt says

@@ -60,6 +60,7 @@ export function poolConfig(cfg: MachineConfig): { cfg: PoolCfg; resource: PoolRe
     // adopt this host's pool boxes (tbx-<host>-…) too
     poolHost: cfg.boat.hostId,
     infraFailLimit: 3,
+    infraFailWindowSec: cfg.boat.infraFailWindowSec,
     startsReserve: cfg.boat.startsReserve,
     pool: { ttlSec: cfg.boat.ttlSec, idleStopSec: cfg.boat.idleStopMin * 60, warmHours: null, deleteAfterDays: cfg.boat.stoppedDeleteHours / 24 },
   }
@@ -809,7 +810,7 @@ export class BoatRuns implements BoatSide, Runs {
         continue
       }
       const cost = Math.round(this.eta.startCost(w.key(s)))
-      const stopped = boxes.find((b) => b.state === 'stopped' && fit.includes(b.size) && !taken.has(b.name))
+      const stopped = boxes.find((b) => b.state === 'stopped' && !this.pool.resumeHeld(b.name) && fit.includes(b.size) && !taken.has(b.name))
       if (noStart()) shards.push({ name: s.name, how: 'none', box: null, startSec: null, runSec })
       else if (stopped) {
         taken.add(stopped.name)
@@ -846,7 +847,7 @@ export class BoatRuns implements BoatSide, Runs {
     for (const s of shards) want.set(s.size, (want.get(s.size) ?? 0) + 1)
     const missing: string[] = []
     for (const [size, n] of want) {
-      const have = this.pool.boxes().filter((b) => b.env === env && b.size === size && fit(b) && (b.state === 'idle' || b.state === 'stopped')).length
+      const have = this.pool.boxes().filter((b) => b.env === env && b.size === size && fit(b) && (b.state === 'idle' || (b.state === 'stopped' && !this.pool.resumeHeld(b.name)))).length
       for (let i = have; i < n; i++) missing.push(size)
     }
     // a missing box is created as part of the run (a create takes about 10 s); the start deadline still holds, so a
@@ -928,7 +929,7 @@ export class BoatRuns implements BoatSide, Runs {
         const kb = SIZE_UNITS[b] >= target ? SIZE_UNITS[b] - target : 100 + target - SIZE_UNITS[b]
         return ka - kb
       })
-      const free = (size: string, state: string) => this.pool.boxes().filter((b) => b.env === env && b.size === size && b.state === state && only.allow(b) && !this.occ.has(b.name))
+      const free = (size: string, state: string) => this.pool.boxes().filter((b) => b.env === env && b.size === size && b.state === state && !(state === 'stopped' && this.pool.resumeHeld(b.name)) && only.allow(b) && !this.occ.has(b.name))
       let size = pref[0]
       let avoid: string[] = []
       // a box that is not slow first (idle, then stopped: a resume beats a slow box), then a slow one

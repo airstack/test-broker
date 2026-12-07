@@ -499,6 +499,7 @@ Trust, credentials and job secrets (root's in `split`):
 | `shardTimeoutSec` | 7200 | a shard running this long → killed, `failed (timeout)` |
 | `interestGraceSec` | 30 | a dropped client may reconnect within this |
 | `infraFailLimit` | 2 | attributed infra failures before failing / quarantine |
+| `infraFailWindowSec` | 30 | Boat: failures of one box within this many seconds of its last counted one count as one (one Boat event fails every shard on a box) |
 | `retentionDays` | 14 | keep jobs (and reuse passes) this long |
 | `artifactsMaxMb` | 200 | larger artifact archives are skipped with a note |
 | `snapshotMaxFileMb` | 50 | larger new files are refused in a snapshot |

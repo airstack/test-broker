@@ -1182,7 +1182,8 @@ test('queue: a waiter that gives up and finds no box ends the run as not started
 test('infra exit codes: a box whose shards exit with one is charged and quarantined after 3 in a row; a test failure is not charged', async () => {
   const remote = `#!/usr/bin/env bash\n[ "$2" = broken ] && { echo "cannot fetch"; exit 91; }\n[ "$2" = fail ] && exit 1\nexit 0\n`
   for (const mode of ['broken', 'fail']) {
-    const t = setup({ remote, shards: [{ name: 'a', args: [mode] }], cfg: (c) => { c.boat.infraExitCodes = { 'me/app': [91] } } })
+    // infraFailWindowSec 0: each of the three quick runs counts (#38)
+    const t = setup({ remote, shards: [{ name: 'a', args: [mode] }], cfg: (c) => { c.boat.infraExitCodes = { 'me/app': [91] }; c.boat.infraFailWindowSec = 0 } })
     poolBox(t)
     await t.runs.pool.reconcile()
     const [box] = t.runs.pool.boxes().map((b) => b.name)
@@ -1367,8 +1368,9 @@ test('a box that fails to resume ends the run as not started (exit 3, the CLI ru
   assert.ok(t.logs.some((l) => /boat: paused until/.test(l)), t.logs.join('\n'))
 })
 
-test('a box that fails to resume 3 times in a row is quarantined', async () => {
-  const t = setup({ shards: [{ name: 'a', args: ['ok'] }], cfg: (c) => (c.boat.outageFails = 0) })
+test('a box that fails to resume 3 times in a row (minutes apart) is quarantined', async () => {
+  let now = Date.now()
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }], now: () => now, cfg: (c) => (c.boat.outageFails = 0) })
   idleBoxes(t, 1, 'stopped')
   await t.runs.pool.reconcile()
   t.boat.failResume = true
@@ -1378,6 +1380,8 @@ test('a box that fails to resume 3 times in a row is quarantined', async () => {
     const ev = t.collect(a.run)
     await until(() => ev.some((e) => e.t === 'done'), `done ${i}`)
     await t.runs.idle()
+    // failures within infraFailWindowSec count as one (#38)
+    now += 60_000
   }
   const q = t.runs.pool.boxes().filter((b) => b.state === 'quarantined')
   assert.equal(q.length, 1, JSON.stringify(t.runs.pool.boxes()))
@@ -1613,6 +1617,8 @@ test('probe: faults charge the box; 3 in a row quarantine it', async () => {
   for (let i = 0; i < 3; i++) {
     const r = await t.runs.probeBox(b.name)
     assert.ok(!('error' in r) && r.faults.length === 1, JSON.stringify(r))
+    // faults within infraFailWindowSec of each other count as one (#38)
+    now += 60_000
   }
   assert.equal(t.runs.pool.boxes()[0].state, 'quarantined')
   assert.deepEqual(usage.boxProbesSince(0).map((p) => p.ok), [false, false, false])

@@ -2,11 +2,16 @@
 // state change goes through setState(), which writes the DB synchronously before any await, so two scheduler steps
 // can never both pick a box and pending starts are always counted.
 import { randomBytes } from 'node:crypto'
-import { RUNNING_STATES, isUnauthorized, type Boat, type Box, type Starts } from './boat.ts'
+import { RUNNING_STATES, isNotReady, isUnauthorized, type Boat, type Box, type Starts } from './boat.ts'
 import { TRANSITIONAL, type BoxRow, type BoxState, type BoxStore } from './boxes-db.ts'
 
 export const SIZES = ['small', 'default', 'large', 'xlarge']
 const TRANSITIONAL_STALE_MS = 10 * 60_000
+/** a box whose resume Boat answered "not ready" is not resumed again for this long (Boat is still working on it:
+ *  reconcile takes it as idle once it is up) */
+export const RESUME_HOLD_MS = 10 * 60_000
+/** infraFailWindowSec's default */
+export const INFRA_FAIL_WINDOW_SEC = 30
 
 const rand6 = () => Array.from(randomBytes(6), (b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('')
 
@@ -81,6 +86,9 @@ export type PoolCfg = {
   startsReserve: number
   /** infra failures in a row that quarantine a box */
   infraFailLimit: number
+  /** infra failures of one box within this many seconds of its last counted one count as one (one Boat event, such as
+   *  a sandbox update, fails every shard on the box at once; #38). Default INFRA_FAIL_WINDOW_SEC; 0: each counts. */
+  infraFailWindowSec?: number
   pool: { idleStopSec: number; warmHours: string | null; deleteAfterDays: number; ttlSec: number }
 }
 /** The Boat resource: its id (for logs and slots) and the box cap. */
@@ -121,6 +129,10 @@ export class BoatPool {
   hydrateMaxMs = 120_000
   /** box → when its hydrate wait ends (Date.now() time), while a start waits for it */
   private hydrating = new Map<string, number>()
+  /** box → when its last counted infra failure was (infraFailWindowSec) */
+  private lastCounted = new Map<string, number>()
+  /** box → no resume until `until`: Boat said it was not ready */
+  private resumeHold = new Map<string, { until: number }>()
   constructor(d: PoolDeps) {
     this.d = d
   }
@@ -178,6 +190,15 @@ export class BoatPool {
       .sort((x, y) => x.since - y.since)
     while (q.length && this.boxes().length + adding > 2 * this.maxBoxes) this.deleteBox(q.shift()!, `make room: over ${2 * this.maxBoxes} boxes with the quarantined ones`)
   }
+  /** a stopped box that is not resumed now: Boat said it was not ready (RESUME_HOLD_MS) */
+  resumeHeld(name: string): boolean {
+    const h = this.resumeHold.get(name)
+    if (!h) return false
+    if (this.d.now() < h.until) return true
+    this.resumeHold.delete(name)
+    return false
+  }
+
   pendingStarts(): number {
     return this.boxes().filter((b) => b.state === 'creating' || b.state === 'resuming').length
   }
@@ -222,7 +243,8 @@ export class BoatPool {
       this.setState(b.name, 'busy')
       return { box: b.name, how: 'reused' }
     }
-    const hasStopped = this.boxes().some((b) => b.state === 'stopped' && fits(b))
+    const resumable = (b: BoxRow) => b.state === 'stopped' && fits(b) && !this.resumeHeld(b.name)
+    const hasStopped = this.boxes().some(resumable)
     const atCap = this.liveCount() >= this.maxBoxes
     if (!hasStopped && atCap && !this.boxes().some((b) => b.state === 'stopped' && !(b.env === r.env && b.size === r.size)))
       return { none: `boat: at maxBoxes (${this.maxBoxes}) with no stopped box of another size to delete` }
@@ -230,7 +252,7 @@ export class BoatPool {
     if (why) return { none: why }
     // the read awaited: look again
     const stopped = this.boxes()
-      .filter((b) => b.state === 'stopped' && fits(b))
+      .filter(resumable)
       .sort((x, y) => (x.lastRepo === r.repo ? 0 : 1) - (y.lastRepo === r.repo ? 0 : 1) || y.lastUsed - x.lastUsed)
     if (stopped.length) {
       this.setState(stopped[0].name, 'resuming')
@@ -274,7 +296,7 @@ export class BoatPool {
     const why = await this.budget(useReserve ? 0 : undefined)
     if (why) return { none: why, noBudget: true }
     const stopped = this.boxes()
-      .filter((b) => b.state === 'stopped' && ok(b))
+      .filter((b) => b.state === 'stopped' && ok(b) && !this.resumeHeld(b.name))
       .sort((x, y) => y.lastUsed - x.lastUsed)
     if (stopped.length) {
       this.setState(stopped[0].name, 'resuming')
@@ -406,8 +428,13 @@ export class BoatPool {
     if (b.state === 'resuming') {
       try {
         await this.d.boat.resume(b.boatId!)
+        this.resumeHold.delete(name)
         this.setState(name, 'busy')
       } catch (e) {
+        if (!isUnauthorized(e) && isNotReady(e)) {
+          this.resumeFault(name, e as Error)
+          throw e
+        }
         this.setState(name, 'stopped', { reason: `resume failed: ${(e as Error).message}` })
         // a box Boat cannot resume counts as an infra failure: infraFailLimit in a row → quarantined, so the next shard
         // gets another box (a 500 fails in seconds: without this the same box was picked again and again)
@@ -418,6 +445,18 @@ export class BoatPool {
       await this.waitHydrated(name, b.boatId!)
     }
     if (b.boatId) await this.d.boat.extend(b.boatId, this.d.cfg.pool.ttlSec).catch(() => {})
+  }
+
+  /**
+   * A resume that Boat answers with "not ready" (it is updating the sandbox) is Boat's state, not a box fault (#38): the
+   * box goes back to stopped, is not counted, and is not resumed again for RESUME_HOLD_MS. Reconcile takes it as idle
+   * once Boat lists it running.
+   */
+  private resumeFault(name: string, e: Error) {
+    const msg = e.message.split('\n')[0].slice(0, 200)
+    this.setState(name, 'stopped', { reason: `resume: Boat says the sandbox is not ready: ${msg}` })
+    this.resumeHold.set(name, { until: this.d.now() + RESUME_HOLD_MS })
+    this.d.log(`box ${name}: not resumed again for ${RESUME_HOLD_MS / 60_000} min; reconcile takes it as idle if Boat brings it up`)
   }
 
   /**
@@ -470,27 +509,38 @@ export class BoatPool {
     this.setState(name, 'idle', { lastUsed: this.d.now(), lastRepo: repo })
   }
 
-  /** One attributed infra failure; infraFailLimit in a row → quarantined. */
-  charge(name: string, why: string) {
+  /** One attributed infra failure; infraFailLimit in a row → quarantined. Failures of a box within infraFailWindowSec of
+   *  its last counted one count as one (#38). True when it was counted. */
+  charge(name: string, why: string): boolean {
     const off = this.d.noCharge?.()
     if (off) {
       this.d.log(`box ${name}: not charged (${off.slice(0, 80)}): ${why.slice(0, 200)}`)
-      return
+      return false
     }
-    this.add(name, why)
+    return this.add(name, why)
   }
-  private add(name: string, why: string) {
+  /** `hard`: counted even within the window (chargeHard) */
+  private add(name: string, why: string, hard = false): boolean {
     const b = this.d.db.box(name)
-    if (!b) return
-    const n = b.infraFails + 1
+    if (!b) return false
     if (this.d.scrub) why = this.d.scrub(why)
+    const now = this.d.now()
+    const win = (this.d.cfg.infraFailWindowSec ?? INFRA_FAIL_WINDOW_SEC) * 1000
+    const last = this.lastCounted.get(name)
+    if (!hard && b.infraFails > 0 && last != null && now - last < win) {
+      this.d.log(`box ${name}: infra failure within ${win / 1000}s of the last one counted: one failure with it (${why.slice(0, 200)})`)
+      return false
+    }
+    this.lastCounted.set(name, now)
+    const n = b.infraFails + 1
     this.d.db.updateBox(name, { infraFails: n, reason: why })
     this.d.log(`box ${name}: infra failure ${n}/${this.d.cfg.infraFailLimit} (${why})`)
-    if (n < this.d.cfg.infraFailLimit) return
+    if (n < this.d.cfg.infraFailLimit) return true
     // a charge can land late (attempt 2 ended elsewhere) while another shard runs on the box: never stop it under
     // that shard; release() quarantines it once the shard is done
     if (b.state === 'busy' || b.state === 'creating' || b.state === 'resuming') this.d.log(`box ${name}: quarantined once its running shard ends`)
     else this.quarantine(name, `${n} infra failures in a row; last: ${why}`)
+    return true
   }
   /** A fault that is the box's for sure (an I/O error): one is enough, the box is quarantined (once its shards end). */
   chargeHard(name: string, why: string) {
@@ -498,12 +548,13 @@ export class BoatPool {
     if (!b) return
     const lim = this.d.cfg.infraFailLimit
     if (b.infraFails < lim - 1) this.d.db.updateBox(name, { infraFails: lim - 1 })
-    // the box's own fault (an I/O error in its output): charged even while Boat is signed out
-    this.add(name, why)
+    // the box's own fault (an I/O error in its output): charged even while Boat is signed out, and within the window
+    this.add(name, why, true)
   }
   resetFails(name: string) {
     const b = this.d.db.box(name)
     if (b && b.infraFails) this.d.db.updateBox(name, { infraFails: 0 })
+    this.lastCounted.delete(name)
   }
 
   quarantine(name: string, why: string) {
@@ -524,6 +575,8 @@ export class BoatPool {
         this.setState(b.name, 'stopped', { infraFails: 0, reason: null })
         n++
       } else if (b.infraFails) this.d.db.updateBox(b.name, { infraFails: 0 })
+      this.lastCounted.delete(b.name)
+      this.resumeHold.delete(b.name)
     }
     return n
   }
@@ -564,7 +617,10 @@ export class BoatPool {
         continue
       }
       if (b.state === 'stopped' && row.state !== 'stopped') this.setState(row.name, 'stopped', { reason: row.state === 'busy' ? 'stopped under a running shard' : null })
-      else if (isRunning(b) && row.state === 'stopped') this.setState(row.name, 'idle', { lastUsed: now })
+      else if (isRunning(b) && row.state === 'stopped') {
+        const held = this.resumeHold.delete(row.name)
+        this.setState(row.name, 'idle', { lastUsed: now, ...(held ? { reason: null } : {}) })
+      }
     }
     const known = new Set([...this.boxes().map((r) => r.name), ...before.keys()])
     for (const b of list) {
