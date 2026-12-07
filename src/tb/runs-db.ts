@@ -20,6 +20,8 @@ const NOT_RUN = `where_ran <> 'advised' AND coalesce(ended_how, '') NOT IN ('not
 const RAN = `(ended_at IS NULL OR exit_code IS NOT NULL)`
 /** the same args (two binds: the args key twice); a row from before args were kept matches only no args */
 const ARGS = `(args_key = ? OR (args_key IS NULL AND args_n = 0 AND ? = '-'))`
+/** a run's shape from its args key ('-': no args, the whole suite) */
+const shapeOf = (argsKey: string) => (argsKey === '-' ? 'whole' : 'narrowed')
 
 const RUNS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -206,15 +208,16 @@ export class RunsDb {
   }
   /** runs of repo + suite with these args (as passedOnTree) started since `t` that ran (or run now) and did not stop
    *  without a result (NOT_RUN; a run released with no exit code): the cheap test before sameCode works out the tree.
-   *  Counts the ones from `root` or at `head`, as the same code mostly comes from the same worktree or commit. */
+   *  Counts the ones from `root` or at `head`, as the same code mostly comes from the same worktree or commit. The
+   *  shape follows from the args ('-': whole); it is in the query so the runs_key index reaches started_at. */
   ranNear(repo: string, suite: string, root: string, head: string | null, t: number, argsKey: string): number {
-    return (this.raw.prepare(`SELECT count(*) AS n FROM runs WHERE repo = ? AND suite = ? AND started_at >= ? AND ${NOT_RUN} AND ${RAN}
-      AND (root = ? OR head = ?) AND ${ARGS}`).get(repo, suite, t, root, head, argsKey, argsKey) as R).n as number
+    return (this.raw.prepare(`SELECT count(*) AS n FROM runs WHERE repo = ? AND suite = ? AND shape = ? AND started_at >= ? AND ${NOT_RUN} AND ${RAN}
+      AND (root = ? OR head = ?) AND ${ARGS}`).get(repo, suite, shapeOf(argsKey), t, root, head, argsKey, argsKey) as R).n as number
   }
   /** the runs of repo + suite on this tree with these args started since `t` that ran (as ranNear), oldest first */
   ranOnTree(repo: string, suite: string, tree: string, t: number, argsKey: string): UsageRun[] {
-    const ids = (this.raw.prepare(`SELECT id FROM runs WHERE repo = ? AND suite = ? AND tree = ? AND started_at >= ? AND ${NOT_RUN} AND ${RAN}
-      AND ${ARGS} ORDER BY started_at`).all(repo, suite, tree, t, argsKey, argsKey) as R[]).map((x) => x.id as string)
+    const ids = (this.raw.prepare(`SELECT id FROM runs WHERE repo = ? AND suite = ? AND shape = ? AND started_at >= ? AND tree = ? AND ${NOT_RUN} AND ${RAN}
+      AND ${ARGS} ORDER BY started_at`).all(repo, suite, shapeOf(argsKey), t, tree, argsKey, argsKey) as R[]).map((x) => x.id as string)
     return this.byIds(ids)
   }
   /** heavy runs from a worktree since `t`: runs that ran (or run now), not NOT_RUN ones (the caller runs those again) */
