@@ -108,10 +108,11 @@ export async function judge(db: RunsDb, cfg: SteerConfig, q: SteerAsk, tree: () 
 }
 
 /** Does this advice text name `suite` as a command to run? Only text in `code spans` counts, with the suite name as a
- *  whole word there (`just test-changed` names test-changed; `just test-changed` does not name test). */
+ *  whole word there (`just test-changed` names test-changed; `just test-changed` does not name test; a path part, as
+ *  in `unit/foo.test.ts`, is not a suite name). */
 export function adviceNamesSuite(advice: string, suite: string): boolean {
   const esc = suite.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const word = new RegExp(`(^|[^\\w.-])${esc}($|[^\\w.-])`)
+  const word = new RegExp(`(^|[^\\w./-])${esc}($|[^\\w./-])`)
   return [...advice.matchAll(/`([^`]+)`/g)].some((m) => word.test(m[1]))
 }
 

@@ -132,6 +132,7 @@ test('advice: text that tells the caller to run the refused suite is skipped (su
   assert.equal(adviceNamesSuite('Run the changed test first.', 'test'), false)
   assert.equal(adviceNamesSuite('`pnpm test`', 'test'), true)
   assert.equal(adviceNamesSuite('`just test.all`', 'test'), false)
+  assert.equal(adviceNamesSuite('`pnpm vitest unit/foo.test.ts`', 'unit'), false)
   assert.equal(pickAdvice(null, repo, 'test-changed'), null)
   assert.equal(pickAdvice(null, repo, 'test-all'), repo)
   assert.equal(pickAdvice('Run `just test-unit`.', repo, 'test-changed'), 'Run `just test-unit`.')
