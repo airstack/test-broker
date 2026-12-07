@@ -391,6 +391,8 @@ t0=$SECONDS
 # fd 7 (the slot lock) is not passed on: the run must not hold the lock
 setsid bash -c 'echo $$ > "$0"; exec $1 bash "${@:2}"' "$pidf" "$pre" "$here/remote.sh" "$@" 7>&- &
 child=$!
+# the script has the token now; this wrapper's own commands (flock, sleep) must not: a new run's kill would end them
+export -n CIB_RUN
 # the new session writes run.pid: wait for it, so a kill (under the lock) always finds this run
 for _ in $(seq 50); do [ -s "$pidf" ] && break; sleep 0.1; done
 flock -u 7
@@ -421,9 +423,17 @@ if [ -n "$oom0" ] && [ -n "$oom1" ] && [ "$oom1" -gt "$oom0" ]; then
   done < <(oom_victims "$n")
 fi
 rm -f "$memf" "$pidsf"
+# A new run in this slot (the retry of a run the broker lost) kills this run's group first and then owns run.pid and
+# run.tok. This wrapper then ends too. It must not kill the new run, remove its files or check its tree. Under the
+# slot lock, the token says whose slot it is.
+exec 7>"$lockf"
+flock -w 60 7
+own=0
+[ "$(cat "$tokf" 2>/dev/null)" != "$CIB_RUN" ] || own=1
 # whatever the script left running in its group (a dev stack, a watcher) goes with it
-kill_group
-if [ -n "${CIB_REPO:-}" ] && [ "$rc" != 97 ]; then
+[ "$own" = 0 ] || kill_group
+exec 7>&-
+if [ "$own" = 1 ] && [ -n "${CIB_REPO:-}" ] && [ "$rc" != 97 ]; then
   co="$here/${CIB_REPO/\//__}"
   out=$(stale_files "$co" "${1:-}" "$markf") || echo "cib-wrap: tree check after the run: could not hash the tracked files of $co"
   stale=()
@@ -438,5 +448,5 @@ if [ -n "${CIB_REPO:-}" ] && [ "$rc" != 97 ]; then
     rc=98
   fi
 fi
-rm -f "$markf"
+[ "$own" = 0 ] || rm -f "$markf"
 exit "$rc"

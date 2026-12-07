@@ -353,7 +353,7 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
   const { spawn } = await import('node:child_process')
   const { Broker } = await import('../../src/tb/broker.ts')
   const { BrokerServer } = await import('../../src/tb/server.ts')
-  const t = setup({ shards: [{ name: 'a', args: ['fail'] }], cfg: (c) => (c.boat.startDeadlineSec = 0.5) })
+  const t = setup({ shards: [{ name: 'a', args: ['fail'] }] })
   idleBoxes(t, 1)
   await t.runs.pool.reconcile()
   const usage = new RunsDb(':memory:')
@@ -378,7 +378,9 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     assert.match(r.out, /RESULT: FAIL/)
     assert.doesNotMatch(r.out, /LOCAL/)
     await t.runs.idle()
-    // the box now waits on a gated resume: the deadline passes, the client asks again without Boat
+    // the box now waits on a gated resume: the deadline passes, the client asks again without Boat. The short deadline
+    // only from here: under load, the first run's shard was not running within 0.5 s and ran here.
+    t.mc.boat.startDeadlineSec = 0.5
     await t.runs.pool.sweep()
     for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
     t.boat.gate.resume = new Promise(() => {})

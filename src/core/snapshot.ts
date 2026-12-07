@@ -3,7 +3,7 @@
 // identity). A clean tree is HEAD itself. Then, if the daemon asks, a bundle of it against a base the daemon has.
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Readable } from 'node:stream'
@@ -72,7 +72,14 @@ export async function buildSnapshot(dir: string, o: { maxFileMb: number }): Prom
   const tmp = mkdtempSync(join(tmpdir(), 'cib-snap-'))
   try {
     const tmpIndex = join(tmp, 'index')
-    if (existsSync(index)) copyFileSync(index, tmpIndex)
+    if (existsSync(index)) {
+      copyFileSync(index, tmpIndex)
+      // The copy keeps the index's time (whole seconds, never later). Git trusts a file's cached stat only when the
+      // file is older than the index. With the copy's new time, an edit in the second of the last commit (same size)
+      // would look unchanged and be left out of the snapshot.
+      const t = Math.floor(statSync(index).mtimeMs / 1000)
+      utimesSync(tmpIndex, t, t)
+    }
     const env = { GIT_INDEX_FILE: tmpIndex }
     await git(top, ['add', '-A'], { env })
     const tree = (await git(top, ['write-tree'], { env })).trim()
