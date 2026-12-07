@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { RunsDb } from '../../src/tb/runs-db.ts'
 import { argsKey } from '../../src/tb/eta.ts'
-import { checkMode, heavyClass, judge } from '../../src/tb/steer.ts'
+import { adviceNamesSuite, checkMode, heavyClass, judge, pickAdvice } from '../../src/tb/steer.ts'
 import { Broker, worktreeTree } from '../../src/tb/broker.ts'
 import { MACHINE_DEFAULTS, MachineConfigError, parseMachineConfig, type SteerConfig } from '../../src/tb/machine-config.ts'
 import { parseRepoConfig, RepoConfigError } from '../../src/tb/repo-config.ts'
@@ -117,6 +117,26 @@ test('config: steer parses with defaults and refuses bad keys; repo advice and h
   assert.equal(r.suites.t.heavy, true)
   assert.throws(() => parseRepoConfig({ advice: 3, suites: { t: { local: { cpus: 1 } } } }, '/x'), RepoConfigError)
   assert.throws(() => parseRepoConfig({ suites: { t: { local: { cpus: 1 }, heavy: 'yes' } } }, '/x'), RepoConfigError)
+  const sa = parseRepoConfig({ suites: { t: { local: { cpus: 1 }, advice: '  Run `just t-fast` instead. ' }, u: { local: { cpus: 1 } } } }, '/x')
+  assert.equal(sa.suites.t.advice, 'Run `just t-fast` instead.')
+  assert.equal(sa.suites.u.advice, null)
+  assert.throws(() => parseRepoConfig({ suites: { t: { local: { cpus: 1 }, advice: '' } } }, '/x'), RepoConfigError)
+})
+
+test('advice: text that tells the caller to run the refused suite is skipped (suite advice, then repo advice, then none)', () => {
+  const repo = 'Else run `just test-changed` (plus `just test-int-pkg <dir>`).'
+  assert.equal(adviceNamesSuite(repo, 'test-changed'), true)
+  assert.equal(adviceNamesSuite(repo, 'test-int-pkg'), true)
+  // a whole word in a code span only: `test-changed` does not name `test`, and plain words never count
+  assert.equal(adviceNamesSuite(repo, 'test'), false)
+  assert.equal(adviceNamesSuite('Run the changed test first.', 'test'), false)
+  assert.equal(adviceNamesSuite('`pnpm test`', 'test'), true)
+  assert.equal(adviceNamesSuite('`just test.all`', 'test'), false)
+  assert.equal(adviceNamesSuite('`pnpm vitest unit/foo.test.ts`', 'unit'), false)
+  assert.equal(pickAdvice(null, repo, 'test-changed'), null)
+  assert.equal(pickAdvice(null, repo, 'test-all'), repo)
+  assert.equal(pickAdvice('Run `just test-unit`.', repo, 'test-changed'), 'Run `just test-unit`.')
+  assert.equal(pickAdvice('Run `just test-all` later.', repo, 'test-all'), repo)
 })
 
 test('broker: an advised ask runs nothing (exit-76 answer with the repo advice, recorded); log mode runs and records; a reason runs it', async () => {
@@ -143,6 +163,17 @@ test('broker: an advised ask runs nothing (exit-76 answer with the repo advice, 
     assert.match(a.advise.message, /TEST_BROKER_CONFIRM/)
   }
   assert.equal(usage.runsSince(0).filter((r) => r.whereRan === 'advised').length, 1)
+  // advice that names the refused suite is not printed: the generic text is
+  const selfCfg = parseRepoConfig({ advice: 'Run `just unit` instead.', suites: { unit: { local: { cpus: 2 } } } }, work)
+  const sc = structuredClone(MACHINE_DEFAULTS)
+  sc.steer.mode = 'advise'
+  const sb = new Broker({ cfg: sc, stateDir: join(root, 'state-self'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', loadConfig: () => selfCfg, log: () => {}, usage })
+  const s1 = await sb.ask({ root: work, suite: 'unit', flags: {}, pid: 5, args: [] }, 'c5')
+  assert.equal(s1.decision, 'advise')
+  if (s1.decision === 'advise') {
+    assert.doesNotMatch(s1.advise.message, /just unit/)
+    assert.match(s1.advise.message, /Consider whether this full run is needed/)
+  }
   const l = mk('log')
   const b = await l.ask({ root: work, suite: 'unit', flags: {}, pid: 2, args: [] }, 'c2')
   assert.equal(b.decision, 'local')
