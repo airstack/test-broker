@@ -593,7 +593,7 @@ JSON (fields are added, never renamed; read this, not runs.db, whose schema may 
   today                    { day, boxHours, target, hoursLeft, daysLeft, boatLast24h, at }
                            target: today's plan hours (hours left at the day's first Boat snapshot over the days left; again from a top-up)
   steer[]                  { repo, check, advised, wouldAdvise, confirmed } per steering check (sameTree,
-                           perWorktree, budget): advised = not run (exit 76); wouldAdvise = log mode, ran;
+                           sameCode, perWorktree (log only), budget): advised = not run (exit 76); wouldAdvise = log mode, ran;
                            confirmed = ran on a TEST_BROKER_CONFIRM reason
   runs[] (with --runs)     one per run test-broker admitted (or advised):
     id, repo, worktree (the caller's worktree root: match it to an agent's session), branch, head, tree

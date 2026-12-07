@@ -2,6 +2,7 @@ import '../tmp-root.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { RunsDb } from '../../src/tb/runs-db.ts'
 import { argsKey } from '../../src/tb/eta.ts'
@@ -41,7 +42,14 @@ test('check modes: off beats all, log caps advise, a per-check mode applies unde
   assert.equal(checkMode(cfgOf({ mode: 'off', checks: { sameTree: 'advise' } }), 'sameTree'), 'off')
   assert.equal(checkMode(cfgOf({ mode: 'log', checks: { sameTree: 'advise' } }), 'sameTree'), 'log')
   assert.equal(checkMode(cfgOf({ mode: 'advise', checks: { budget: 'log' } }), 'budget'), 'log')
-  assert.equal(checkMode(cfgOf({ mode: 'advise' }), 'perWorktree'), 'advise')
+  // perWorktree is log only, even when configured to advise
+  assert.equal(checkMode(cfgOf({ mode: 'advise' }), 'perWorktree'), 'log')
+  assert.equal(checkMode(cfgOf({ mode: 'advise', checks: { perWorktree: 'advise' } }), 'perWorktree'), 'log')
+  // sameCode logs unless set to advise by name
+  assert.equal(checkMode(cfgOf({ mode: 'advise' }), 'sameCode'), 'log')
+  assert.equal(checkMode(cfgOf({ mode: 'advise', checks: { sameCode: 'advise' } }), 'sameCode'), 'advise')
+  assert.equal(checkMode(cfgOf({ mode: 'log', checks: { sameCode: 'advise' } }), 'sameCode'), 'log')
+  assert.equal(checkMode(cfgOf({ mode: 'off' }), 'sameCode'), 'off')
 })
 
 test('same tree: a heavy run of code that already passed is advised; another tree, or an old pass, is not', async () => {
@@ -65,7 +73,7 @@ test('same tree: a heavy run of code that already passed is advised; another tre
   assert.equal(c.confirm, 'the runner changed; verify on the merged head')
 })
 
-test('per worktree: the Nth heavy run in an hour from one worktree is advised', async () => {
+test('per worktree: the Nth heavy run in an hour from one worktree is logged (never advised)', async () => {
   const db = new RunsDb(':memory:')
   run(db, 'r1', { at: T0, cpuMin: 40, heavy: true, root: '/w1' })
   run(db, 'r2', { at: T0 + 10 * 60_000, cpuMin: 40, heavy: true, root: '/w1' })
@@ -73,6 +81,83 @@ test('per worktree: the Nth heavy run in an hour from one worktree is advised', 
   const v = await judge(db, cfgOf({ heavyPerWorktreePerHour: 2 }), q, async () => null)
   assert.deepEqual(v.reasons.map((r) => r.check), ['perWorktree'])
   assert.equal((await judge(db, cfgOf({ heavyPerWorktreePerHour: 2 }), { ...q, root: '/w9' }, async () => null)).reasons.length, 0)
+  // log only: recorded, never advised, also when configured to advise
+  const a = await judge(db, cfgOf({ heavyPerWorktreePerHour: 2, checks: { perWorktree: 'advise' } }), q, async () => null)
+  assert.equal(a.reasons[0].mode, 'log')
+  assert.equal(a.advised, false)
+})
+
+const sameCodeCfg = (p: Partial<SteerConfig> = {}) => cfgOf({ checks: { sameCode: 'advise' }, ...p })
+const askOf = (p: Record<string, unknown> = {}) => ({ repo: 'o/a', root: '/w1', suite: suiteOf(), shape: 'whole' as 'whole' | 'narrowed', argsKey: '-', head: 'h1', now: T0 + 30 * 60_000, ...p })
+
+test('same code: a fix loop (a new tree each run) is never caught', async () => {
+  const db = new RunsDb(':memory:')
+  for (let i = 1; i <= 4; i++) run(db, `r${i}`, { at: T0 + i * 60_000, cpuMin: 40, exit: 1, head: 'h1', tree: `t${i}` })
+  const v = await judge(db, sameCodeCfg(), askOf(), async () => 't5')
+  assert.equal(v.reasons.length, 0)
+  assert.equal(v.advised, false)
+})
+
+test('same code: the third run of the same failing tree within the hour is advised, with the earlier runs', async () => {
+  const db = new RunsDb(':memory:')
+  run(db, 'r1', { at: T0, cpuMin: 40, exit: 1, head: 'h1', tree: 't1' })
+  run(db, 'r2', { at: T0 + 10 * 60_000, cpuMin: 40, exit: 1, head: 'h1', tree: 't1', whereRan: 'local' })
+  const v = await judge(db, sameCodeCfg(), askOf(), async () => 't1')
+  assert.equal(v.advised, true)
+  assert.deepEqual(v.reasons.map((r) => r.check), ['sameCode'])
+  assert.match(v.reasons[0].message, /already ran `test-all` 2 times in the last 1 h/)
+  assert.match(v.reasons[0].message, /r1 at 00:00 UTC \(failed, exit 1, boat\); r2 at 00:10 UTC \(failed, exit 1, local\)/)
+  assert.match(v.reasons[0].message, /unless the test is flaky/)
+  // by default (no checks.sameCode) it only logs, also under mode advise
+  const l = await judge(db, cfgOf(), askOf(), async () => 't1')
+  assert.deepEqual(l.reasons.map((r) => [r.check, r.mode]), [['sameCode', 'log']])
+  assert.equal(l.advised, false)
+  // the second run is not caught; another tree is not
+  assert.equal((await judge(db, sameCodeCfg({ sameCodeRuns: 3 }), askOf(), async () => 't1')).reasons.length, 0)
+  assert.equal((await judge(db, sameCodeCfg(), askOf(), async () => 't2')).reasons.length, 0)
+  // from another worktree at the same HEAD: the same code
+  assert.equal((await judge(db, sameCodeCfg(), askOf({ root: '/w2' }), async () => 't1')).advised, true)
+  // a reason runs it anyway
+  assert.equal((await judge(db, sameCodeCfg(), askOf({ confirm: 'checking whether the failure is flaky' }), async () => 't1')).advised, false)
+})
+
+test('same code: runs outside the window, advised asks and runs with no result do not count', async () => {
+  const db = new RunsDb(':memory:')
+  run(db, 'r1', { at: T0, cpuMin: 40, exit: 1, head: 'h1', tree: 't1' })
+  run(db, 'r2', { at: T0 + 10 * 60_000, cpuMin: 40, exit: 1, head: 'h1', tree: 't1' })
+  // an hour after the first: one run left in the window
+  assert.equal((await judge(db, sameCodeCfg(), askOf({ now: T0 + H + 60_000 }), async () => 't1')).reasons.length, 0)
+  assert.equal((await judge(db, sameCodeCfg({ sameCodeHours: 2 }), askOf({ now: T0 + H + 60_000 }), async () => 't1')).reasons.length, 1)
+  const db2 = new RunsDb(':memory:')
+  run(db2, 'r1', { at: T0, cpuMin: 40, exit: 1, head: 'h1', tree: 't1' })
+  run(db2, 'a1', { at: T0 + 60_000, cpuMin: 0, exit: 76, head: 'h1', tree: 't1', whereRan: 'advised', endedHow: 'advised' })
+  run(db2, 'n1', { at: T0 + 120_000, cpuMin: 0, exit: 3, head: 'h1', tree: 't1', endedHow: 'not started' })
+  db2.startRun({ id: 'x1', repo: 'o/a', root: '/w1', suite: 'test-all', shape: 'whole', argsN: 0, whereRan: 'local', boatWhy: null, startedAt: T0 + 180_000, cpus: 8, shards: null, argsKey: '-' })
+  db2.endRun('x1', { endedAt: T0 + 200_000, exitCode: null, endedHow: 'released', cpuMin: 1, planHours: 0 })
+  db2.setGit('x1', { head: 'h1', tree: 't1' })
+  assert.equal((await judge(db2, sameCodeCfg(), askOf(), async () => 't1')).reasons.length, 0)
+  // a run still going does count
+  db2.startRun({ id: 'o1', repo: 'o/a', root: '/w1', suite: 'test-all', shape: 'whole', argsN: 0, whereRan: 'boat', boatWhy: null, startedAt: T0 + 240_000, cpus: 8, shards: null, argsKey: '-' })
+  db2.setGit('o1', { head: 'h1', tree: 't1' })
+  const v = await judge(db2, sameCodeCfg(), askOf(), async () => 't1')
+  assert.match(v.reasons[0].message, /o1 at 00:04 UTC \(still running, boat\)/)
+})
+
+test('same code: other args are other code; the tree is worked out only when enough runs are near', async () => {
+  const db = new RunsDb(':memory:')
+  run(db, 'n1', { at: T0, cpuMin: 40, exit: 1, head: 'h1', tree: 't1', shape: 'narrowed', argsN: 1, argsKey: 'k1' })
+  run(db, 'n2', { at: T0 + 60_000, cpuMin: 40, exit: 1, head: 'h1', tree: 't1', shape: 'narrowed', argsN: 1, argsKey: 'k1' })
+  let asked = 0
+  const tree = async () => (asked++, 't1')
+  assert.equal((await judge(db, sameCodeCfg(), askOf({ shape: 'narrowed', argsKey: 'k2' }), tree)).reasons.length, 0)
+  assert.equal(asked, 0)
+  const v = await judge(db, sameCodeCfg(), askOf({ shape: 'narrowed', argsKey: 'k1' }), tree)
+  assert.match(v.reasons[0].message, /This exact code with the same args already ran/)
+  assert.equal(asked, 1)
+  // another worktree at another HEAD: no cheap hint, so the tree is not worked out
+  asked = 0
+  assert.equal((await judge(db, sameCodeCfg(), askOf({ shape: 'narrowed', argsKey: 'k1', root: '/w9', head: 'h9' }), tree)).reasons.length, 0)
+  assert.equal(asked, 0)
 })
 
 test('budget: past softAt, a repo above its fair share is advised only while others test; past the target, every heavy run', async () => {
@@ -112,6 +197,15 @@ test('config: steer parses with defaults and refuses bad keys; repo advice and h
   assert.throws(() => parseMachineConfig({ steer: { mode: 'loud' } }), MachineConfigError)
   assert.throws(() => parseMachineConfig({ steer: { checks: { nope: 'log' } } }), MachineConfigError)
   assert.throws(() => parseMachineConfig({ steer: { softAt: 0 } }), MachineConfigError)
+  // the live config shape of 2026-12 still parses; perWorktree stays a key, sameCode has its own
+  const live = parseMachineConfig({ steer: { mode: 'advise', checks: { perWorktree: 'log' }, heavyPerWorktreePerHour: 5 } })
+  assert.equal(live.steer.heavyPerWorktreePerHour, 5)
+  assert.equal(checkMode(live.steer, 'sameCode'), 'log')
+  assert.equal(checkMode(live.steer, 'sameTree'), 'advise')
+  const sc = parseMachineConfig({ steer: { mode: 'advise', checks: { sameCode: 'advise', perWorktree: 'advise' }, sameCodeRuns: 3, sameCodeHours: 2 } })
+  assert.deepEqual([sc.steer.sameCodeRuns, sc.steer.sameCodeHours, checkMode(sc.steer, 'sameCode'), checkMode(sc.steer, 'perWorktree')], [3, 2, 'advise', 'log'])
+  assert.deepEqual([parseMachineConfig({}).steer.sameCodeRuns, parseMachineConfig({}).steer.sameCodeHours], [2, 1])
+  assert.throws(() => parseMachineConfig({ steer: { sameCodeRuns: 0 } }), MachineConfigError)
   const r = parseRepoConfig({ advice: 'CI runs the full suites at landing.', suites: { t: { local: { cpus: 1 }, heavy: true } } }, '/x')
   assert.equal(r.advice, 'CI runs the full suites at landing.')
   assert.equal(r.suites.t.heavy, true)
@@ -163,6 +257,8 @@ test('broker: an advised ask runs nothing (exit-76 answer with the repo advice, 
     assert.match(a.advise.message, /TEST_BROKER_CONFIRM/)
   }
   assert.equal(usage.runsSince(0).filter((r) => r.whereRan === 'advised').length, 1)
+  // an advised ask records its tree, so later data can show a caller asking again on the same code
+  assert.equal(usage.runsSince(0).find((r) => r.whereRan === 'advised')!.tree, tree)
   // advice that names the refused suite is not printed: the generic text is
   const selfCfg = parseRepoConfig({ advice: 'Run `just unit` instead.', suites: { unit: { local: { cpus: 2 } } } }, work)
   const sc = structuredClone(MACHINE_DEFAULTS)
@@ -275,4 +371,34 @@ test('runs.db from before args_key: the column is added, old rows read as null, 
   assert.equal(db.runsSince(0)[0].argsKey, null)
   assert.equal((db.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 4)
   db.close()
+})
+
+test('broker: same code: a third run of an unchanged failing worktree is advised (checks.sameCode advise), with the earlier runs', async () => {
+  const root = tmp('tb-steer-')
+  const { work } = makeOrigin(join(root, 'origins'), 'me/app')
+  const usage = new RunsDb(':memory:')
+  const tree = (await worktreeTree(work))!
+  const now = Date.now()
+  for (const [i, ago] of [[1, 40], [2, 20]]) {
+    usage.startRun({ id: `f${i}`, repo: 'me/app', root: work, suite: 'unit', shape: 'whole', argsN: 0, argsKey: '-', whereRan: 'local', boatWhy: null, startedAt: now - ago * 60_000, cpus: 8, shards: null })
+    usage.endRun(`f${i}`, { endedAt: now - ago * 60_000 + 60_000, exitCode: 1, endedHow: 'done', cpuMin: 60, planHours: 0 })
+    usage.setGit(`f${i}`, { tree })
+  }
+  const repoCfg = parseRepoConfig({ suites: { unit: { local: { cpus: 2 } } } }, work)
+  const cfg = structuredClone(MACHINE_DEFAULTS)
+  cfg.steer.mode = 'advise'
+  cfg.steer.checks = { sameCode: 'advise' }
+  const b = new Broker({ cfg, stateDir: join(root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', loadConfig: () => repoCfg, log: () => {}, usage })
+  const a = await b.ask({ root: work, suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
+  assert.equal(a.decision, 'advise')
+  if (a.decision === 'advise') {
+    assert.deepEqual(a.advise.checks, ['sameCode'])
+    assert.match(a.advise.message, /f1 at .*failed, exit 1.*f2 at .*failed, exit 1/)
+  }
+  assert.equal(usage.runsSince(0).find((r) => r.whereRan === 'advised')!.tree, tree)
+  // after an edit: a new tree, so it runs
+  writeFileSync(join(work, 'fix.txt'), 'a fix\n')
+  const c = await b.ask({ root: work, suite: 'unit', flags: {}, pid: 2, args: [] }, 'c2')
+  assert.equal(c.decision, 'local')
+  b.release('c2')
 })
