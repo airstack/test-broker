@@ -1243,9 +1243,11 @@ test('warm pool: idle boxes past the warm target stop after shortIdleMin; the ta
   await w.sweep()
   assert.deepEqual(states(w.t), ['stopped', 'stopped', 'stopped'], 'the warm box stops at idleStopMin')
   assert.equal(usage.boxEventsSince(0).filter((e) => e.state === 'stopping').at(-1)!.reason, 'idle')
-  const day = poolDays(usage.runsSince(0), usage.boxEventsSince(0), 0, w.now() + 1)
-  assert.equal(day.at(-1)!.earlyStops, 2)
-  assert.ok(day.at(-1)!.hours.earlyTail > 0 && day.at(-1)!.hours.tail > 0)
+  // summed over the days: the clock starts at the real time, so near midnight UTC the test spans two days
+  const days = poolDays(usage.runsSince(0), usage.boxEventsSince(0), 0, w.now() + 1)
+  const sum = (f: (d: (typeof days)[number]) => number) => days.reduce((a, d) => a + f(d), 0)
+  assert.equal(sum((d) => d.earlyStops), 2)
+  assert.ok(sum((d) => d.hours.earlyTail) > 0 && sum((d) => d.hours.tail) > 0)
 })
 
 test('warm pool: the starts guard keeps every box on idleStopMin; no activity and no load: target 0', async () => {
