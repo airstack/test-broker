@@ -7,7 +7,7 @@ import { availableParallelism, freemem, loadavg } from 'node:os'
 import { admitLocal, freeCpus, leasedCpus, type AskFlags, type Box, type BusyReason, type Lease } from './admit.ts'
 import { History } from './history.ts'
 import type { RunsDb, UsageSteer } from './runs-db.ts'
-import { adviceText, heavyClass, judge, type SteerVerdict } from './steer.ts'
+import { adviceText, heavyClass, judge, pickAdvice, type SteerVerdict } from './steer.ts'
 import { buildSnapshot } from '../core/snapshot.ts'
 import type { MachineConfig } from './machine-config.ts'
 import { loadRepoConfig, pickPassEnv, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
@@ -166,7 +166,7 @@ export class Broker {
           this.d.usage!.setSteer(rid, v.heavy, strip(v))
           void gitInfo(req.root).then((g) => this.record(() => this.d.usage!.setGit(rid, g)))
         })
-        return { decision: 'advise', advise: { message: adviceText(v, cfg.advice, suite.name), checks: v.reasons.filter((r) => r.mode === 'advise').map((r) => r.check) } }
+        return { decision: 'advise', advise: { message: adviceText(v, pickAdvice(suite.advice, cfg.advice, suite.name), suite.name), checks: v.reasons.filter((r) => r.mode === 'advise').map((r) => r.check) } }
       }
     }
     // #31: a heavy suite whose Boat run did not start does not fall back to this machine, unless the caller allows it.

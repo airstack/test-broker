@@ -97,9 +97,11 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 
   `steer.mode` is `off`, `log` (the default: the verdict is recorded on the run, `test-broker usage` counts what it
   would advise, nothing is blocked) or `advise`; `steer.checks` holds a check at a lower mode (`{"budget": "log"}`).
-  An advised run does not run: `run` exits **76** and prints the reasons, the repo's `advice` (top-level text in
-  `.test-broker.json`: its own testing policy) and how to run it anyway, `TEST_BROKER_CONFIRM="<why>"` (at least 15
-  characters; recorded on the run). A peek (`ask`) never steers: it shows the checks as they would judge.
+  An advised run does not run: `run` exits **76** and prints the reasons, the advice (a suite's own `advice`, else
+  the top-level `advice` in `.test-broker.json`: the repo's testing policy) and how to run it anyway. Advice that
+  names the refused suite in a `code span` (e.g. "run `just test-changed`" when `test-changed` was refused) is
+  skipped, as it would only send the caller round again; with none left, a generic line is printed. To run it
+  anyway: `TEST_BROKER_CONFIRM="<why>"` (at least 15 characters; recorded on the run). A peek (`ask`) never steers: it shows the checks as they would judge.
 - Budget: the daily target counts the plan's hours left **and** the wallet's (`boat limits` `packBalanceHours`), at
   the day's first snapshot, over the days left in the period. With the plan used up, the wallet still pays. Hours
   bought during the day count at once: a snapshot whose hours left (plan + wallet) rose since the one before computes

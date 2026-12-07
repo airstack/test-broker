@@ -22,8 +22,9 @@ export type BoatShard = { name: string; size: string | null; units: number; memM
 /** avoidSlow: never place this suite's shards on a box marked slow, even when that costs a box start */
 export type SuiteBoat = { shards: BoatShard[]; maxSec: number; silentSec: number | null; maxWaitSec: number | null; avoidSlow: boolean }
 export type SuiteLocal = { cpus: number; minCpus: number; memGb: number; locks: string[] }
-/** heavy: a hand override of the learned heavy class; null = learned from runs.db */
-export type Suite = { name: string; local: SuiteLocal; boat: SuiteBoat | null; heavy: boolean | null }
+/** heavy: a hand override of the learned heavy class; null = learned from runs.db. advice: the suite's own advice for
+ *  a steered run (over the repo's) */
+export type Suite = { name: string; local: SuiteLocal; boat: SuiteBoat | null; heavy: boolean | null; advice?: string | null }
 export type RepoConfig = {
   /** the worktree root it was read from */
   root: string
@@ -155,7 +156,8 @@ function boat(v: unknown, where: string): SuiteBoat | null {
 export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_FILE): RepoConfig {
   if (!isObj(doc)) throw new RepoConfigError(`${file}: must be a JSON object`)
   only(doc, ['boat', 'suites', 'advice'], file)
-  if (doc.advice !== undefined && (typeof doc.advice !== 'string' || !doc.advice.trim() || doc.advice.length > 2000)) throw new RepoConfigError(`${file}.advice: must be text, at most 2000 characters`)
+  const adviceOk = (a: unknown) => a === undefined || (typeof a === 'string' && !!a.trim() && a.length <= 2000)
+  if (!adviceOk(doc.advice)) throw new RepoConfigError(`${file}.advice: must be text, at most 2000 characters`)
   let b: RepoConfig['boat'] = null
   if (doc.boat !== undefined) {
     if (!isObj(doc.boat)) throw new RepoConfigError(`${file}.boat: must be an object with remoteScript`)
@@ -187,11 +189,12 @@ export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_F
     const w = `${file}.suites.${name}`
     if (!NAME_RE.test(name)) throw new RepoConfigError(`${w}: suite names must match ${NAME_RE}`)
     if (!isObj(s)) throw new RepoConfigError(`${w}: must be an object with local (and boat)`)
-    only(s, ['local', 'boat', 'heavy'], w)
+    only(s, ['local', 'boat', 'heavy', 'advice'], w)
+    if (!adviceOk(s.advice)) throw new RepoConfigError(`${w}.advice: must be text, at most 2000 characters`)
     if (s.heavy !== undefined && typeof s.heavy !== 'boolean') throw new RepoConfigError(`${w}.heavy: must be true or false (leave it out to learn it from past runs)`)
     const sb = boat(s.boat, `${w}.boat`)
     if (sb && !b) throw new RepoConfigError(`${w}.boat: needs the top-level boat (remoteScript)`)
-    suites[name] = { name, local: local(s.local, `${w}.local`), boat: sb, heavy: typeof s.heavy === 'boolean' ? s.heavy : null }
+    suites[name] = { name, local: local(s.local, `${w}.local`), boat: sb, heavy: typeof s.heavy === 'boolean' ? s.heavy : null, advice: typeof s.advice === 'string' ? s.advice.trim() : null }
   }
   return { root, boat: b, suites, advice: typeof doc.advice === 'string' ? doc.advice.trim() : null }
 }

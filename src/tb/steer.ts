@@ -107,12 +107,29 @@ export async function judge(db: RunsDb, cfg: SteerConfig, q: SteerAsk, tree: () 
   return v
 }
 
-/** the answer an advised run prints: the facts, the repo's own advice, then how to run it anyway */
-export function adviceText(v: SteerVerdict, repoAdvice: string | null, suite: string): string {
+/** Does this advice text name `suite` as a command to run? Only text in `code spans` counts, with the suite name as a
+ *  whole word there (`just test-changed` names test-changed; `just test-changed` does not name test). */
+export function adviceNamesSuite(advice: string, suite: string): boolean {
+  const esc = suite.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const word = new RegExp(`(^|[^\\w.-])${esc}($|[^\\w.-])`)
+  return [...advice.matchAll(/`([^`]+)`/g)].some((m) => word.test(m[1]))
+}
+
+/**
+ * The advice to print for a steered run of `suite`: the suite's own, else the repo's. Advice that tells the caller to
+ * run the suite that was just refused is skipped (it would only send the caller round again); null: none fits.
+ */
+export function pickAdvice(suiteAdvice: string | null | undefined, repoAdvice: string | null, suite: string): string | null {
+  for (const a of [suiteAdvice, repoAdvice]) if (a && !adviceNamesSuite(a, suite)) return a
+  return null
+}
+
+/** the answer an advised run prints: the facts, the advice (pickAdvice), then how to run it anyway */
+export function adviceText(v: SteerVerdict, advice: string | null, suite: string): string {
   const L = [`test-broker: \`${suite}\` was not run. It is a heavy suite, and:`]
   for (const r of v.reasons.filter((x) => x.mode === 'advise')) L.push(`  - ${r.message}`)
   L.push('')
-  L.push(repoAdvice ?? 'Consider whether this full run is needed: the tests your change touches, plus CI at landing, usually are enough.')
+  L.push(advice ?? 'Consider whether this full run is needed: the tests your change touches, plus CI at landing, usually are enough.')
   L.push('')
   L.push(`If this run is needed, run the same command again with TEST_BROKER_CONFIRM set to why (at least ${CONFIRM_MIN} characters), e.g.`)
   L.push(`  TEST_BROKER_CONFIRM="the fix changes the shared runner; the changed tests cannot cover it" <same command>`)
