@@ -12,6 +12,7 @@ import { BrokerServer } from '../../src/tb/server.ts'
 import { askExit, EXIT_BUSY, parseTtl } from '../../src/tb/cli.ts'
 import type { Answer } from '../../src/tb/broker.ts'
 import { MACHINE_DEFAULTS } from '../../src/tb/machine-config.ts'
+import { RunsDb } from '../../src/tb/runs-db.ts'
 import { makeOrigin, tmp, until } from '../harness.ts'
 
 const BIN = join(import.meta.dirname, '..', '..', 'bin', 'test-broker')
@@ -159,6 +160,32 @@ test('ask is a peek: no lease; status lists leases', async () => {
   } finally {
     await t.server.close()
   }
+})
+
+test('status: a lease shows its runs.db row, its branch, where it runs, and the Boat run it falls back from (#41)', async () => {
+  const root = tmp('tb-leaseview-')
+  const { work } = makeOrigin(join(root, 'origins'), 'me/app')
+  writeFileSync(join(work, '.test-broker.json'), JSON.stringify({ suites: { unit: { local: { cpus: 2 } } } }))
+  const usage = new RunsDb(':memory:')
+  const broker = new Broker({ cfg: structuredClone(MACHINE_DEFAULTS), stateDir: join(root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', log: () => {}, usage })
+  const a = await broker.ask({ root: work, suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
+  const b = await broker.ask({ root: work, suite: 'unit', flags: { noBoat: true, fallbackOf: 'tb-007-abcde', allowLocal: true }, pid: 2, args: [] }, 'c2')
+  assert.equal(a.decision, 'local')
+  assert.equal(b.decision, 'local')
+  await until(() => broker.leaseViews().every((l) => l.branch), 'the branches')
+  const [x, y] = broker.leaseViews()
+  const rows = usage.runsSince(0)
+  assert.equal(x.runId, rows.find((r) => r.id.startsWith(`${x.id}-`))!.id)
+  assert.equal(x.where.kind, 'local')
+  assert.ok(x.where.kind === 'local' && x.where.host.length > 0 && !x.where.host.includes('.'))
+  assert.equal(x.fallbackOf, undefined)
+  assert.equal(y.fallbackOf, 'tb-007-abcde')
+  assert.ok(y.runId && y.runId !== x.runId)
+  // the lease's own fields stay as they were: only additions
+  assert.deepEqual(Object.keys(broker.activeLeases()[0]).slice(0, 9), ['id', 'repo', 'root', 'suite', 'pid', 'cpus', 'locks', 'since', 'owner'])
+  broker.release('c1')
+  broker.release('c2')
+  assert.equal(broker.leaseViews().length, 0)
 })
 
 test('listen refuses a socket another daemon answers on, and replaces a dead one', async () => {

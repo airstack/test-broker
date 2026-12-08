@@ -3,7 +3,7 @@
 import { argsKey } from './eta.ts'
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { availableParallelism, freemem, loadavg } from 'node:os'
+import { availableParallelism, freemem, hostname, loadavg } from 'node:os'
 import { admitLocal, freeCpus, leasedCpus, type AskFlags, type Box, type BusyReason, type Lease } from './admit.ts'
 import { History } from './history.ts'
 import type { RunsDb, UsageSteer } from './runs-db.ts'
@@ -80,10 +80,21 @@ export const realRepoOf = (root: string): Promise<string> =>
     }),
   )
 
+/** where a run runs, for the status and the web view's live runs. Boat runs: `boat`; later kinds (ssh) add their own */
+export type RunWhere = { kind: 'local'; host: string } | { kind: 'boat'; boxes: string[] }
+
+/** a lease as `status` shows it: the lease, plus its runs.db row, its branch once known, and the Boat run that did not
+ *  start when it is a fallback */
+type LeaseRec = Lease & { owner: string; runId?: string; branch?: string; fallbackOf?: string }
+export type LeaseView = LeaseRec & { where: RunWhere }
+
+/** this machine's short name */
+export const shortHost = (): string => hostname().split('.')[0]
+
 export class Broker {
   readonly cfg: MachineConfig
   readonly history: History
-  private leases = new Map<string, Lease & { owner: string }>()
+  private leases = new Map<string, LeaseRec>()
   private n = 0
   private d: Required<Omit<BrokerDeps, 'boat'>> & { boat: BoatSide | null }
 
@@ -102,6 +113,12 @@ export class Broker {
 
   activeLeases(): Lease[] {
     return [...this.leases.values()]
+  }
+
+  /** the leases for `status`: only fields added to each lease, so `status --json` stays compatible */
+  leaseViews(): LeaseView[] {
+    const host = shortHost()
+    return [...this.leases.values()].map((l) => ({ ...l, where: { kind: 'local', host } }))
   }
 
   boxView(box = this.d.box()): BoxView {
@@ -237,14 +254,20 @@ export class Broker {
     let id = 'peek'
     if (!dryRun) {
       id = `L-${++this.n}`
-      this.leases.set(id, { id, repo, root: req.root, suite: suite.name, pid: req.pid, cpus: a.cpus, locks: a.locks, since: this.d.now(), owner })
+      const fallbackOf = typeof req.flags.fallbackOf === 'string' ? req.flags.fallbackOf : undefined
+      const lease: LeaseRec = { id, repo, root: req.root, suite: suite.name, pid: req.pid, cpus: a.cpus, locks: a.locks, since: this.d.now(), owner, ...(fallbackOf ? { fallbackOf } : {}) }
+      this.leases.set(id, lease)
       this.d.log(`lease ${id}: ${repo} ${suite.name} ${a.cpus} cpu(s)${a.locks.length ? ` locks ${a.locks.join(',')}` : ''}`)
       this.record(() => {
         const rid = `${id}-${this.d.now().toString(36)}`
         this.leaseRun.set(id, rid)
+        lease.runId = rid
         this.d.usage!.startRun({ id: rid, repo, root: req.root, suite: suite.name, shape, argsN: (req.args ?? []).length, argsKey: ak, whereRan: 'local', boatWhy: boatWhy ?? null, startedAt: this.d.now(), cpus: a.cpus, shards: null })
         if (verdict) this.d.usage!.setSteer(rid, verdict.heavy, strip(verdict))
-        void gitInfo(req.root).then((g) => this.record(() => this.d.usage!.setGit(rid, g)))
+        void gitInfo(req.root).then((g) => {
+          if (g.branch) lease.branch = g.branch
+          this.record(() => this.d.usage!.setGit(rid, g))
+        })
         // the tree it tests, so a later run of the same code can be told (Boat runs get it from their snapshot)
         if (treeNow) this.d.usage!.setGit(rid, { tree: treeNow })
         else if (this.cfg.steer.mode !== 'off') void tree().then((t) => t && this.record(() => this.d.usage!.setGit(rid, { tree: t })))
