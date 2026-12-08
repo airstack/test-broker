@@ -68,6 +68,29 @@ export type MachineConfig = {
   compressAfterHours: number
   /** steering of heavy test runs, from runs.db */
   steer: SteerConfig
+  /** always-on hosts reached over ssh, used beside the Boat pool (#42); off by default */
+  ssh: SshConfig
+}
+
+/**
+ * ssh hosts (#42). `off`: none is used (the default). `trial`: only a share of the runs (trialShare) puts its shards on
+ * them first, so their shard times can be compared with Boat's; the rest run on Boat as before. `on`: every run puts
+ * its shards on them first, then on Boat.
+ */
+export type SshMode = 'off' | 'trial' | 'on'
+/** One host. name: its box name is `ssh-<name>`; host: an ssh alias or host name (a Tailscale name); user: the login
+ *  (else the alias's); cpus and memGb: what shards may use there (units: 2 CPUs each); slots: the most shards at once
+ *  (default: as many as fit with boat.packing on, else 1) */
+export type SshHostConfig = { name: string; host: string; user?: string; cpus: number; memGb: number; slots?: number }
+export type SshConfig = {
+  mode: SshMode
+  /** trial: the share of runs (0-1) that use the hosts */
+  trialShare: number
+  /** a shard does not start on a host with less free disk than this (GB): it goes to another host or Boat */
+  minFreeGb: number
+  sshBin: string
+  scpBin: string
+  hosts: SshHostConfig[]
 }
 
 /**
@@ -112,6 +135,7 @@ export const MACHINE_DEFAULTS: MachineConfig = {
   keepDays: 14,
   compressAfterHours: 24,
   steer: { mode: 'log', checks: {}, heavyCpuMin: 15, heavyRuns: 8, sameTreeHours: 12, heavyPerWorktreePerHour: 2, sameCodeRuns: 2, sameCodeHours: 1, softAt: 0.7, fairWindowHours: 3, reserveHours: 0 },
+  ssh: { mode: 'off', trialShare: 0.2, minFreeGb: 10, sshBin: 'ssh', scpBin: 'scp', hosts: [] },
 }
 
 export class MachineConfigError extends Error {}
@@ -154,7 +178,7 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
   if (doc === undefined) return structuredClone(MACHINE_DEFAULTS)
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new MachineConfigError(`${where}: must be a JSON object`)
   const d = doc as Record<string, any>
-  for (const k of Object.keys(d)) if (!['budgetFactor', 'boatBin', 'boat', 'keepDays', 'compressAfterHours', 'steer'].includes(k)) throw new MachineConfigError(`${where}: unknown key "${k}"`)
+  for (const k of Object.keys(d)) if (!['budgetFactor', 'boatBin', 'boat', 'keepDays', 'compressAfterHours', 'steer', 'ssh'].includes(k)) throw new MachineConfigError(`${where}: unknown key "${k}"`)
   const c = structuredClone(MACHINE_DEFAULTS)
   if (d.budgetFactor !== undefined) c.budgetFactor = num(d.budgetFactor, `${where}.budgetFactor`, 0.1, 4)
   if (d.keepDays !== undefined) c.keepDays = num(d.keepDays, `${where}.keepDays`, 1, 365)
@@ -231,6 +255,55 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
       c.steer[k as keyof typeof lim] = num(v, `${where}.steer.${k}`, lo, hi)
     }
   }
+  if (d.ssh !== undefined) c.ssh = parseSsh(d.ssh, `${where}.ssh`)
+  return c
+}
+
+const SSH_NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
+/** an ssh alias or host name: never a leading dash (it would be an ssh option) */
+const SSH_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/
+const SSH_USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/
+
+function parseSsh(v: unknown, where: string): SshConfig {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new MachineConfigError(`${where}: must be an object`)
+  const c = structuredClone(MACHINE_DEFAULTS.ssh)
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    if (k === 'mode') {
+      if (!['off', 'trial', 'on'].includes(x as string)) throw new MachineConfigError(`${where}.mode: must be one of off, trial, on`)
+      c.mode = x as SshMode
+    } else if (k === 'trialShare') c.trialShare = num(x, `${where}.trialShare`, 0, 1)
+    else if (k === 'minFreeGb') c.minFreeGb = num(x, `${where}.minFreeGb`, 0, 10000)
+    else if (k === 'sshBin' || k === 'scpBin') {
+      if (typeof x !== 'string' || !x || x.startsWith('-')) throw new MachineConfigError(`${where}.${k}: must be a path or command name`)
+      c[k] = x
+    } else if (k === 'hosts') {
+      if (!Array.isArray(x) || x.length > 32) throw new MachineConfigError(`${where}.hosts: must be a list of at most 32 hosts`)
+      const names = new Set<string>()
+      c.hosts = x.map((h, i) => {
+        const w = `${where}.hosts[${i}]`
+        if (!h || typeof h !== 'object' || Array.isArray(h)) throw new MachineConfigError(`${w}: must be an object with name, host, cpus, memGb`)
+        const o = h as Record<string, unknown>
+        for (const hk of Object.keys(o)) if (!['name', 'host', 'user', 'cpus', 'memGb', 'slots'].includes(hk)) throw new MachineConfigError(`${w}: unknown key "${hk}"`)
+        if (typeof o.name !== 'string' || !SSH_NAME_RE.test(o.name)) throw new MachineConfigError(`${w}.name: must be 1-31 lowercase letters, digits or -`)
+        if (names.has(o.name)) throw new MachineConfigError(`${w}.name: ${o.name} is named twice`)
+        names.add(o.name)
+        if (typeof o.host !== 'string' || !SSH_HOST_RE.test(o.host)) throw new MachineConfigError(`${w}.host: must be an ssh alias or host name`)
+        if (o.user !== undefined && (typeof o.user !== 'string' || !SSH_USER_RE.test(o.user))) throw new MachineConfigError(`${w}.user: must be a login name`)
+        const cpus = num(o.cpus, `${w}.cpus`, 2, 256)
+        if (!Number.isInteger(cpus)) throw new MachineConfigError(`${w}.cpus: must be a whole number`)
+        const memGb = num(o.memGb, `${w}.memGb`, 1, 4096)
+        const out: SshHostConfig = { name: o.name, host: o.host, cpus, memGb }
+        if (o.user !== undefined) out.user = o.user as string
+        if (o.slots !== undefined) {
+          const n = num(o.slots, `${w}.slots`, 1, 64)
+          if (!Number.isInteger(n)) throw new MachineConfigError(`${w}.slots: must be a whole number`)
+          out.slots = n
+        }
+        return out
+      })
+    } else throw new MachineConfigError(`${where}: unknown key "${k}"`)
+  }
+  if (c.mode !== 'off' && !c.hosts.length) throw new MachineConfigError(`${where}.mode: ${c.mode} needs at least one host in ${where}.hosts`)
   return c
 }
 

@@ -20,7 +20,8 @@ export const MAX_WAIT_SEC = 900
 export type BoatShard = { name: string; size: string | null; units: number; memMb: number; args: string[]; passArgs: boolean }
 /** maxWaitSec: how long a shard may wait for a busy box that is about to free (null: the repo's, else the default) */
 /** avoidSlow: never place this suite's shards on a box marked slow, even when that costs a box start */
-export type SuiteBoat = { shards: BoatShard[]; maxSec: number; silentSec: number | null; maxWaitSec: number | null; avoidSlow: boolean }
+/** ssh: false keeps the suite off ssh hosts (#42): Boat only */
+export type SuiteBoat = { shards: BoatShard[]; maxSec: number; silentSec: number | null; maxWaitSec: number | null; avoidSlow: boolean; ssh?: boolean }
 export type SuiteLocal = { cpus: number; minCpus: number; memGb: number; locks: string[] }
 /** heavy: a hand override of the learned heavy class; null = learned from runs.db. advice: the suite's own advice for
  *  a steered run (over the repo's) */
@@ -33,7 +34,8 @@ export type RepoConfig = {
    *  ignored (an old branch's config still runs, in its pool); it is refused beside `pool`. */
   /** infraExitCodes: the remote script's exit codes that mean the box failed, not the code under test (null: none set) */
   /** passEnv: env var names the caller's values of are set on the box for the remote script (an allow-list; #8) */
-  boat: { pool: string; remoteScript: string; artifacts: string[]; extraRepos: ExtraRepo[]; maxWaitSec: number; infraExitCodes: number[] | null; passEnv: string[] } | null
+  /** ssh: false keeps every suite of the repo off ssh hosts (#42) */
+  boat: { pool: string; remoteScript: string; artifacts: string[]; extraRepos: ExtraRepo[]; maxWaitSec: number; infraExitCodes: number[] | null; passEnv: string[]; ssh?: boolean } | null
   suites: Record<string, Suite>
   /** the repo's advice for a steered heavy run: its own testing policy, in a few lines */
   advice: string | null
@@ -119,8 +121,9 @@ function local(v: unknown, where: string): SuiteLocal {
 function boat(v: unknown, where: string): SuiteBoat | null {
   if (v === undefined || v === false) return null
   if (!isObj(v)) throw new RepoConfigError(`${where}: must be false or an object with shards`)
-  only(v, ['shards', 'maxSec', 'silentSec', 'maxWaitSec', 'avoidSlow'], where)
+  only(v, ['shards', 'maxSec', 'silentSec', 'maxWaitSec', 'avoidSlow', 'ssh'], where)
   if (v.avoidSlow !== undefined && typeof v.avoidSlow !== 'boolean') throw new RepoConfigError(`${where}.avoidSlow: must be true or false`)
+  if (v.ssh !== undefined && typeof v.ssh !== 'boolean') throw new RepoConfigError(`${where}.ssh: must be true or false`)
   if (!Array.isArray(v.shards) || !v.shards.length) throw new RepoConfigError(`${where}.shards: must be a non-empty list`)
   const names = new Set<string>()
   const shards = v.shards.map((s, i): BoatShard => {
@@ -150,6 +153,7 @@ function boat(v: unknown, where: string): SuiteBoat | null {
     silentSec: v.silentSec === undefined ? null : int(v.silentSec, `${where}.silentSec`, 30, 24 * 3600),
     maxWaitSec: v.maxWaitSec === undefined ? null : int(v.maxWaitSec, `${where}.maxWaitSec`, 0, MAX_WAIT_SEC),
     avoidSlow: v.avoidSlow === true,
+    ...(v.ssh === false ? { ssh: false } : {}),
   }
 }
 
@@ -161,7 +165,8 @@ export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_F
   let b: RepoConfig['boat'] = null
   if (doc.boat !== undefined) {
     if (!isObj(doc.boat)) throw new RepoConfigError(`${file}.boat: must be an object with remoteScript`)
-    only(doc.boat, ['pool', 'environment', 'remoteScript', 'artifacts', 'extraRepos', 'maxWaitSec', 'infraExitCodes', 'passEnv'], `${file}.boat`)
+    only(doc.boat, ['pool', 'environment', 'remoteScript', 'artifacts', 'extraRepos', 'maxWaitSec', 'infraExitCodes', 'passEnv', 'ssh'], `${file}.boat`)
+    if (doc.boat.ssh !== undefined && typeof doc.boat.ssh !== 'boolean') throw new RepoConfigError(`${file}.boat.ssh: must be true or false`)
     const { environment, remoteScript } = doc.boat
     if (environment !== undefined && (typeof environment !== 'string' || !NAME_RE.test(environment))) throw new RepoConfigError(`${file}.boat.environment: must be a Boat environment name`)
     if (doc.boat.pool !== undefined && (typeof doc.boat.pool !== 'string' || !POOL_RE.test(doc.boat.pool))) throw new RepoConfigError(`${file}.boat.pool: must be 1-16 lowercase letters or digits`)
@@ -181,7 +186,7 @@ export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_F
       throw new RepoConfigError(`${file}.boat.passEnv: must be a list of at most ${MAX_PASS_ENV} env var names (letters, digits, _)`)
     const denied = (passEnv as string[]).filter((n) => PASS_ENV_DENY.test(n))
     if (denied.length) throw new RepoConfigError(`${file}.boat.passEnv: ${denied.join(', ')} may not be passed (the broker or the box sets it)`)
-    b = { pool, remoteScript, artifacts: [...new Set(artifacts as string[])], extraRepos: extraRepos(doc.boat.extraRepos, `${file}.boat.extraRepos`), maxWaitSec, infraExitCodes: iec === undefined ? null : [...new Set(iec as number[])], passEnv: [...new Set(passEnv as string[])] }
+    b = { pool, remoteScript, artifacts: [...new Set(artifacts as string[])], extraRepos: extraRepos(doc.boat.extraRepos, `${file}.boat.extraRepos`), maxWaitSec, infraExitCodes: iec === undefined ? null : [...new Set(iec as number[])], passEnv: [...new Set(passEnv as string[])], ...(doc.boat.ssh === false ? { ssh: false } : {}) }
   }
   if (!isObj(doc.suites) || !Object.keys(doc.suites).length) throw new RepoConfigError(`${file}.suites: must name at least one suite`)
   const suites: Record<string, Suite> = {}
