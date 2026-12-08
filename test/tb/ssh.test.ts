@@ -150,10 +150,11 @@ test('a full run on an ssh slot: slot prep, the seed and snapshot bundles, an ex
   assert.ok([...(boxHours(ev, 0, now, true).values())].some((m) => (m.get('(none)') ?? m.get('me/app') ?? 0) > 0), 'the host was busy')
   assert.equal(boxHours(ev, 0, now).size, 0, 'no Boat box hours')
   // status and boxes list the host
-  const st = t.runs.status() as unknown as { ssh: { mode: string; hosts: string[] }; boxes: { name: string; kind?: string; host?: string; units?: number }[]; runs: { shards: { kind?: string; host?: string }[] }[] }
+  const st = t.runs.status() as unknown as { ssh: { mode: string; hosts: string[] }; boxes: { name: string; kind?: string; host?: string; units?: number }[]; runs: { where: { kind: string; host?: string }; shards: { kind?: string; host?: string }[] }[] }
   assert.deepEqual(st.ssh, { mode: 'on', hosts: ['h1'] })
   assert.deepEqual(st.boxes.map((b) => [b.name, b.kind, b.host, b.units]), [['ssh-h1', 'ssh', 'h1', 2]])
   assert.deepEqual(st.runs[0].shards.map((s) => [s.kind, s.host]), [['ssh', 'h1'], ['ssh', 'h1']])
+  assert.deepEqual([st.runs[0].where.kind, st.runs[0].where.host], ['ssh', 'h1'], 'the live card shows ssh · h1 (#41)')
   assert.deepEqual(t.runs.boxesView().boxes.map((b) => [b.name, (b as { kind?: string }).kind]), [['ssh-h1', 'ssh']])
 })
 

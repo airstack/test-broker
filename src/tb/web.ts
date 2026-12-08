@@ -4,7 +4,7 @@
 //
 //   GET /ui/            the page (holds no data; no token needed)
 //   GET /healthz        {"ok":true} (no data; no token needed)
-//   GET /api/status     the daemon's status
+//   GET /api/status     the daemon's status, plus `live`: its live runs for the page (liveRuns in web-runs.ts)
 //   GET /api/boxes      the pool's boxes with speed and drains
 //   GET /api/usage      ?days=1..366 &repo=owner/name &runs=1: the same JSON as `test-broker usage --json`
 //   GET /api/log        ?run=<id>: the run's log so far, the last 2 MB
@@ -24,7 +24,7 @@ import { Conn, type Msg } from './cli.ts'
 import { configDir, socketPath, stateDir } from './machine-config.ts'
 import { RunsDb } from './runs-db.ts'
 import { runView, usageReport } from './usage.ts'
-import { parseRunsQuery, runsPage } from './web-runs.ts'
+import { liveRuns, parseRunsQuery, runsPage, type LiveStatus } from './web-runs.ts'
 
 export const DEFAULT_LISTEN = '127.0.0.1:18100'
 const LOG_CAP = 2 << 20
@@ -148,7 +148,7 @@ export function webHandler(d: WebDeps): (req: IncomingMessage, res: ServerRespon
       if (!a) return json(res, 503, { error: 'test-brokerd does not answer' })
       if (a.t === 'error') return json(res, 502, { error: a.error })
       const { t: _t, ...v } = a as Record<string, unknown>
-      return json(res, 200, v)
+      return json(res, 200, op === 'status' ? { ...v, live: liveRuns(v as LiveStatus) } : v)
     }
     if (p === '/api/log') {
       const run = q.get('run') ?? ''

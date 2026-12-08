@@ -10,6 +10,10 @@ test-broker hint --worktree <path> [--ttl 60m] [--gone]   # optional: an agent w
 test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 ```
 
+- `status --json` lists the live runs. Each lease has `runId` (its runs.db row), `branch` (once git answers),
+  `fallbackOf` (the Boat run that did not start, for a fallback run) and `where` (`{ "kind": "local", "host" }`).
+  Each Boat run has `startedAt`, `root` (the worktree), `branch` and `where` (`{ "kind": "boat", "boxes" }`). Other
+  kinds of `where` can come later (ssh). The web view's Live runs card shows them.
 - A repo opts in with `.test-broker.json` at its root (suites: `local` cpus/minCpus/memGb/locks, `boat` shards) and,
   for Boat, a remote script in the repo (`boat.remoteScript`).
 - Box dependencies: test-broker installs nothing for the code under test. A pool box starts from Boat's plain image

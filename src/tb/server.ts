@@ -140,7 +140,7 @@ export class BrokerServer {
         this.broker.done(String(r.lease), Number(r.code))
         return send({ t: 'ok' })
       case 'status':
-        return send({ t: 'status', box: this.broker.boxView(), leases: this.broker.activeLeases(), boat: this.runs?.status() ?? null })
+        return send({ t: 'status', box: this.broker.boxView(), leases: this.broker.leaseViews(), boat: this.runs?.status() ?? null })
       case 'logs': {
         if (!this.runs) return send({ t: 'error', error: 'Boat is not set up on this machine' })
         // follow() replays what the run printed so far synchronously, then live events

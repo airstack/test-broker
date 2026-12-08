@@ -158,6 +158,10 @@ type Run = {
   id: string
   repo: string
   suite: string
+  /** the caller's worktree, when the run started, and its branch once known (for `status`) */
+  root: string
+  startedAt: number
+  branch?: string
   owner: string
   events: RunEvent[]
   subs: Set<(e: RunEvent) => void>
@@ -542,7 +546,7 @@ export class BoatRuns implements BoatSide, Runs {
     const shards = all.map((s) => sshPicks.find((p) => p.shard === s) ?? placed.picks.find((p) => p.shard === s)!)
     const id =`tb-${(++this.n).toString().padStart(3, '0')}-${this.d.now().toString(36).slice(-5)}`
     const run: Run = {
-      id, repo: o.repo, suite: o.suite.name, owner: o.owner, events: [], subs: new Set(), done: false, doneAt: 0,
+      id, repo: o.repo, suite: o.suite.name, root: o.cfg.root, startedAt: this.d.now(), owner: o.owner, events: [], subs: new Set(), done: false, doneAt: 0,
       logFile: join(this.d.stateDir, 'runs', `${id}.log`), timers: [], logBytes: 0,
       notStart: null,
       badStarts: new Set(),
@@ -568,7 +572,10 @@ export class BoatRuns implements BoatSide, Runs {
         cpus: run.shards.reduce((n, s) => n + s.shard.units * 2, 0), shards: run.shards.map((s) => this.usageShard(s, null)),
       }),
     )
-    void gitInfo(o.cfg.root).then((g) => this.record(() => this.d.usage!.setGit(id, g)))
+    void gitInfo(o.cfg.root).then((g) => {
+      if (g.branch) run.branch = g.branch
+      this.record(() => this.d.usage!.setGit(id, g))
+    })
     this.track(this.execute(run, o))
     return { run: id, shards: shards.length }
   }
@@ -670,6 +677,13 @@ export class BoatRuns implements BoatSide, Runs {
   private undoSsh(picks: Pick[], repo: string) {
     for (const p of picks) this.occupy(p.box, p.slot, p.shard.units, null)
     for (const box of new Set(picks.map((p) => p.box))) if (!this.occ.has(box) && this.pool.d.db.box(box)?.state === 'busy') this.pool.release(box, repo)
+  }
+
+  /** where a run runs, for `status` (#41): `ssh` with its hosts when every shard is on an ssh host, else `boat` with
+   *  its boxes (ssh hosts among them by their box names) */
+  private runWhere(run: Run): { kind: 'boat'; boxes: string[] } | { kind: 'ssh'; host: string; boxes: string[] } {
+    const boxes = [...new Set(run.shards.map((s) => s.box))]
+    return this.whereRan(run) === 'ssh' ? { kind: 'ssh', host: boxes.map(sshHostName).join(', '), boxes } : { kind: 'boat', boxes }
   }
 
   /** where a run ran, for runs.db: `ssh` when every shard is on an ssh host, else `boat` */
@@ -2625,7 +2639,7 @@ export class BoatRuns implements BoatSide, Runs {
       agents: this.activity.active(now).map((a) => ({ repo: a.repo, worktree: a.root, source: a.source })),
       warm: this.warmPlan(),
       boxes: this.pool.boxes().map((b) => ({ name: b.name, env: b.env, size: b.size, state: b.state, lastRepo: b.lastRepo, reason: b.reason, speed: this.scores.get(b.name)?.score ?? null, slow: this.isSlow(b.name), drained: this.flags.drain(b.name)?.by ?? null, ...(isSshRow(b) ? this.sshView(b) : this.d.cfg.boat.packing ? { units: SIZE_UNITS[b.size] ?? 1, unitsUsed: (this.occ.get(b.name) ?? []).filter((x) => x !== null).length, memMb: (SIZE_UNITS[b.size] ?? 1) * UNIT_MEM_MB, memUsedMb: (SIZE_UNITS[b.size] ?? 1) * UNIT_MEM_MB - this.memFree(b.name) } : {}) })),
-      runs: [...this.runs.values()].map((r) => ({ id: r.id, repo: r.repo, suite: r.suite, done: r.done, shards: r.shards.map((s) => ({ name: s.shard.name, box: s.box, ...(this.isSsh(s.box) ? { kind: 'ssh', host: sshHostName(s.box) } : {}), slot: s.slot, units: s.shard.units, memMb: s.shard.memMb, started: s.started, ...(s.wait ? { waiting: { etaSec: Math.round(s.wait.etaSec), limitSec: Math.round(s.wait.limitSec) } } : s.waitedSecs != null ? { waitedSecs: s.waitedSecs } : {}) })) })),
+      runs: [...this.runs.values()].map((r) => ({ id: r.id, repo: r.repo, suite: r.suite, done: r.done, startedAt: r.startedAt, root: r.root, ...(r.branch ? { branch: r.branch } : {}), where: this.runWhere(r), shards: r.shards.map((s) => ({ name: s.shard.name, box: s.box, ...(this.isSsh(s.box) ? { kind: 'ssh', host: sshHostName(s.box) } : {}), slot: s.slot, units: s.shard.units, memMb: s.shard.memMb, started: s.started, ...(s.wait ? { waiting: { etaSec: Math.round(s.wait.etaSec), limitSec: Math.round(s.wait.limitSec) } } : s.waitedSecs != null ? { waitedSecs: s.waitedSecs } : {}) })) })),
       packing: this.d.cfg.boat.packing,
       starts: this.pool.lastStarts,
       outage: this.outage.view(),
