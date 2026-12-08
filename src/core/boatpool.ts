@@ -2,7 +2,7 @@
 // state change goes through setState(), which writes the DB synchronously before any await, so two scheduler steps
 // can never both pick a box and pending starts are always counted.
 import { randomBytes } from 'node:crypto'
-import { RUNNING_STATES, isNotReady, isTimedOut, isUnauthorized, type Boat, type Box, type Starts } from './boat.ts'
+import { RUNNING_STATES, isTimedOut, isUpdating, isUnauthorized, type Boat, type Box, type Starts } from './boat.ts'
 import { TRANSITIONAL, type BoxRow, type BoxState, type BoxStore } from './boxes-db.ts'
 
 export const SIZES = ['small', 'default', 'large', 'xlarge']
@@ -432,7 +432,7 @@ export class BoatPool {
         this.resumeHold.delete(name)
         this.setState(name, 'busy')
       } catch (e) {
-        if (!isUnauthorized(e) && (isTimedOut(e) || isNotReady(e))) {
+        if (!isUnauthorized(e) && (isTimedOut(e) || isUpdating(e))) {
           this.resumeFault(name, e as Error)
           throw e
         }
@@ -449,10 +449,11 @@ export class BoatPool {
   }
 
   /**
-   * A resume that timed out, or that Boat answered with "not ready" (it is updating the sandbox), is not a hard failure:
+   * A resume that timed out, or that Boat answered with "not ready (state: updating)", is not a hard failure:
    * Boat may still bring the box up (#31). The box goes back to stopped and is not resumed again for RESUME_HOLD_MS;
    * reconcile takes it as idle once Boat lists it running. A timeout is counted against the box once per hold (and the
-   * count is taken back if the box comes up); "not ready" is Boat's state, never counted (#38).
+   * count is taken back if the box comes up); "updating" is Boat's state, never counted (#38). Any other "not ready"
+   * state counts as a failed resume.
    */
   private resumeFault(name: string, e: Error) {
     const msg = e.message.split('\n')[0].slice(0, 200)

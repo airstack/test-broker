@@ -106,6 +106,12 @@ export function isNotReady(e: unknown): boolean {
   return isNotReadyText(e instanceof Error ? e.message : String(e))
 }
 
+/** Boat is updating the sandbox ("not ready (state: updating)", "is updating"): only this state is Boat's own work for
+ *  a resume. Another state ("state: error") may be a broken box, so a resume that gets it is counted (#38). */
+export function isUpdating(e: unknown): boolean {
+  return /\(state: updating\)|\bis updating\b/.test(e instanceof Error ? e.message : String(e))
+}
+
 /** A Boat CLI call that gave up waiting (`boat resume timed out after 120s`): Boat may still finish it. */
 export function isTimedOut(e: unknown): boolean {
   return /\btimed out after \d+s\b/.test(e instanceof Error ? e.message : String(e))

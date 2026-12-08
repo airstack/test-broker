@@ -242,6 +242,19 @@ test('infra failures of one box within infraFailWindowSec count as one; an I/O f
   assert.equal(z.d.c.pool!.boxes()[0].state, 'quarantined')
 })
 
+test('a resume Boat answers "not ready" in another state (state: error): counted as a failed resume, no hold (#38)', async () => {
+  const h = harness()
+  const bx = h.boat.addBox('cib-tst-acme-default-aaaaaa', 'stopped')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  h.boat.resumeError = `boat resume failed (1): {"code":"machine_not_running","error":"Sandbox ${bx.id} is not ready (state: error).","status":409}`
+  await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  await assert.rejects(pool.start(bx.name), /not ready/)
+  const row = pool.boxes()[0]
+  assert.deepEqual([row.state, row.infraFails], ['stopped', 1])
+  assert.equal(pool.resumeHeld(bx.name), false)
+})
+
 test('a resume Boat answers "not ready (state: updating)": not charged; the box is not resumed again for a while (#38)', async () => {
   const h = harness()
   const bx = h.boat.addBox('cib-tst-acme-default-aaaaaa', 'stopped')
