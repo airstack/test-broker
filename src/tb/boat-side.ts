@@ -32,7 +32,7 @@ import { BoatAuth, isUnauthorized } from './boat-auth.ts'
 import { StealTracker, parseStealLine, timeoutLine as findTimeout } from './steal.ts'
 import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
-import { BoxFlags, boxScores, type BoxScore, type Drain } from './boxspeed.ts'
+import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 import { SSH_SIZE, SshHosts, isSshRow, sshHostName, sshKillAllCommand, sshSlotPrepCommand } from './ssh-hosts.ts'
 
@@ -322,6 +322,10 @@ export class BoatRuns implements BoatSide, Runs {
   private probeScores = new Map<string, ProbeScore>()
   /** box name → its newest CPU steal sample, from shards and probes (steal.ts, #13) */
   readonly steal = new StealTracker()
+  /** failed shards with a timeout, per box (#53) */
+  readonly timeouts = new TimeoutFails()
+  /** the boxes slow for their disk at the last refresh: only they clear at diskClearAt, not diskSlowAt (#53) */
+  private diskSlowBoxes = new Set<string>()
   /** the ssh hosts (#42): rows in the pool, reached over ssh behind this.d.boat */
   readonly ssh: SshHosts
   /** the probes running now: box → its abort */
@@ -2072,16 +2076,29 @@ export class BoatRuns implements BoatSide, Runs {
         const stealHigh = stealKept && st!.pct >= sc.stealSlowPct
         if (stealHigh && this.flags.slowSince(s.box) == null) this.d.log(`box ${s.box}: CPU steal ${st!.pct}% over ${name} of run ${run.id} (the VM's host took that share of the CPU time the box wanted)`)
         const stealFault = code !== 0 && !boxFailed && !staleTree && !ioFault && stealHigh && timeoutLine ? `box under CPU steal: ${st!.pct}% over the shard, and a timeout in its output (${timeoutLine})` : null
+        // a failed shard with a timeout (#53): counted per box (repeated ones make the box slow: placed last). On a box
+        // slow for its disk (measured by probes), it is a box fault: the box is charged and the shard runs again on
+        // another box. Repeated timeouts alone are only a note: a real test timeout fails on every box
+        const timedOut = code !== 0 && !boxFailed && !staleTree && !ioFault && !!timeoutLine && sc.mode !== 'off'
+        if (timedOut) this.timeouts.record(s.box, run.root, this.d.now(), sc)
+        const dj = timedOut && !stealFault ? this.slowJudge(s.box) : null
+        const diskFault = dj?.diskSlow ? ((p) => `slow disk on the box: ${p.disk}x its peers at IO pressure ${p.io}%, and a timeout in this shard's output (${timeoutLine})`)(this.probeScores.get(s.box)!) : null
+        if (dj?.timeoutSlow && !diskFault) {
+          const k = this.timeouts.count(s.box, this.d.now(), sc)
+          const say = `test-broker: note: box ${s.box} had ${k.n} failed shards with timeouts in ${sc.timeoutWindowMin} min, from ${k.roots} worktrees: it may be slow (placement takes it last); the failure may be the box, not the code under test\n`
+          s.log += `\n${say}`
+          this.emit(run, { t: 'log', shard: name, data: say })
+        }
         // an OOM kill on the box while the shard ran (the wrapper's lines, #18): a failed shard is a box fault. The box is
         // not charged: it is not broken, its memory was full (often by the shards packed on it)
         oomLines.feed(partial)
         const oom = oomLines.report()
         if (oom) this.d.log(`box ${s.box}: OOM kill during ${name} of run ${run.id}: ${oomFault(oom, 0)}`)
-        const oomBoxFault = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && oom ? oomFault(oom, oomLines.unreported()) : null
+        const oomBoxFault = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && !diskFault && oom ? oomFault(oom, oomLines.unreported()) : null
         // an incomplete install in this slot's checkout (#20): Node's "Cannot find module" for a file of node_modules. Its
         // other slots are fine: the slot's node_modules is removed, so the remote script installs again
         installLines.feed(partial)
-        const missing = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && !oomBoxFault ? installLines.fault() : null
+        const missing = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && !diskFault && !oomBoxFault ? installLines.fault() : null
         if (staleTree) {
           this.pool.charge(s.box, 'box tree mismatch (exit 98): stale files in the checkout')
           s.boxFault = 'box tree mismatch: the checkout held files of an earlier run (exit 98)'
@@ -2091,7 +2108,7 @@ export class BoatRuns implements BoatSide, Runs {
         }
         // a run that got through the remote script's setup (pass or test failure) clears the box's failures, only when
         // no other shard shares it (theirs may be failing there)
-        if (!boxFailed && !ioFault && !staleTree && !stealFault && !oomBoxFault && !missing && (!this.packed(s.box) || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
+        if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault && !missing && (!this.packed(s.box) || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
         if (boxFailed) {
           this.pool.charge(s.box, `exit ${code} (an infra code of ${o.repo})`)
           s.boxFault = `exit ${code}, an infra code of ${o.repo}`
@@ -2112,6 +2129,13 @@ export class BoatRuns implements BoatSide, Runs {
           s.log += `\n${say}`
           this.emit(run, { t: 'log', shard: name, data: say })
         }
+        if (diskFault) {
+          this.pool.charge(s.box, 'slow disk and a timeout')
+          s.boxFault = diskFault
+          const say = `test-broker: ${diskFault} on box ${s.box}: likely the box, not the code under test\n`
+          s.log += `\n${say}`
+          this.emit(run, { t: 'log', shard: name, data: say })
+        }
         if (oomBoxFault) {
           s.boxFault = oomBoxFault
           const say = `test-broker: ${oomBoxFault} on box ${s.box}: the box ran out of memory; a test failure here may not be the code under test\n`
@@ -2119,7 +2143,7 @@ export class BoatRuns implements BoatSide, Runs {
           this.emit(run, { t: 'log', shard: name, data: say })
         }
         if (missing) await this.installFault(run, s, id, o.repo, missing)
-        else if (!boxFailed && !ioFault && !staleTree && !stealFault && !oomBoxFault) this.installFaults.delete(installKey(s.box, s.slot, o.repo))
+        else if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault) this.installFaults.delete(installKey(s.box, s.slot, o.repo))
         if (code !== 0 && !s.boxFault) await this.fetchArtifacts(run, s, id, o.cfg)
         return result(code)
       }
@@ -2293,13 +2317,15 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   /**
-   * The two signals: the run score (its shards against the same shards on other boxes) and the probe score (fixed
+   * The two speed signals: the run score (its shards against the same shards on other boxes) and the probe score (fixed
    * work, 2 probes or more to call a box slow). Either can make a box slow; the newer one wins when they disagree, so a
-   * fresh normal probe clears a box judged on old shards, and fresh normal shards clear a stale slow probe.
+   * fresh normal probe clears a box judged on old shards, and fresh normal shards clear a stale slow probe. Three more
+   * make a box slow on their own: high CPU steal, a slow disk under IO pressure (probes), and repeated timeout
+   * failures (#53; the run score counts only passing shards, so a box whose slowness fails tests never scores slow).
    */
-  private slowJudge(name: string): { slow: boolean; runSlow: boolean; probeSlow: boolean; stealSlow: boolean } {
+  private slowJudge(name: string): { slow: boolean; runSlow: boolean; probeSlow: boolean; stealSlow: boolean; diskSlow: boolean; timeoutSlow: boolean } {
     const c = this.d.cfg.boat.speed
-    if (c.mode === 'off') return { slow: false, runSlow: false, probeSlow: false, stealSlow: false }
+    if (c.mode === 'off') return { slow: false, runSlow: false, probeSlow: false, stealSlow: false, diskSlow: false, timeoutSlow: false }
     // high CPU steal (#13): measured directly, so it needs no peers and no second sample
     const stealSlow = this.steal.high(name, this.d.now(), c)
     const thr = this.flags.slowSince(name) != null ? c.clearAt : c.slowAt
@@ -2309,7 +2335,11 @@ export class BoatRuns implements BoatSide, Runs {
     const probeSlow = !!pr && pr.probes >= 2 && pr.score >= thr
     const probeClears = !!pr && pr.score < thr && pr.last > (run?.last ?? 0)
     const runClears = !!run && run.score < thr && run.last > (pr?.last ?? 0)
-    return { slow: (runSlow && !probeClears) || (probeSlow && !runClears) || stealSlow, runSlow, probeSlow, stealSlow }
+    // the median of the last 3 probes and the newest one too: one fresh normal probe clears it
+    const dthr = this.diskSlowBoxes.has(name) ? c.diskClearAt : c.diskSlowAt
+    const diskSlow = !!pr && pr.probes >= 2 && pr.disk >= dthr && pr.diskLast >= dthr && pr.io >= c.diskIoPct
+    const timeoutSlow = this.timeouts.high(name, this.d.now(), c)
+    return { slow: (runSlow && !probeClears) || (probeSlow && !runClears) || stealSlow || diskSlow || timeoutSlow, runSlow, probeSlow, stealSlow, diskSlow, timeoutSlow }
   }
 
   /** the pool's filter for a suite: no drained box, no box under high CPU steal (#22), and no slow box for an avoidSlow
@@ -2363,9 +2393,12 @@ export class BoatRuns implements BoatSide, Runs {
       const ps = this.probeScores.get(b.name)
       const j = this.slowJudge(b.name)
       const slow = j.slow
+      if (j.diskSlow) this.diskSlowBoxes.add(b.name)
+      else this.diskSlowBoxes.delete(b.name)
       const was = this.flags.slowSince(b.name)
       const st = this.steal.latest(b.name, now, c)
-      const said = `runs ${sc ? `${sc.score}x over ${sc.samples} shards` : '-'}, probes ${ps ? `${ps.score}x over ${ps.probes}` : '-'}, steal ${st ? `${st.pct}% (${st.src})` : '-'}`
+      const to = this.timeouts.count(b.name, now, c)
+      const said = `runs ${sc ? `${sc.score}x over ${sc.samples} shards` : '-'}, probes ${ps ? `${ps.score}x over ${ps.probes}` : '-'}, disk ${ps ? `${ps.disk}x at IO pressure ${ps.io}%` : '-'}, steal ${st ? `${st.pct}% (${st.src})` : '-'}${to.n ? `, ${to.n} timeout failure(s) from ${to.roots} worktree(s) in ${c.timeoutWindowMin} min` : ''}`
       if (slow && was == null) {
         this.flags.setSlow(b.name, now)
         this.d.log(`box ${b.name}: slow (${said}); placement takes it last`)
@@ -2376,7 +2409,7 @@ export class BoatRuns implements BoatSide, Runs {
       const since = this.flags.slowSince(b.name)
       if (c.mode !== 'retire' || !slow || since == null || this.flags.drain(b.name) || now - since < c.retireAfterMin * 60_000) continue
       // judged on evidence from after it turned slow (a shard it ran, or a probe), not only on what made it slow
-      const fresh = (j.runSlow && !!sc && sc.last > since) || (j.probeSlow && !!ps && ps.last > since) || (j.stealSlow && !!st && st.t > since)
+      const fresh = (j.runSlow && !!sc && sc.last > since) || ((j.probeSlow || j.diskSlow) && !!ps && ps.last > since) || (j.stealSlow && !!st && st.t > since)
       if (!fresh) continue
       if (this.flags.retiredSince(now - 86_400_000) >= c.maxRetirePerDay) continue
       const reason = `slow (${said}) for ${Math.round((now - since) / 60_000)} min`
@@ -2385,6 +2418,8 @@ export class BoatRuns implements BoatSide, Runs {
     }
     this.flags.prune(alive, now)
     this.steal.keep(alive)
+    this.timeouts.keep(alive)
+    for (const b of this.diskSlowBoxes) if (!alive.has(b)) this.diskSlowBoxes.delete(b)
     for (const k of this.installFaults.keys()) if (!alive.has(k.slice(0, k.indexOf('#')))) this.installFaults.delete(k)
     for (const k of this.hangs.keys()) if (!alive.has(k)) this.hangs.delete(k)
     this.dropDrained()

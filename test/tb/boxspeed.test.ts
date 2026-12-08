@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import type { UsageRun, UsageShard } from '../../src/tb/runs-db.ts'
-import { BoxFlags, boxScores, SPEED_DEFAULTS, type SpeedConfig } from '../../src/tb/boxspeed.ts'
+import { BoxFlags, boxScores, SPEED_DEFAULTS, TimeoutFails, type SpeedConfig } from '../../src/tb/boxspeed.ts'
 import { MachineConfigError, parseMachineConfig } from '../../src/tb/machine-config.ts'
 import { parseRepoConfig, RepoConfigError } from '../../src/tb/repo-config.ts'
 import { tmp } from '../harness.ts'
@@ -95,6 +95,11 @@ test('config: boat.speed and a suite\'s avoidSlow are checked', () => {
   assert.equal(parseMachineConfig({ boat: { speed: { stealSlowPct: 5 } } }).boat.speed.stealClearPct, 5)
   assert.throws(() => parseMachineConfig({ boat: { speed: { stealSlowPct: 10, stealClearPct: 12 } } }), /stealClearPct: must not be more than stealSlowPct/)
   assert.throws(() => parseMachineConfig({ boat: { speed: { stealSlowPct: 0 } } }), MachineConfigError)
+  // slow disk and timeouts (#53)
+  assert.deepEqual([c.boat.speed.diskSlowAt, c.boat.speed.diskClearAt, c.boat.speed.diskIoPct, c.boat.speed.timeoutFails, c.boat.speed.timeoutWindowMin], [2, 1.5, 5, 3, 120])
+  assert.equal(parseMachineConfig({ boat: { speed: { diskSlowAt: 1.2 } } }).boat.speed.diskClearAt, 1.2)
+  assert.throws(() => parseMachineConfig({ boat: { speed: { diskSlowAt: 2, diskClearAt: 3 } } }), /diskClearAt: must not be more than diskSlowAt/)
+  assert.throws(() => parseMachineConfig({ boat: { speed: { timeoutFails: 0 } } }), MachineConfigError)
   assert.throws(() => parseMachineConfig({ boat: { speed: { nope: 1 } } }), /unknown key "nope"/)
   assert.throws(() => parseMachineConfig({ boat: { speed: { minSamples: 50, window: 40 } } }), /minSamples/)
   const doc = (avoidSlow: unknown) => ({ boat: { remoteScript: 'r.sh' }, suites: { e2e: { local: { cpus: 2 }, boat: { avoidSlow, shards: [{ name: 'a', args: [] }] } } } })
@@ -109,4 +114,24 @@ test('ssh hosts (#42): a fast host does not make Boat boxes look slow; the host 
   const s = boxScores(runs, NOW, cfg())
   for (const b of ['a', 'b', 'c']) assert.ok(Math.abs(s.get(b)!.score - 1) <= 0.05, `${b}: ${s.get(b)!.score}`)
   assert.ok(Math.abs(s.get('ssh-h')!.score - 0.5) <= 0.05, `ssh-h: ${s.get('ssh-h')!.score}`)
+})
+
+test('TimeoutFails (#53): slow at timeoutFails within the window from 2 worktrees or more; old ones age out', () => {
+  const c = { ...SPEED_DEFAULTS }
+  const f = new TimeoutFails()
+  const M = 60_000
+  // one worktree failing its own test again and again does not make the box slow
+  for (const i of [0, 1, 2, 3]) f.record('b', '/w1', NOW + i * M, c)
+  assert.equal(f.high('b', NOW + 4 * M, c), false)
+  assert.deepEqual(f.count('b', NOW + 4 * M, c), { n: 4, roots: 1, last: NOW + 3 * M })
+  f.record('b', '/w2', NOW + 5 * M, c)
+  assert.equal(f.high('b', NOW + 5 * M, c), true)
+  // past the window they age out
+  assert.equal(f.high('b', NOW + 5 * M + c.timeoutWindowMin * M, c), false)
+  // 2 failures from 2 worktrees is below timeoutFails
+  f.record('x', '/w1', NOW, c)
+  f.record('x', '/w2', NOW, c)
+  assert.equal(f.high('x', NOW, c), false)
+  f.keep(new Set(['x']))
+  assert.equal(f.count('b', NOW + 5 * M, c).n, 0)
 })

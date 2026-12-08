@@ -1765,7 +1765,7 @@ test('probe and runs: either makes a box slow; the newer evidence wins when they
   const set = (run: [number, number] | null, probe: [number, number, number] | null) => {
     const r = t.runs as unknown as { scores: Map<string, unknown>; probeScores: Map<string, unknown> }
     r.scores = new Map(run ? [[b, { score: run[0], samples: 20, last: run[1] }]] : [])
-    r.probeScores = new Map(probe ? [[b, { score: probe[0], cpu: probe[0], disk: 1, probes: probe[2], last: probe[1] }]] : [])
+    r.probeScores = new Map(probe ? [[b, { score: probe[0], cpu: probe[0], disk: 1, io: 0, probes: probe[2], last: probe[1] }]] : [])
   }
   set([1.6, 100], null)
   assert.equal(t.runs.isSlow(b), true)
@@ -2008,6 +2008,96 @@ test('steal: the second box is judged on its own output, not on the first box\'s
   assert.equal(t.runs.isSlow(first), true)
   assert.equal(t.runs.isSlow(second), false, 'no steal sample of its own')
   assert.equal(t.runs.boxesView().boxes.find((b) => b.name === second)!.steal, null)
+})
+
+// ---- slow disk and repeated timeouts (#53)
+
+const setProbe = (t: ReturnType<typeof setup>, box: string, disk: number, io: number, probes = 3, diskLast = disk) =>
+  ((t.runs as unknown as { probeScores: Map<string, unknown> }).probeScores = new Map([[box, { score: 1, cpu: 1, disk, diskLast, io, probes, last: 100 }]]))
+
+test('slow disk (#53): a disk score at diskSlowAt with IO pressure over 2 probes makes a box slow; it clears below diskClearAt', async () => {
+  const t = speedSetup()
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  const [b] = t.runs.pool.boxes().map((x) => x.name)
+  setProbe(t, b, 2.3, 12)
+  assert.equal(t.runs.isSlow(b), true)
+  // no IO pressure (a disk still loading after a resume), one probe, or a score below diskSlowAt: not slow
+  setProbe(t, b, 2.3, 1)
+  assert.equal(t.runs.isSlow(b), false)
+  setProbe(t, b, 2.3, 12, 1)
+  assert.equal(t.runs.isSlow(b), false)
+  setProbe(t, b, 1.8, 12)
+  assert.equal(t.runs.isSlow(b), false)
+  // a fresh normal probe clears it, though the median of the last 3 is still slow
+  setProbe(t, b, 2.3, 12, 3, 1)
+  assert.equal(t.runs.isSlow(b), false)
+  // a box slow for another reason does not get the lower threshold: 1.8 alone never made it slow
+  const flags = (t.runs as unknown as { flags: { setSlow(b: string, t: number | null): void } }).flags
+  flags.setSlow(b, 1)
+  setProbe(t, b, 1.8, 12)
+  assert.equal(t.runs.isSlow(b), false)
+  flags.setSlow(b, null)
+  // once slow for its disk, it stays slow down to diskClearAt
+  ;(t.runs as unknown as { diskSlowBoxes: Set<string> }).diskSlowBoxes.add(b)
+  setProbe(t, b, 1.8, 12)
+  assert.equal(t.runs.isSlow(b), true)
+  setProbe(t, b, 1.4, 12)
+  assert.equal(t.runs.isSlow(b), false)
+})
+
+test('slow disk (#53): a shard that failed with a timeout on a slow-disk box is a box fault: charged, run again on another box', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  const [b1, b2] = t.runs.pool.boxes().map((x) => x.name)
+  setProbe(t, b1, 2.5, 20)
+  // b1 is slow, so placement takes it last: b2 is drained until the shard is placed on b1
+  fakeShards(t, (id) => (id === t.runs.pool.boxes().find((x) => x.name === b1)!.boatId ? { text: 'FAIL a.test.ts > scan\nError: Test timed out in 5000ms.\n', code: 1 } : { text: 'passed\n', code: 0 }))
+  t.runs.drainBox(b2, 'test')
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  t.runs.undrainBox(b2)
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`after a box fault on ${b1}: slow disk on the box: 2.5x its peers at IO pressure 20%, and a timeout in this shard's output \\(Error: Test timed out in 5000ms\\.\\)`))
+  assert.match(r.out, /test-broker: slow disk on the box.*likely the box, not the code under test/)
+  assert.equal(t.runs.pool.boxes().find((b) => b.name === b1)!.infraFails, 1)
+})
+
+test('timeouts (#53): 3 timeout failures on a box from 2 worktrees make it slow (placed last); a failure there gets a note, no charge and no rerun', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  fakeShards(t, () => ({ text: 'Error: Test timed out in 5000ms.\n', code: 1 }))
+  // one failure: the tests' failure, no rerun
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 1)
+  assert.doesNotMatch(r.receipt, /box fault/)
+  assert.equal(t.runs.isSlow(first), false)
+  // two more on that box from another worktree: the box is slow
+  const c = t.runs.boxesView().speed
+  t.runs.timeouts.record(first, '/other-worktree', Date.now(), c)
+  t.runs.timeouts.record(first, '/other-worktree', Date.now(), c)
+  assert.equal(t.runs.isSlow(first), true)
+  t.runs.refreshSpeed()
+  assert.ok(t.logs.some((l) => l.includes(`box ${first}: slow (`) && /3 timeout failure\(s\) from 2 worktree\(s\)/.test(l)), t.logs.join('\n'))
+  // another failure there (the other box drained, so placement takes the slow one): a note, not a box fault
+  const other = t.runs.pool.boxes().find((b) => b.name !== first)!.name
+  t.runs.drainBox(other, 'test')
+  const fails = t.runs.pool.boxes().find((b) => b.name === first)!.infraFails
+  const a2 = await t.ask()
+  assert.ok('run' in a2, JSON.stringify(a2))
+  const r2 = await runToEnd(t, a2.run)
+  assert.equal(r2.code, 1)
+  assert.doesNotMatch(r2.receipt, /box fault/)
+  assert.match(r2.out, new RegExp(`test-broker: note: box ${first} had 4 failed shards with timeouts in 120 min, from 2 worktrees`))
+  assert.equal(t.runs.pool.boxes().find((b) => b.name === first)!.infraFails, fails)
 })
 
 test('steal: speed.mode off ignores steal', async () => {
