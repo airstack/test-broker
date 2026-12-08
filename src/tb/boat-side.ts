@@ -2156,12 +2156,12 @@ export class BoatRuns implements BoatSide, Runs {
         }
         if (wrapKilled) {
           s.boxFault = wrapKilled
-          const say = `test-broker: ${wrapKilled} on box ${s.box}: the box, not the code under test; the shard runs again on another box\n`
+          const say = `test-broker: ${wrapKilled} on box ${s.box}: the box, not the code under test\n`
           s.log += `\n${say}`
           this.emit(run, { t: 'log', shard: name, data: say })
         } else if (code === SIGKILL_EXIT && !s.boxFault) {
-          // the wrapper lived: the script itself was killed, and the box's OOM counter did not move. Named, not a box fault
-          const say = `test-broker: the shard's script was killed (SIGKILL, exit 137) with no OOM kill on the box: something on the box, or the tests, killed it\n`
+          // the wrapper lived: the script itself was killed, and the wrapper reported no OOM kill. Named, not a box fault
+          const say = `test-broker: the shard's script was killed (SIGKILL, exit 137) with no OOM kill reported: something on the box, or the tests, killed it\n`
           s.log += `\n${say}`
           this.emit(run, { t: 'log', shard: name, data: say })
         }

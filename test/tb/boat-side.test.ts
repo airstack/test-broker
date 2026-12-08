@@ -2327,7 +2327,7 @@ test('oom: a shard killed with its wrapper (exit 137, no steal line) is a box fa
   const r = await runToEnd(t, a.run)
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.match(r.receipt, new RegExp(`after a box fault on ${first}: killed \\(SIGKILL, exit 137\\) together with its wrapper.*likely out of memory`))
-  assert.match(r.out, /test-broker: killed \(SIGKILL, exit 137\).*the shard runs again on another box/)
+  assert.match(r.out, /test-broker: killed \(SIGKILL, exit 137\).*not the code under test/)
   assert.ok(kills.includes(hot!), 'the slot of the killed wrapper is killed')
   assert.equal(t.runs.pool.boxes().find((b) => b.name === first)!.infraFails, 0, 'a full memory is not a broken box')
 })
@@ -2343,7 +2343,7 @@ test('oom: exit 137 with the wrapper alive (its steal line, no OOM kill) is name
   const r = await runToEnd(t, a.run)
   assert.equal(r.code, 1, r.receipt)
   assert.doesNotMatch(r.receipt, /box fault/)
-  assert.match(r.out, /script was killed \(SIGKILL, exit 137\) with no OOM kill on the box/)
+  assert.match(r.out, /script was killed \(SIGKILL, exit 137\) with no OOM kill reported/)
 })
 
 // ---- incomplete installs (#20)

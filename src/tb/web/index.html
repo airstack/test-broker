@@ -244,17 +244,17 @@ function renderLive(st) {
 const EXIT_NOTE = { 0: "passed", 1: "failed", 3: "no test failed: Boat or box faults only", 76: "advised (not run)", 97: "attempt given up by the broker", 98: "stale tree on the box",
   124: "timed out", 130: "SIGINT (interrupted)", 137: "SIGKILL (often out of memory)", 143: "SIGTERM (stopped)", 255: "connection lost" };
 const exitNote = c => c == null ? "no exit code" : `${c}${EXIT_NOTE[c] ? ` (${EXIT_NOTE[c]})` : c > 128 ? ` (signal ${c - 128})` : ""}`;
-const codeCls = c => c === 0 ? "ok" : c > 128 ? "warn" : "bad";
+const codeCls = c => c === 0 ? "ok" : c > 128 || c === 97 || c === 98 ? "warn" : "bad";
 // the result, the run's exit code, and each shard's code that differs from it (a shard's 137 under the run's exit 1)
 function resultCell(r) {
   const how = r.endedHow && r.endedHow !== "done" && r.endedHow !== "advised" ? esc(r.endedHow) : "";
   const label = { running: `<span class="run">running</span>`, passed: `<span class="ok">PASS</span>`, failed: `<span class="bad"><b>FAIL</b></span>`, advised: `<span class="warn">ADVISED</span>` }[r.result]
     || `<span class="warn">${how || "ended"}</span>`;
-  if (r.result === "running" || r.result === "advised" || r.exitCode == null) return label;
   const sc = r.shardCodes || [];
+  if (r.result === "running" || r.result === "advised" || (r.exitCode == null && !sc.some(x => x.code != null && x.code !== 0))) return label;
   const odd = sc.filter(x => x.code != null && x.code !== 0 && x.code !== r.exitCode);
   const tip = [`run: exit ${exitNote(r.exitCode)}`, ...sc.map(x => `${x.name}: exit ${exitNote(x.code)}`)].join("\n");
-  const exit = r.result === "passed" && !odd.length ? "" : ` <span class="muted">· exit ${r.exitCode}</span>`;
+  const exit = r.exitCode == null || (r.result === "passed" && !odd.length) ? "" : ` <span class="muted">· exit ${r.exitCode}</span>`;
   const extra = odd.slice(0, 2).map(x => ` <span class="muted">·</span> <span class="${codeCls(x.code)}">${esc(x.name)} ${x.code}</span>`).join("") + (odd.length > 2 ? ` <span class="muted">+${odd.length - 2}</span>` : "");
   return `<span class="hint" title="${esc(tip)}">${label}${exit}${extra}</span>`;
 }

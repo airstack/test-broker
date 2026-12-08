@@ -253,7 +253,7 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   charged: the output says `killed (SIGKILL, exit 137) together with its wrapper, so no memory report: likely out of
   memory`. The slot is killed (`cib-wrap.sh --kill`, the attempt's own processes only), because what the wrapper
   started may still run, and the shard runs again on another box. Exit 137 with the wrapper alive and no OOM kill is
-  named in the output only (`the shard's script was killed …`), as a test failure. To stop these kills, a repo sets
+  named in the output only (`the shard's script was killed … with no OOM kill reported`), as a test failure. To stop these kills, a repo sets
   a shard's `memGb` to its real peak, so the broker does not pack shards that do not fit together.
 - **Incomplete installs** (issue 20, `src/tb/install-fault.ts`): one slot's checkout can hold a `node_modules` with
   files missing while the box's other slots are fine; every shard in that slot then fails within seconds with Node's
