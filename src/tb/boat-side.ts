@@ -370,7 +370,7 @@ export class BoatRuns implements BoatSide, Runs {
       try {
         for (const p of this.d.usage.boxProbesSince(this.d.now() - 24 * 3_600_000)) this.probedAt.set(p.box, Math.max(p.t, this.probedAt.get(p.box) ?? 0))
       } catch {}
-    this.refreshSpeed()
+    // no refreshSpeed() here: it writes (slow and drain flags, deletes drained boxes). startTimers() runs it first thing
   }
 
   /**
