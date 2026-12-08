@@ -1215,7 +1215,10 @@ test('infra exit codes: the repo key wins over the machine map', () => {
 // ---- the warm pool (Part B)
 
 const wsetup = (o: { usage?: RunsDb } = {}) => {
-  let clock = Date.now()
+  // the tests move the clock on by minutes; a start in a UTC day's last 2 hours would cross midnight (days, the
+  // day's starts), so it starts 2 hours earlier then
+  const real = Date.now()
+  let clock = real % 86_400_000 >= 22 * 3_600_000 ? real - 2 * 3_600_000 : real
   const t = setup({ ...(o.usage ? { usage: o.usage } : {}), now: () => clock, remote: SLOT_REMOTE, shards: [{ name: 'a', units: 2, args: ['a'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large']; c.boat.idleStopMin = 8 } })
   const sweep = () => (t.runs as unknown as { sweepWarm(): Promise<unknown> }).sweepWarm()
   return { t, sweep, tick: (min: number) => (clock += min * 60_000), now: () => clock }
