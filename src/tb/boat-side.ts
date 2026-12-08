@@ -2473,8 +2473,9 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   /** a box a probe may run on now: idle and running, no shard on it or waiting for it, not drained, not probing */
+  /** an ssh host only once its startup cleanup is done (an earlier daemon's shards may still run there) */
   private probeable(b: BoxRow): boolean {
-    return b.state === 'idle' && !!b.boatId && !this.occ.has(b.name) && !this.claims.has(b.name) && !this.flags.drain(b.name) && !this.probing.has(b.name)
+    return b.state === 'idle' && !!b.boatId && !this.occ.has(b.name) && !this.claims.has(b.name) && !this.flags.drain(b.name) && !this.probing.has(b.name) && !(isSshRow(b) && !this.sshClean.has(b.name))
   }
 
   /**
