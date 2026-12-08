@@ -32,12 +32,22 @@ test('probe scores: CPU against the other boxes of the size (median of the last 
   // an old slow probe of a does not count (only its last 3), nor one of another size
   rows.push(row('a', NOW - 10 * 600_000, 9), row('x', NOW, 9, 1, { size: 'default' }))
   const s = probeScores(rows, NOW, 24)
-  assert.deepEqual(s.get('d'), { score: 1.6, cpu: 1.6, disk: 5, probes: 3, last: NOW - 600_000 })
+  assert.deepEqual(s.get('d'), { score: 1.6, cpu: 1.6, disk: 5, diskLast: 5, io: 0, probes: 3, last: NOW - 600_000 })
   assert.equal(s.get('a')!.score, 1)
   assert.equal(s.get('x'), undefined)
   // fewer than 2 other boxes: no score; probes out of the window do not count
   assert.equal(probeScores(rows.filter((r) => r.box === 'a' || r.box === 'd'), NOW, 24).size, 0)
   assert.equal(probeScores(rows, NOW + 48 * 3_600_000, 24).size, 0)
+})
+
+test('probe scores: io is the median IO pressure of the last 3 probes; diskLast is the newest probe alone (#53)', () => {
+  const rows = ['a', 'b', 'c'].flatMap((b) => [1, 2, 3].map((i) => row(b, NOW - i * 600_000, 2)))
+  rows.push(...[[1, 30, 0.5], [2, 8, 3], [3, 0, 3], [4, 90, 3]].map(([i, io, disk]) => row('d', NOW - i * 600_000, 2, disk, { ioSome: io })))
+  rows.push(row('e', NOW, 2, 1, { ioSome: null }))
+  const s = probeScores(rows, NOW, 24)
+  // the median of the last 3, and the newest probe alone
+  assert.deepEqual([s.get('d')!.disk, s.get('d')!.diskLast, s.get('d')!.io], [3, 0.5, 8])
+  assert.equal(s.get('e')!.io, 0)
 })
 
 test('probe scores: an ssh host (size ssh:<size>, #42) is scored against the Boat boxes of that size, never their peer', () => {

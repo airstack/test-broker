@@ -95,7 +95,9 @@ export function probeFaults(r: ProbeResult, minFreeGb: number): string[] {
   return f
 }
 
-export type ProbeScore = { score: number; cpu: number; disk: number; probes: number; last: number }
+/** io: the median IO pressure (some avg10, %) of the same probes, 0 when a box reports none; diskLast: the newest
+ *  probe's disk ratio alone (a fresh normal probe clears a slow disk, #53) */
+export type ProbeScore = { score: number; cpu: number; disk: number; diskLast: number; io: number; probes: number; last: number }
 
 const median = (a: number[]) => {
   const s = [...a].sort((x, y) => x - y)
@@ -107,7 +109,8 @@ const median = (a: number[]) => {
  * Each box's probe score at `now`: the median of its last 3 clean probes (CPU = one core + every core; disk = write +
  * read), each ÷ the median over the other boxes of their size that probed in the last ageHours (2 boxes or more).
  * The score is the CPU ratio: disk times on Boat follow how far a resumed box's disk has hydrated (lazily, from
- * remote storage), so they are shown, not scored. A box with one probe gets a score too (probes says how many).
+ * remote storage), so the disk ratio is not in it. A disk ratio that stays high with IO pressure makes a box slow on
+ * its own (speed.diskSlowAt, #53). A box with one probe gets a score too (probes says how many).
  */
 export function probeScores(rows: BoxProbeRow[], now: number, ageHours: number): Map<string, ProbeScore> {
   const from = now - ageHours * 3_600_000
@@ -119,20 +122,21 @@ export function probeScores(rows: BoxProbeRow[], now: number, ageHours: number):
     a.push(r)
   }
   // `ssh:<size>`: an ssh host (#42), scored against the Boat boxes of that size and never one of their peers
-  const per = new Map<string, { size: string; ssh: boolean; cpu: number; disk: number; probes: number; last: number }>()
+  const per = new Map<string, { size: string; ssh: boolean; cpu: number; disk: number; diskLast: number; io: number; probes: number; last: number }>()
   for (const [box, a] of byBox) {
     const l = a.sort((x, y) => x.t - y.t).slice(-3)
     const z = l[l.length - 1].size
-    per.set(box, { size: z.replace(/^ssh:/, ''), ssh: z.startsWith('ssh:'), cpu: median(l.map((x) => x.cpu1! + x.cpuN!)), disk: median(l.map((x) => x.write! + x.read!)), probes: l.length, last: l[l.length - 1].t })
+    per.set(box, { size: z.replace(/^ssh:/, ''), ssh: z.startsWith('ssh:'), cpu: median(l.map((x) => x.cpu1! + x.cpuN!)), disk: median(l.map((x) => x.write! + x.read!)), diskLast: l[l.length - 1].write! + l[l.length - 1].read!, io: median(l.map((x) => x.ioSome ?? 0)), probes: l.length, last: l[l.length - 1].t })
   }
   const out = new Map<string, ProbeScore>()
   for (const [box, p] of per) {
     const others = [...per].filter(([b, x]) => b !== box && !x.ssh && x.size === p.size).map(([, x]) => x)
     if (others.length < 2) continue
     const cpu = p.cpu / median(others.map((x) => x.cpu))
-    const disk = p.disk / median(others.map((x) => x.disk))
+    const peerDisk = median(others.map((x) => x.disk))
+    const disk = p.disk / peerDisk
     const r2 = (x: number) => Math.round(x * 100) / 100
-    out.set(box, { score: r2(cpu), cpu: r2(cpu), disk: r2(disk), probes: p.probes, last: p.last })
+    out.set(box, { score: r2(cpu), cpu: r2(cpu), disk: r2(disk), diskLast: r2(p.diskLast / peerDisk), io: r2(p.io), probes: p.probes, last: p.last })
   }
   return out
 }

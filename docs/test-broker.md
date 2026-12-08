@@ -190,7 +190,8 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   read back; each pack file of the box's repo clones read once; free disk and RAM, IO pressure, `git`. A shard
   placed on the box stops the probe at once (it is killed on the box). Results go to `runs.db` (`box_probes`). The
   **probe score** is the box's CPU time (median of its last 3 probes) ÷ the median of the other boxes of its size
-  (2 or more); disk times are shown, not scored (on Boat they follow how far a resumed disk has hydrated). Either
+  (2 or more); disk times are not in it (on Boat they follow how far a resumed disk has hydrated), but a slow disk
+  under IO pressure makes a box slow on its own (below). Either
   score can make a box slow (probes: 2 or more); when they disagree the newer one wins, so a fresh normal probe
   clears a box judged on old shards. A **fault** (an I/O error, a write that fails, under `probeMinFreeGb` (3) GB
   free, `git` gone, a probe that fails or times out) charges the box: `infraFailLimit` (3) in a row quarantines it.
@@ -214,6 +215,25 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   it). Packed shards that fail this way within `boat.infraFailWindowSec` (30 s) count as one charge (#38). A
   failure with no timeout, or a timeout at low steal, stays the tests'. `test-broker boxes` shows each box's newest
   steal. `speed.mode` `off` ignores steal. Samples live in memory: a daemon restart forgets them.
+- **Slow disk and repeated timeouts** (issue 53): a box's disk got slow under load for hours (disk 3-6× its peers,
+  IO pressure 9-37%). Its whole-tree scan tests timed out on 4 runs in a row, and the run score stayed normal: it
+  counts only passing shards. Two more signals make a box **slow** (placement takes it last; `avoidSlow` suites never
+  use it; `retire` may drain it):
+  - **Slow disk:** the probe's disk ratio (write + read, median of the last 3 probes ÷ its peers') at
+    `boat.speed.diskSlowAt` (2) or more, over 2 probes or more, with IO pressure (the probes' median `some avg10`) at
+    `diskIoPct` (5) % or more, and the newest probe's own ratio at that level too (one fresh normal probe clears
+    it). In 7 days of probes, a disk slow only while a resumed box loads it almost never showed this pressure. Once
+    slow for its disk, a box clears below `diskClearAt` (1.5).
+  - **Repeated timeouts:** `timeoutFails` (3) failed shards with a timeout in their output (the same lines as for
+    steal), from 2 worktrees or more, within `timeoutWindowMin` (120) min. One worktree that fails its own test
+    again and again does not count. A busy box is not probed, so this finds what probes miss. In memory only.
+  A shard that **failed with a timeout** on a box slow for its disk is a **box fault**: the box is charged, the
+  output says `slow disk on the box: <x>x its peers at IO pressure <p>%, and a timeout in this shard's output
+  (<line>)`, and the shard runs again on another box. On a box slow only for repeated timeouts, the output gets a
+  note (`test-broker: note: box <name> had <n> failed shards with timeouts …`), with no charge and no rerun: a real
+  test timeout in a commit that 2 worktrees share fails on every box, and must not quarantine them. `retire`
+  does not drain a box for repeated timeouts alone. The daemon log's `box <name>: slow (…)` line gives the disk ratio, the IO pressure and the
+  timeout count.
 - **OOM kills** (issue 18, `src/tb/oom.ts`): when a box runs out of memory, the kernel's OOM killer stops a process,
   often a test worker. vitest then reports a plain failure (`Worker exited unexpectedly`) that names no test file,
   and that worker's files never run. The wrapper reads the box's `oom_kill` count (`/proc/vmstat`) before and after

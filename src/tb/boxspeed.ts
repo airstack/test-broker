@@ -49,8 +49,20 @@ export type SpeedConfig = {
   stealAgeMin: number
   /** the fewest busy + steal ticks (1/100 s of one CPU) that make a sample: an idle box shows no steal */
   stealMinTicks: number
+  /** slow disk (#53): a probe disk score at or above this (the median of the box's last 3 probes ÷ its peers'), over 2
+   *  probes or more, with IO pressure at or above diskIoPct, makes a box slow */
+  diskSlowAt: number
+  /** a box slow for its disk is normal again only below this disk score (at most diskSlowAt) */
+  diskClearAt: number
+  /** the IO pressure (the probe's /proc/pressure/io some avg10, the median of the last 3 probes) a slow disk needs too:
+   *  a disk that is slow only after a resume (it loads from remote storage) is not under pressure */
+  diskIoPct: number
+  /** timeouts (#53): a box with this many failed shards with a timeout in their output, from 2 worktrees or more,
+   *  within timeoutWindowMin is slow. A busy box is not probed, so this finds a slow box that probes miss */
+  timeoutFails: number
+  timeoutWindowMin: number
 }
-export const SPEED_DEFAULTS: SpeedConfig = { mode: 'retire', slowAt: 1.4, clearAt: 1.25, minSamples: 10, window: 40, ageHours: 24, nearHours: 12, minSecs: 20, retireAfterMin: 120, maxRetirePerDay: 2, probeEveryMin: 30, probeIdleSec: 60, probeCpuMb: 2048, probeDiskMb: 256, probeTimeoutSec: 90, probeMinFreeGb: 3, stealSlowPct: 15, stealClearPct: 8, stealAgeMin: 60, stealMinTicks: 300 }
+export const SPEED_DEFAULTS: SpeedConfig = { mode: 'retire', slowAt: 1.4, clearAt: 1.25, minSamples: 10, window: 40, ageHours: 24, nearHours: 12, minSecs: 20, retireAfterMin: 120, maxRetirePerDay: 2, probeEveryMin: 30, probeIdleSec: 60, probeCpuMb: 2048, probeDiskMb: 256, probeTimeoutSec: 90, probeMinFreeGb: 3, stealSlowPct: 15, stealClearPct: 8, stealAgeMin: 60, stealMinTicks: 300, diskSlowAt: 2, diskClearAt: 1.5, diskIoPct: 5, timeoutFails: 3, timeoutWindowMin: 120 }
 
 /** last: the start time of its newest scored shard */
 export type BoxScore = { score: number; samples: number; last: number }
@@ -102,6 +114,33 @@ export function boxScores(runs: UsageRun[], now: number, c: SpeedConfig): Map<st
     out.set(box, { score: Math.round(median(w.map((x) => x.r)) * 100) / 100, samples: w.length, last: w[w.length - 1].t })
   }
   return out
+}
+
+/**
+ * Failed shards with a timeout in their output, per box (#53), kept in memory (a restart forgets them: they age out in
+ * timeoutWindowMin anyway). One worktree that fails its own timing-out test again and again on a reused slot does not
+ * make the box slow: the failures must come from 2 worktrees or more.
+ */
+export class TimeoutFails {
+  private m = new Map<string, { t: number; root: string }[]>()
+  record(box: string, root: string, t: number, c: Pick<SpeedConfig, 'timeoutWindowMin'>) {
+    const l = (this.m.get(box) ?? []).filter((x) => t - x.t < c.timeoutWindowMin * 60_000)
+    l.push({ t, root })
+    this.m.set(box, l)
+  }
+  /** the box's failures within the window at `now`, and from how many worktrees */
+  count(box: string, now: number, c: Pick<SpeedConfig, 'timeoutWindowMin'>): { n: number; roots: number; last: number | null } {
+    const l = (this.m.get(box) ?? []).filter((x) => x.t <= now && now - x.t < c.timeoutWindowMin * 60_000)
+    return { n: l.length, roots: new Set(l.map((x) => x.root)).size, last: l.length ? l[l.length - 1].t : null }
+  }
+  high(box: string, now: number, c: Pick<SpeedConfig, 'timeoutWindowMin' | 'timeoutFails'>): boolean {
+    const k = this.count(box, now, c)
+    return k.n >= c.timeoutFails && k.roots >= 2
+  }
+  /** forget boxes that are gone */
+  keep(alive: Set<string>) {
+    for (const b of this.m.keys()) if (!alive.has(b)) this.m.delete(b)
+  }
 }
 
 export type Drain = { at: number; reason: string; by: 'operator' | 'retire' | 'install' | 'hang' }
