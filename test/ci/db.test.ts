@@ -55,7 +55,7 @@ import { TrustDb, TRUST_VERSION } from '../../src/ci/db.ts'
 const jobIn = (o: Record<string, unknown> = {}) => ({ key: 'k', repo: 'me/x', profile: 'p', profileHash: 'h', mode: 'm', args: [], commit: 'c'.repeat(40), tree: 't', source: 'pushed' as const, base: null, label: null, state: 'queued' as const, pinned: false, createdAt: 5, lane: 'full' as const, env: 'noenv' as const, door: 'local' as const, ghRun: null, ...o })
 
 test('v3+ jobs carry lane, env class, door and the GitHub run', () => {
-  assert.equal(SCHEMA_VERSION, 4)
+  assert.equal(SCHEMA_VERSION, 5)
   const db = new Db(':memory:')
   const id = db.insertJob(jobIn({ lane: 'public', env: 'noenv', door: 'github', ghRun: '4411.1 pull_request eve' }))
   const j = db.job(id)!

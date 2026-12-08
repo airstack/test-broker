@@ -24,6 +24,10 @@ export type BoxRow = {
   pubRepo?: string | null
   /** the environment version Boat first listed the box at (public lane: it must never change) */
   envVersion?: number | null
+  /** no resume before this time: its last resume timed out, or Boat said it was not ready (BoatPool.resumeHeld) */
+  holdUntil?: number | null
+  /** resume timeouts counted against the box that are taken back when Boat brings it up (even after the hold) */
+  holdCharges?: number
 }
 export type BoxPatch = Partial<Omit<BoxRow, 'name' | 'env' | 'size' | 'createdAt'>>
 
@@ -52,21 +56,37 @@ CREATE TABLE IF NOT EXISTS boxes (
   reason TEXT,
   created_at INTEGER NOT NULL,
   pub_repo TEXT,
-  env_version INTEGER
+  env_version INTEGER,
+  hold_until INTEGER,
+  hold_charges INTEGER NOT NULL DEFAULT 0
 );
 `
+/** the columns later builds added to the boxes table */
+const ADDED_COLUMNS: [string, string][] = [
+  ['pub_repo', 'TEXT'],
+  ['env_version', 'INTEGER'],
+  // the resume hold (#46)
+  ['hold_until', 'INTEGER'],
+  ['hold_charges', 'INTEGER NOT NULL DEFAULT 0'],
+]
+/** A boxes table an older build made gains any missing column (its rows are kept). */
+export function addBoxColumns(db: DatabaseSync) {
+  const cols = new Set((db.prepare('PRAGMA table_info(boxes)').all() as R[]).map((c) => c.name as string))
+  for (const [c, type] of ADDED_COLUMNS) if (!cols.has(c)) db.exec(`ALTER TABLE boxes ADD COLUMN ${c} ${type}`)
+}
 
 type R = Record<string, any>
 
 const toBox = (r: R): BoxRow => ({
   name: r.name, boatId: r.boat_id, env: r.env, size: r.size, state: r.state, since: r.since, lastRepo: r.last_repo,
   lastUsed: r.last_used, infraFails: r.infra_fails, reason: r.reason, createdAt: r.created_at, pubRepo: r.pub_repo ?? null, envVersion: r.env_version ?? null,
+  holdUntil: r.hold_until ?? null, holdCharges: r.hold_charges ?? 0,
 })
 
 // camelCase patch keys → columns
 const BOX_COLS: Record<string, string> = {
   boatId: 'boat_id', state: 'state', since: 'since', lastRepo: 'last_repo', lastUsed: 'last_used', infraFails: 'infra_fails', reason: 'reason',
-  envVersion: 'env_version',
+  envVersion: 'env_version', holdUntil: 'hold_until', holdCharges: 'hold_charges',
 }
 
 export class BoxTable implements BoxStore {
@@ -76,8 +96,8 @@ export class BoxTable implements BoxStore {
   }
   insertBox(b: BoxRow) {
     this.db.prepare(
-      'INSERT INTO boxes (name, boat_id, env, size, state, since, last_repo, last_used, infra_fails, reason, created_at, pub_repo, env_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(b.name, b.boatId, b.env, b.size, b.state, b.since, b.lastRepo, b.lastUsed, b.infraFails, b.reason, b.createdAt, b.pubRepo ?? null, b.envVersion ?? null)
+      'INSERT INTO boxes (name, boat_id, env, size, state, since, last_repo, last_used, infra_fails, reason, created_at, pub_repo, env_version, hold_until, hold_charges) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(b.name, b.boatId, b.env, b.size, b.state, b.since, b.lastRepo, b.lastUsed, b.infraFails, b.reason, b.createdAt, b.pubRepo ?? null, b.envVersion ?? null, b.holdUntil ?? null, b.holdCharges ?? 0)
   }
   box(name: string): BoxRow | null {
     const r = this.db.prepare('SELECT * FROM boxes WHERE name = ?').get(name) as R | undefined
@@ -114,9 +134,7 @@ export class BoxesDb extends BoxTable {
     const db = new DatabaseSync(path)
     db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;')
     db.exec(BOXES_SCHEMA)
-    const cols = new Set((db.prepare('PRAGMA table_info(boxes)').all() as R[]).map((c) => c.name as string))
-    if (!cols.has('pub_repo')) db.exec('ALTER TABLE boxes ADD COLUMN pub_repo TEXT')
-    if (!cols.has('env_version')) db.exec('ALTER TABLE boxes ADD COLUMN env_version INTEGER')
+    addBoxColumns(db)
     super(db)
     this.raw = db
   }

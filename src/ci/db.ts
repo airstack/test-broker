@@ -5,9 +5,9 @@ import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
-import { BoxTable, type BoxPatch, type BoxRow, type BoxStore } from '../core/boxes-db.ts'
+import { addBoxColumns, BoxTable, type BoxPatch, type BoxRow, type BoxStore } from '../core/boxes-db.ts'
 
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
 
 const SCHEMA = `
 CREATE TABLE jobs (
@@ -98,7 +98,9 @@ CREATE TABLE boxes (
   reason TEXT,
   created_at INTEGER NOT NULL,
   pub_repo TEXT,
-  env_version INTEGER
+  env_version INTEGER,
+  hold_until INTEGER,
+  hold_charges INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE slots (
   resource TEXT NOT NULL,
@@ -298,8 +300,11 @@ export class Db implements BoxStore {
     const v = (db.prepare('PRAGMA user_version').get() as R).user_version as number
     const hasTables = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").get()
     // v3 → v4 in place (jobs kept): the boxes' public-lane mark and first-seen environment version
-    if (hasTables && v === 3) {
-      db.exec('ALTER TABLE boxes ADD COLUMN pub_repo TEXT; ALTER TABLE boxes ADD COLUMN env_version INTEGER; PRAGMA user_version = 4;')
+    // v4 → v5 in place: the boxes' resume hold (#46)
+    const inPlace = hasTables && (v === 3 || v === 4)
+    if (inPlace) {
+      addBoxColumns(db)
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
     } else if (hasTables && v !== SCHEMA_VERSION) {
       db.close()
       this.movedAside = `v${v}-${now}`
@@ -309,7 +314,7 @@ export class Db implements BoxStore {
       db = new DatabaseSync(path)
     }
     db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;')
-    if (!hasTables || (v !== SCHEMA_VERSION && v !== 3)) {
+    if (!hasTables || (v !== SCHEMA_VERSION && !inPlace)) {
       db.exec(SCHEMA)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
     }

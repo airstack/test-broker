@@ -301,6 +301,8 @@ export function validateTrust(t: TrustCfg) {
 function validateCommon(c: Config) {
   if (!/^[a-z0-9]+$/.test(c.daemonId)) throw new ConfigError(`daemonId '${c.daemonId}' must be lowercase letters and digits`)
   validateTrust(c.trust)
+  if (!Number.isInteger(c.infraFailLimit) || c.infraFailLimit < 1 || c.infraFailLimit > 100) throw new ConfigError(`infraFailLimit must be a whole number from 1 to 100`)
+  if (typeof c.infraFailWindowSec !== 'number' || !(c.infraFailWindowSec >= 0 && c.infraFailWindowSec <= 3600)) throw new ConfigError(`infraFailWindowSec must be a number from 0 to 3600`)
   for (const [name, s] of Object.entries(c.secrets ?? {})) {
     if (!SECRET_NAME.test(name)) throw new ConfigError(`secrets: bad secret name '${name}'`)
     for (const k of Object.keys(s ?? {})) if (k !== 'file' && k !== 'cmd') throw new ConfigError(`secrets.${name}.${k}: unknown key`)

@@ -412,6 +412,8 @@ A resource that is declared and not marked failing is usable. Health is kept per
 - An ssh host or local becomes failing after `infraFailLimit` (2) infra failures that a retry elsewhere showed were its
   fault. Exit 96 (disk) and "unreachable" count at once.
 - A Boat box gets **quarantine** instead: after `infraFailLimit` such failures in a row it is stopped and never picked.
+  A failed resume counts once. A resume that times out counts once per 10 min hold, and the count is taken back when
+  Boat brings the box up. A Boat "not ready (state: updating)" answer to a resume does not count.
   `status` shows it. It does not count toward `maxBoxes`, and it is deleted after `pool.deleteAfterDays`.
 - `ci-broker resources` shows health. `ci-broker resources reset <id>` clears failing flags and quarantine
   (test-broker: `test-broker reset`).
@@ -498,8 +500,8 @@ Trust, credentials and job secrets (root's in `split`):
 | `queueTimeoutSec` | 3600 | a shard queued this long → job `error` |
 | `shardTimeoutSec` | 7200 | a shard running this long → killed, `failed (timeout)` |
 | `interestGraceSec` | 30 | a dropped client may reconnect within this |
-| `infraFailLimit` | 2 | attributed infra failures before failing / quarantine |
-| `infraFailWindowSec` | 30 | Boat: failures of one box within this many seconds of its last counted one count as one (one Boat event fails every shard on a box) |
+| `infraFailLimit` | 2 | attributed infra failures before failing / quarantine (a whole number, 1-100) |
+| `infraFailWindowSec` | 30 | Boat: failures of one box within this many seconds of its last counted one count as one (one Boat event fails every shard on a box; 0-3600, 0 = each counts) |
 | `retentionDays` | 14 | keep jobs (and reuse passes) this long |
 | `artifactsMaxMb` | 200 | larger artifact archives are skipped with a note |
 | `snapshotMaxFileMb` | 50 | larger new files are refused in a snapshot |

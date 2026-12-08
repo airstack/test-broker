@@ -7,6 +7,7 @@ import { ConfigError, publicBoatEnv, publicBoatEnvs, TRUST_DEFAULTS, validateTru
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Db, SCHEMA_VERSION } from '../../src/ci/db.ts'
+import { BoxesDb } from '../../src/core/boxes-db.ts'
 import { harness, idOf, makeOrigin, pushCommit, TEST_PROFILE, tmp, until } from '../harness.ts'
 
 // ssh and GitHub-hosted are set up and serve every profile: the public lane must still never use them
@@ -294,4 +295,28 @@ test('db: a v3 file is migrated in place (jobs kept), boxes get pub_repo and env
   assert.equal(db.box('b1')!.pubRepo, 'me/app', 'set once, lowercased')
   db.close()
   void DatabaseSync
+})
+
+test('db: a v4 file is migrated in place, boxes get the resume hold; test-broker\'s old boxes.db too (#46)', () => {
+  const path = join(tmp(), 'brokerd.db')
+  const fresh = new Db(path)
+  fresh.raw.exec('ALTER TABLE boxes DROP COLUMN hold_until; ALTER TABLE boxes DROP COLUMN hold_charges; PRAGMA user_version = 4')
+  fresh.raw.exec("INSERT INTO boxes (name, boat_id, env, size, state, since, last_repo, last_used, infra_fails, reason, created_at) VALUES ('b1', 'bx_1', 'acme', 'default', 'stopped', 1, NULL, 1, 1, NULL, 1)")
+  fresh.close()
+  const db = new Db(path, 99)
+  assert.equal(db.movedAside, null)
+  assert.equal((db.raw.prepare('PRAGMA user_version').get() as any).user_version, SCHEMA_VERSION)
+  assert.deepEqual([db.box('b1')!.holdUntil, db.box('b1')!.holdCharges, db.box('b1')!.infraFails], [null, 0, 1])
+  db.updateBox('b1', { holdUntil: 5, holdCharges: 1 })
+  assert.deepEqual([db.box('b1')!.holdUntil, db.box('b1')!.holdCharges], [5, 1])
+  db.close()
+  // test-broker's boxes.db of an older build
+  const tb = join(tmp(), 'boxes.db')
+  const raw = new DatabaseSync(tb)
+  raw.exec('CREATE TABLE boxes (name TEXT PRIMARY KEY, boat_id TEXT, env TEXT NOT NULL, size TEXT NOT NULL, state TEXT NOT NULL, since INTEGER NOT NULL, last_repo TEXT, last_used INTEGER NOT NULL, infra_fails INTEGER NOT NULL DEFAULT 0, reason TEXT, created_at INTEGER NOT NULL, pub_repo TEXT, env_version INTEGER)')
+  raw.exec("INSERT INTO boxes (name, boat_id, env, size, state, since, last_repo, last_used, infra_fails, reason, created_at) VALUES ('b2', 'bx_2', 'acme', 'default', 'idle', 1, NULL, 1, 0, NULL, 1)")
+  raw.close()
+  const bd = new BoxesDb(tb)
+  assert.deepEqual([bd.box('b2')!.state, bd.box('b2')!.holdUntil, bd.box('b2')!.holdCharges], ['idle', null, 0])
+  bd.close()
 })

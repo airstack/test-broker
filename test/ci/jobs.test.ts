@@ -104,6 +104,30 @@ test('a box charged infraFailLimit times in a row is quarantined: stopped, never
   assert.deepEqual([box(h, A).state, box(h, A).infraFails], ['stopped', 0])
 })
 
+test('a failed resume is charged once (by the pool, not again by the job); a Boat "updating" answer is not charged (#46)', async () => {
+  for (const updating of [false, true]) {
+    // window 0: every charge counts, so a second charge would show
+    const h = harness({ cfg: { infraFailWindowSec: 0, infraFailLimit: 3 } })
+    const A = 'cib-tst-acme-default-aaaaaa'
+    const bx = h.boat.addBox(A, 'stopped')
+    await h.d.timers.boat()
+    if (updating) h.boat.resumeError = `boat resume failed (1): {"code":"machine_not_running","error":"Sandbox ${bx.id} is not ready (state: updating).","status":409}`
+    else h.boat.failResume = true
+    // the first resume waits for the test; any later one never ends (so only one fails)
+    let open!: () => void
+    h.boat.gate.resume = new Promise((r) => (open = r))
+    const o = makeOrigin(h.origins, 'me/app')
+    await h.submit({ sha: o.sha, mode: 'one' })
+    await h.pass()
+    await until(() => h.boat.calls.some((c) => c.startsWith('resume ')), 'a resume')
+    h.boat.gate.resume = new Promise(() => {})
+    h.boat.budget.day = 0
+    open()
+    await until(() => h.logs.some((l) => /requeue: .*did not start/.test(l)), 'the shard back in the queue')
+    assert.equal(box(h, A).infraFails, updating ? 0 : 1, h.logs.join('\n'))
+  }
+})
+
 test('an unreachable box (exit 255) is charged at once, its slot killed, and the shard retried elsewhere', async () => {
   const h = harness()
   const { A, B } = await twoBoxes(h)
