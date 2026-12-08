@@ -240,15 +240,23 @@ function renderLive(st) {
   for (const tr of document.querySelectorAll("#live tr[data-live-run]")) tr.onclick = e => { if (!e.target.closest("details")) go("run", tr.dataset.liveRun); };
 }
 
+// what an exit code means, for the result cell's hover
+const EXIT_NOTE = { 0: "passed", 1: "failed", 3: "no test failed: Boat or box faults only", 76: "advised (not run)", 97: "attempt given up by the broker", 98: "stale tree on the box",
+  124: "timed out", 130: "SIGINT (interrupted)", 137: "SIGKILL (often out of memory)", 143: "SIGTERM (stopped)", 255: "connection lost" };
+const exitNote = c => c == null ? "no exit code" : `${c}${EXIT_NOTE[c] ? ` (${EXIT_NOTE[c]})` : c > 128 ? ` (signal ${c - 128})` : ""}`;
+const codeCls = c => c === 0 ? "ok" : c > 128 ? "warn" : "bad";
+// the result, the run's exit code, and each shard's code that differs from it (a shard's 137 under the run's exit 1)
 function resultCell(r) {
   const how = r.endedHow && r.endedHow !== "done" && r.endedHow !== "advised" ? esc(r.endedHow) : "";
-  switch (r.result) {
-    case "running": return `<span class="run">running</span>`;
-    case "passed": return `<span class="ok">PASS</span>`;
-    case "failed": return `<span class="bad"><b>FAIL</b> (${r.exitCode})</span>`;
-    case "advised": return `<span class="warn">ADVISED</span>`;
-    default: return `<span class="warn">${how || "ended"}${r.exitCode != null ? ` (${r.exitCode})` : ""}</span>`;
-  }
+  const label = { running: `<span class="run">running</span>`, passed: `<span class="ok">PASS</span>`, failed: `<span class="bad"><b>FAIL</b></span>`, advised: `<span class="warn">ADVISED</span>` }[r.result]
+    || `<span class="warn">${how || "ended"}</span>`;
+  if (r.result === "running" || r.result === "advised" || r.exitCode == null) return label;
+  const sc = r.shardCodes || [];
+  const odd = sc.filter(x => x.code != null && x.code !== 0 && x.code !== r.exitCode);
+  const tip = [`run: exit ${exitNote(r.exitCode)}`, ...sc.map(x => `${x.name}: exit ${exitNote(x.code)}`)].join("\n");
+  const exit = r.result === "passed" && !odd.length ? "" : ` <span class="muted">· exit ${r.exitCode}</span>`;
+  const extra = odd.slice(0, 2).map(x => ` <span class="muted">·</span> <span class="${codeCls(x.code)}">${esc(x.name)} ${x.code}</span>`).join("") + (odd.length > 2 ? ` <span class="muted">+${odd.length - 2}</span>` : "");
+  return `<span class="hint" title="${esc(tip)}">${label}${exit}${extra}</span>`;
 }
 function testsCell(r, i) {
   const t = r.tests;
@@ -291,7 +299,7 @@ const COLS = [
   ["tests", "ok / fail / skip", "num", "Passed / failed / skipped, summed over the run's shards. Hover a cell for the total; the run page lists the failing tests. — : no test count (a local run, typecheck, lint). Sorts by failed, then passed."],
   ["time", "time", "num", "Wall-clock time from the start of the run to its end"],
   ["planHours", "plan h", "num", "Boat quota the run used, in plan hours: 1 = 4 CPUs for an hour (a default box for an hour; a large box uses 2 an hour). Summed over the shards. 0: a local run."],
-  ["result", "result", "", "Sorts failed, advised, other, running, passed"],
+  ["result", "result", "", "The result and the run's exit code. A shard that ended with another code follows it (FAIL · exit 1 · int 137): a shard killed by SIGKILL (137, often out of memory) still makes the run exit 1. Hover a cell for every shard's code. Sorts failed, advised, other, running, passed, then by exit code."],
   ["branch", "branch", "", "Hover a branch for its worktree"], ["boxes", "boxes"],
 ];
 const DESC_FIRST = new Set(["started", "tests", "time", "planHours"]);

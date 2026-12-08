@@ -167,6 +167,9 @@ touches the daemon or its runs. It has no route that changes anything.
   other). A click on a column header sorts every run in the range and filter, not only the rows shown; the page
   shows 300 at a time. Tests are passed / failed / skipped summed over the run's shards (hover for the total;
   the run page lists the failing tests). Plan h is the Boat quota the run used (1 = 4 CPUs for an hour).
+  Result shows the run's exit code (`FAIL · exit 1`), then each shard that ended with another code
+  (`FAIL · exit 1 · int 137`: the run failed, and shard `int` was killed by SIGKILL, often out of memory). Hover it
+  for every shard's code. Its sort goes by result, then by exit code.
 - Inside a proxy panel, the page follows the panel's light or dark theme (it reads the page around its frame);
   opened directly, it follows the system setting.
 - `journalctl --user -u test-broker-web` is its log.

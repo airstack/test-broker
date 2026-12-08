@@ -2306,6 +2306,46 @@ test('oom: a passing shard, or a failed one with no OOM kill, is not a box fault
   assert.match(r3.receipt, /box out of memory.*and again on .*box out of memory.*it may be the tests, not the boxes/)
 })
 
+test('oom: a shard killed with its wrapper (exit 137, no steal line) is a box fault: named, slot killed, not charged, run again', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let hot: string | null = null
+  const kills: string[] = []
+  const inner = (id: string) => ((hot ??= id) === id ? { text: ' ✓ a.int.test.ts (3 tests)\n', code: 137 } : { text: ` Test Files  4 passed (4)\n${stealLine(1)}`, code: 0 })
+  t.boat.onCommand = (id, cmd, o) => {
+    if (!cmd.includes('cib-wrap.sh" ')) return undefined
+    if (cmd.includes('--kill')) return void kills.push(id)
+    const r = inner(id)
+    o.onData?.(r.text)
+    return r.code
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`after a box fault on ${first}: killed \\(SIGKILL, exit 137\\) together with its wrapper.*likely out of memory`))
+  assert.match(r.out, /test-broker: killed \(SIGKILL, exit 137\).*the shard runs again on another box/)
+  assert.ok(kills.includes(hot!), 'the slot of the killed wrapper is killed')
+  assert.equal(t.runs.pool.boxes().find((b) => b.name === first)!.infraFails, 0, 'a full memory is not a broken box')
+})
+
+test('oom: exit 137 with the wrapper alive (its steal line, no OOM kill) is named, not a box fault', async () => {
+  const t = faultSetup(['x'])
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  fakeShards(t, () => ({ text: `Killed\n${stealLine(1)}`, code: 137 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 1, r.receipt)
+  assert.doesNotMatch(r.receipt, /box fault/)
+  assert.match(r.out, /script was killed \(SIGKILL, exit 137\) with no OOM kill on the box/)
+})
+
 // ---- incomplete installs (#20)
 
 const MISSING = "Error: Cannot find module '/home/user/cib/0/me__app/packages/web/node_modules/vitest/vitest.mjs'\n  code: 'MODULE_NOT_FOUND',\n"

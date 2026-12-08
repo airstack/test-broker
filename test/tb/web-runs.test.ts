@@ -10,9 +10,9 @@ const DAY = 86_400_000
 function db() {
   const d = new RunsDb(':memory:')
   let n = 0
-  const add = (o: { repo?: string; at: number; code?: number | null; how?: string; where?: 'boat' | 'local' | 'advised'; tests?: [number, number, number][]; secs?: number; suite?: string }) => {
+  const add = (o: { repo?: string; at: number; code?: number | null; how?: string; where?: 'boat' | 'local' | 'advised'; tests?: [number, number, number][]; codes?: number[]; secs?: number; suite?: string }) => {
     const id = `r${++n}`
-    const shards: UsageShard[] | null = o.tests ? o.tests.map(([p, f, s], i) => ({ name: `s${i}`, box: `tbx-a-b-large-${i}`, size: 'large', units: 4, memMb: 0, secs: 10, code: f ? 1 : 0, log: { bytes: 0, lines: 0, phases: [], tests: { passed: p, failed: f, skipped: s }, failing: f ? [`t${i}`] : [], sources: [] } }) as unknown as UsageShard) : null
+    const shards: UsageShard[] | null = o.tests ? o.tests.map(([p, f, s], i) => ({ name: `s${i}`, box: `tbx-a-b-large-${i}`, size: 'large', units: 4, memMb: 0, secs: 10, code: o.codes?.[i] ?? (f ? 1 : 0), log: { bytes: 0, lines: 0, phases: [], tests: { passed: p, failed: f, skipped: s }, failing: f ? [`t${i}`] : [], sources: [] } }) as unknown as UsageShard) : null
     d.startRun({ id, repo: o.repo ?? 'o/a', root: '/w', suite: o.suite ?? 'test', shape: 'whole', argsN: 0, whereRan: o.where ?? 'boat', boatWhy: null, startedAt: o.at, cpus: 4, shards })
     if (o.code !== undefined) d.endRun(id, { endedAt: o.at + (o.secs ?? 60) * 1000, exitCode: o.code, endedHow: o.how ?? 'done', cpuMin: 1, planHours: 0.1 })
     return id
@@ -65,6 +65,20 @@ test('web runs: the sort covers the whole range, not the page; no value goes las
   assert.equal(asc.runs.at(-1)!.secs, null)
   assert.equal(runsPage(d, q('sort=time&dir=desc&limit=20'), NOW).runs.at(-1)!.secs, null)
   assert.deepEqual(runsPage(d, q('sort=time&dir=desc&limit=2&offset=2'), NOW).runs.map((r) => r.secs), [70, 60])
+})
+
+test('web runs: each shard has its own exit code; the result sort puts a run with a 137 shard apart from a plain 1', () => {
+  const { d, add } = db()
+  const plain = add({ at: NOW - 1000, code: 1, tests: [[5, 1, 0]] })
+  // shard s1: SIGKILL (its tests passed so far, and it printed no failure)
+  const killed = add({ at: NOW - 2000, code: 1, tests: [[5, 0, 0], [3, 0, 0]], codes: [0, 137] })
+  const passed = add({ at: NOW - 3000, code: 0, tests: [[5, 0, 0]] })
+  const running = add({ at: NOW - 4000 })
+  const p = runsPage(d, q('sort=result&dir=asc'), NOW)
+  assert.deepEqual(p.runs.map((x) => x.id), [plain, killed, running, passed], 'failed (plain 1, then 1 with a 137 shard), running, passed')
+  assert.deepEqual(p.runs[1].shardCodes, [{ name: 's0', code: 0 }, { name: 's1', code: 137 }])
+  assert.deepEqual(p.runs[0].shardCodes, [{ name: 's0', code: 1 }])
+  assert.deepEqual(runsPage(d, q('sort=result&dir=desc'), NOW).runs.map((x) => x.id), [passed, running, killed, plain])
 })
 
 test('web runs: query defaults and errors', () => {

@@ -247,6 +247,14 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   another box. The box is **not charged**: it is not broken, its memory was full. An OOM kill on the second box too
   ends with `it may be the tests, not the boxes`. A passing shard is left as it is (the daemon log notes the kill).
   The killed worker's test file is not named: vitest's output does not say which file a worker ran.
+  **Killed with its wrapper** (issue 51): when the kill also stops the wrapper, the shard ends with exit 137
+  (SIGKILL) and the wrapper prints no end lines, so no OOM report. Seen as pairs of packed shards on a 16 GB box,
+  killed in the same second. Exit 137 with no `cib-wrap: cpu steal` line from the attempt is a **box fault**, not
+  charged: the output says `killed (SIGKILL, exit 137) together with its wrapper, so no memory report: likely out of
+  memory`. The slot is killed (`cib-wrap.sh --kill`, the attempt's own processes only), because what the wrapper
+  started may still run, and the shard runs again on another box. Exit 137 with the wrapper alive and no OOM kill is
+  named in the output only (`the shard's script was killed …`), as a test failure. To stop these kills, a repo sets
+  a shard's `memGb` to its real peak, so the broker does not pack shards that do not fit together.
 - **Incomplete installs** (issue 20, `src/tb/install-fault.ts`): one slot's checkout can hold a `node_modules` with
   files missing while the box's other slots are fine; every shard in that slot then fails within seconds with Node's
   `Error: Cannot find module …` (`MODULE_NOT_FOUND`, `ERR_MODULE_NOT_FOUND`). A **failed** shard with that error and
