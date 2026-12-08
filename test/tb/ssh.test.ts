@@ -273,6 +273,10 @@ test('quarantine never deletes or stops an ssh host; reset brings it back as idl
   assert.equal(t.runs.resetQuarantine(), 1)
   assert.equal(row(t, 'ssh-h1')!.state, 'idle')
   assert.equal(row(t, 'ssh-h1')!.infraFails, 0)
+  // a host is never held (the resume hold of #46 is Boat's): a stray hold on its row is ignored
+  t.runs.pool.d.db.updateBox('ssh-h1', { holdUntil: Date.now() + 3_600_000 })
+  assert.equal(t.runs.pool.resumeHeld('ssh-h1'), false)
+  assert.equal(t.runs.pool.evict('ssh-h1', 'test'), false)
 })
 
 test('drain: an ssh host gets no new shards and is kept; undrain brings it back', async () => {

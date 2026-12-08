@@ -310,8 +310,11 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 - **A resume that times out, or that Boat answers "not ready" (#31, #38),** is not a hard failure: Boat may still
   bring the box up. The box goes back to `stopped` and is **not resumed again for 10 min**. Reconcile (every 5 min)
   takes it as `idle` as soon as `boat list` shows it running. A timeout is counted against the box once; when the
-  box comes up, that count is taken back. A "not ready (state: updating)" answer is Boat's state and is never
-  counted.
+  box comes up, that count is taken back (also when it comes up after the 10 min). A "not ready (state: updating)"
+  answer is Boat's state and is never counted. The hold is kept in `boxes.db`, so it holds across a restart of
+  test-brokerd. A held box keeps its place under `maxBoxes`: it is not deleted to make room, as Boat may still be
+  starting it. A shard placed again through a wait for a busy box gets that wait on top of the suite's `maxSec`, as
+  a wait at the start does.
 - **One Boat event counts once (#38):** infra failures of one box within `boat.infraFailWindowSec` (machine config,
   default 30; 0 turns it off) of its last counted one count as **one**. Seen 2026-12-05 21:40 and 2026-12-06 00:17
   UTC: Boat updated the sandboxes, every packed shard on a box failed within about 3 s (`no exit status`, `upload
