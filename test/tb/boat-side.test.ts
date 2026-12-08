@@ -110,6 +110,8 @@ test('usage: a restart records every box as it is, so a box already up counts fr
   idleBoxes(t, 1)
   await t.runs.pool.reconcile()
   const again = new BoatRuns({ cfg: t.mc, stateDir: join(t.root, 'state'), boat: t.boat, log: () => {}, usage })
+  assert.deepEqual(usage.boxEventsSince(0), [], 'nothing recorded before the socket is ours (#50)')
+  again.takeOver()
   assert.deepEqual(usage.boxEventsSince(0).map((e) => e.state), again.pool.boxes().map((b) => b.state))
 })
 
@@ -505,7 +507,7 @@ test('a lost connection runs the shard once more on the same box; a second loss:
   }
 })
 
-test('boxes a dead daemon left busy or resuming are usable again after a restart', async () => {
+test('boxes a dead daemon left busy or resuming are usable again after a restart, only once the socket is ours (#50)', async () => {
   const t = setup()
   idleBoxes(t, 1)
   idleBoxes(t, 1, 'stopped')
@@ -513,7 +515,12 @@ test('boxes a dead daemon left busy or resuming are usable again after a restart
   const [x, y] = t.runs.pool.boxes()
   t.runs.pool.setState(x.name, 'busy')
   t.runs.pool.setState(y.name, 'resuming')
+  // a second daemon started by mistake while this one runs: built, it exits at listen() and never takes over
   const again = new BoatRuns({ cfg: t.mc, stateDir: join(t.root, 'state'), boat: t.boat, log: () => {} })
+  assert.deepEqual(again.pool.boxes().map((b) => b.state).sort(), ['busy', 'resuming'], 'the live daemon\'s busy boxes stay busy')
+  assert.deepEqual(t.runs.pool.boxes().map((b) => b.state).sort(), ['busy', 'resuming'])
+  // a restart: the new daemon owns the socket
+  again.takeOver()
   assert.deepEqual(again.pool.boxes().map((b) => b.state).sort(), ['idle', 'stopped'])
 })
 
@@ -569,7 +576,7 @@ test('artifacts over artifactsMaxMb are not brought back, and the log says so', 
   assert.ok(!existsSync(join(t.root, 'state', 'runs', `${a.run}.artifacts`, 'a', 'out')))
 })
 
-test('run logs and artifacts older than keepDays (14 by default) are deleted at start', async () => {
+test('run logs and artifacts older than keepDays (14 by default) are deleted at start, once the socket is ours', async () => {
   const root = tmp('tb-prune-')
   const runs = join(root, 'state', 'runs')
   mkdirSync(join(runs, 'tb-001-old.artifacts', 'a'), { recursive: true })
@@ -583,6 +590,9 @@ test('run logs and artifacts older than keepDays (14 by default) are deleted at 
   chmodSync(join(runs, 'tb-003-ro.artifacts', 'a', 'locked'), 0o555)
   utimesSync(join(runs, 'tb-003-ro.artifacts'), old, old)
   const r = new BoatRuns({ cfg: structuredClone(MACHINE_DEFAULTS), stateDir: join(root, 'state'), boat: new FakeBoat(), log: () => {} })
+  await r.idle()
+  assert.ok(existsSync(join(runs, 'tb-001-old.log')), 'nothing deleted before the socket is ours (#50)')
+  r.takeOver()
   await r.idle()
   assert.ok(!existsSync(join(runs, 'tb-003-ro.artifacts')), 'a read-only dir inside is pruned too')
   assert.ok(!existsSync(join(runs, 'tb-001-old.artifacts')))

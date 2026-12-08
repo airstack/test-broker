@@ -365,16 +365,23 @@ export class BoatRuns implements BoatSide, Runs {
       } catch (e) {
         d.log(`eta: could not read runs.db: ${(e as Error).message}`)
       }
-    this.track(this.tidy())
     this.seedActivity()
     if (this.d.usage)
       try {
         for (const p of this.d.usage.boxProbesSince(this.d.now() - 24 * 3_600_000)) this.probedAt.set(p.box, Math.max(p.t, this.probedAt.get(p.box) ?? 0))
       } catch {}
-    this.refreshSpeed()
+    // no refreshSpeed() here: it writes (slow and drain flags, deletes drained boxes). startTimers() runs it first thing
+  }
+
+  /**
+   * Once the socket is this daemon's (main.ts, after listen(); #50): a second daemon started by mistake exits at
+   * listen() and must not change the live one's boxes, files or usage. Until then the constructor only reads.
+   */
+  takeOver() {
+    this.track(this.tidy())
     // a daemon that died mid-run left its boxes busy (or mid-resume): no run of this process uses them. The next run's
     // wrapper kills whatever the old one left on a box; reconcile corrects the states against `boat list`. The ssh
-    // hosts' rows wait for startSsh(): this daemon may not own the socket yet
+    // hosts' rows wait for startSsh()
     for (const b of this.pool.boxes()) {
       if (isSshRow(b)) continue
       if (b.state === 'busy') this.pool.setState(b.name, 'idle', { reason: 'busy when test-brokerd started' })
@@ -2817,7 +2824,7 @@ export class BoatRuns implements BoatSide, Runs {
 }
 
 /** Boat on, when the `boat` CLI answers; null (Boat off) otherwise. */
-/** afterListen: call once the socket is this daemon's (the ssh hosts start then) */
+/** afterListen: call once the socket is this daemon's: box states, timers and the ssh hosts start then (#50) */
 export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: string) => void, usage: RunsDb | null = null): Promise<{ side: BoatSide; runs: Runs; stop: () => Promise<void>; afterListen: () => void } | null> {
   if (cfg.boat.maxBoxes === 0) return null
   const boat = new CliBoat(cfg.boatBin)
@@ -2834,6 +2841,12 @@ export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: s
   }
   const r = new BoatRuns({ cfg, stateDir, boat, log, usage })
   if (signedOut) r.auth.failed(signedOut)
-  const stopTimers = r.startTimers()
-  return { side: r, runs: r, stop: async () => (stopTimers(), await r.stop()), afterListen: () => void r.startSsh().catch((e) => log(`ssh hosts: ${(e as Error).message}`)) }
+  // nothing that writes (box states, timers, the ssh hosts) before the socket is ours (#50)
+  let stopTimers = () => {}
+  const afterListen = () => {
+    r.takeOver()
+    stopTimers = r.startTimers()
+    void r.startSsh().catch((e) => log(`ssh hosts: ${(e as Error).message}`))
+  }
+  return { side: r, runs: r, stop: async () => (stopTimers(), await r.stop()), afterListen }
 }
