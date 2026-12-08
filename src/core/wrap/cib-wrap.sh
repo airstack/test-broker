@@ -279,8 +279,8 @@ nofsync() {
 # the leftover directory.
 drop_clone() {
   local name="$1" d m p r
-  # a packed box: another slot may be running on that clone right now
-  if [ -n "${CIB_CPUSET:-}" ]; then
+  # a packed box (a share: CIB_UNITS, with or without CIB_CPUSET): another slot may be running on that clone now
+  if [ -n "${CIB_UNITS:-}" ] || [ -n "${CIB_CPUSET:-}" ]; then
     for p in "$HOME"/cib/[0-9]*/run.pid; do
       [ "$p" = "$pidf" ] && continue
       r=$(cat "$p" 2>/dev/null)

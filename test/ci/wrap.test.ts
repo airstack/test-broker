@@ -437,3 +437,40 @@ test("the slot's RAM scratch (/dev/shm/cib-*-<slot>) goes after the run and on -
   assert.equal(existsSync(join(shm, 'cib-me__app-3')), false)
   assert.ok(existsSync(join(shm, 'cib-me__app-13')))
 })
+
+test('a partial clone is not replaced while another slot runs on a packed box: CIB_UNITS alone (pin: false) counts as packed', () => {
+  const home = tmp()
+  const src = join(home, 'src')
+  spawnSync('git', ['init', '-q', src])
+  spawnSync('git', ['-C', src, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'a'])
+  spawnSync('git', ['-C', src, 'update-ref', 'refs/cib/seed', 'HEAD'])
+  const clone = join(home, 'cib', 'repos', 'me__app')
+  const partial = () => {
+    spawnSync('git', ['init', '-q', clone])
+    spawnSync('git', ['-C', clone, 'config', 'remote.origin.promisor', 'true'])
+  }
+  partial()
+  // slot 0 is running: its run.pid holds a live process group
+  const s0 = slot(home, 0, 'exit 0\n')
+  const busy = spawn('setsid', ['sleep', '30'], { stdio: 'ignore', detached: false })
+  writeFileSync(join(s0, 'run.pid'), String(busy.pid))
+  try {
+    const d = slot(home, 1, 'echo ran\n')
+    const seed = () => {
+      const b = join(home, `seed-${Math.random()}.bundle`)
+      spawnSync('git', ['-C', src, 'bundle', 'create', b, 'refs/cib/seed'])
+      return b
+    }
+    const env = (extra: Record<string, string>) => ({ ...process.env, HOME: home, CIB_SLOT: '1', CIB_REPO: 'me/app', CIB_BASE: '', CIB_SEED: seed(), ...extra })
+    const unpinned = spawnSync('bash', [join(d, 'cib-wrap.sh'), 'sha1'], { encoding: 'utf8', env: env({ CIB_UNITS: '2', CIB_CPUS: '4' }) })
+    assert.equal(unpinned.status, 90, unpinned.stdout + unpinned.stderr)
+    assert.match(unpinned.stdout, /must be replaced, but .*cib\/0 is running on it/)
+    assert.ok(existsSync(join(clone, '.git')), 'the clone slot 0 uses is still there')
+    // not packed (no share): one shard per box, so the clone is replaced
+    const alone = spawnSync('bash', [join(d, 'cib-wrap.sh'), 'sha1'], { encoding: 'utf8', env: env({}) })
+    assert.equal(alone.status, 0, alone.stdout + alone.stderr)
+    assert.match(alone.stdout, /replacing the partial clone/)
+  } finally {
+    busy.kill('SIGKILL')
+  }
+})

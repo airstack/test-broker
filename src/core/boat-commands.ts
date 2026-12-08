@@ -47,8 +47,7 @@ export function seedProbeCommand(repo: string, base: string): string {
   ].join('\n')
 }
 
-/** A slot's share of a packed box (test-broker, boat.packing). */
-/** cpuset '': not pinned (every CPU of the box) */
+/** A slot's share of a packed box (test-broker, boat.packing, ssh hosts); cpuset '': not pinned (every CPU of the box). */
 export type SlotShare = { units: number; cpus: number; cpuset: string; memMb: number }
 
 /** Kill a slot's run; `fence`: that attempt id never runs on the slot, even if its exec lands later. */
