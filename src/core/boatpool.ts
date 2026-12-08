@@ -113,6 +113,9 @@ export type PoolDeps = {
   onState?: (box: BoxRow) => void
   /** why no box is charged now (Boat signed out on this host: every call fails, none is the box's), or null */
   noCharge?: () => string | null
+  /** always-on boxes that are not Boat's (test-broker's ssh hosts, #42): placed, charged, quarantined and reset like
+   *  any box, but never started, stopped, deleted, counted toward maxBoxes, or matched against `boat list` */
+  fixed?: (b: BoxRow) => boolean
 }
 
 export class BoatPool {
@@ -178,18 +181,26 @@ export class BoatPool {
   boxes(): BoxRow[] {
     return this.d.db.boxes()
   }
+  /** a box that is not Boat's (PoolDeps.fixed) */
+  isFixed(b: BoxRow): boolean {
+    return !!this.d.fixed?.(b)
+  }
+  /** the Boat boxes only */
+  private boatBoxes(): BoxRow[] {
+    return this.boxes().filter((b) => !this.isFixed(b))
+  }
   /** The boxes `maxBoxes` counts: every box but a quarantined one. A quarantined box is stopped and out of use, so a
    *  new box takes its place (the pool keeps up to maxBoxes usable boxes). */
   liveCount(): number {
-    return this.boxes().filter((b) => b.state !== 'quarantined').length
+    return this.boatBoxes().filter((b) => b.state !== 'quarantined').length
   }
   /** Before `adding` new boxes: keep all boxes, quarantined ones too, under 2 × maxBoxes, by deleting the oldest
    *  quarantined ones. So a run of bad boxes cannot grow the pool without end. */
   trimQuarantined(adding = 1) {
-    const q = this.boxes()
+    const q = this.boatBoxes()
       .filter((b) => b.state === 'quarantined')
       .sort((x, y) => x.since - y.since)
-    while (q.length && this.boxes().length + adding > 2 * this.maxBoxes) this.deleteBox(q.shift()!, `make room: over ${2 * this.maxBoxes} boxes with the quarantined ones`)
+    while (q.length && this.boatBoxes().length + adding > 2 * this.maxBoxes) this.deleteBox(q.shift()!, `make room: over ${2 * this.maxBoxes} boxes with the quarantined ones`)
   }
   /** a stopped box that is not resumed now: its last resume timed out, or Boat said it was not ready (RESUME_HOLD_MS) */
   resumeHeld(name: string): boolean {
@@ -379,13 +390,14 @@ export class BoatPool {
   /** Delete a free (idle or stopped) box to make room for another environment or size. */
   evict(name: string, why: string): boolean {
     const b = this.boxes().find((x) => x.name === name)
-    if (!b || (b.state !== 'idle' && b.state !== 'stopped')) return false
+    if (!b || this.isFixed(b) || (b.state !== 'idle' && b.state !== 'stopped')) return false
     this.deleteBox(b, why)
     this.limitsFresh = false
     return true
   }
 
   private deleteBox(b: BoxRow, why: string) {
+    if (this.isFixed(b)) return void this.d.log(`box ${b.name}: not deleted (${why}): it is not a Boat box`)
     this.gone(b.name)
     this.d.db.deleteBox(b.name)
     this.d.log(`box ${b.name}: deleted (${why})`)
@@ -518,7 +530,9 @@ export class BoatPool {
   /** One attributed infra failure; infraFailLimit in a row → quarantined. Failures of a box within infraFailWindowSec of
    *  its last counted one count as one (#38). True when it was counted. */
   charge(name: string, why: string): boolean {
-    const off = this.d.noCharge?.()
+    // a box that is not Boat's is charged while Boat is signed out too
+    const b = this.d.db.box(name)
+    const off = b && this.isFixed(b) ? null : this.d.noCharge?.()
     if (off) {
       this.d.log(`box ${name}: not charged (${off.slice(0, 80)}): ${why.slice(0, 200)}`)
       return false
@@ -570,7 +584,7 @@ export class BoatPool {
     const b = this.d.db.box(name)
     if (!b) return
     this.setState(name, 'quarantined', { reason: why })
-    if (b.boatId && b.state !== 'stopped') {
+    if (b.boatId && b.state !== 'stopped' && !this.isFixed(b)) {
       const id = b.boatId
       this.d.track(this.d.boat.stop(id).catch((e) => this.d.log(`box ${name}: stop failed: ${(e as Error).message}`)))
     }
@@ -581,7 +595,8 @@ export class BoatPool {
     let n = 0
     for (const b of this.boxes()) {
       if (b.state === 'quarantined') {
-        this.setState(b.name, 'stopped', { infraFails: 0, reason: null })
+        // an always-on box is up: back as idle
+        this.setState(b.name, this.isFixed(b) ? 'idle' : 'stopped', { infraFails: 0, reason: null })
         n++
       } else if (b.infraFails) this.d.db.updateBox(b.name, { infraFails: 0 })
       this.lastCounted.delete(b.name)
@@ -600,7 +615,7 @@ export class BoatPool {
     const now = this.d.now()
     const byName = new Map(list.map((b) => [b.name, b]))
     const byId = new Map(list.map((b) => [b.id, b]))
-    for (const row of this.boxes()) {
+    for (const row of this.boatBoxes()) {
       if (before.get(row.name) !== `${row.state}@${row.since}`) continue
       const b = (row.boatId ? byId.get(row.boatId) : undefined) ?? byName.get(row.name)
       if (TRANSITIONAL.includes(row.state)) {
@@ -682,7 +697,7 @@ export class BoatPool {
     const warm = inWarmHours(this.d.cfg.pool.warmHours, now)
     const stops: Promise<void>[] = []
     const limit = (b: BoxRow) => idle?.(b) ?? { sec: this.d.cfg.pool.idleStopSec, reason: 'idle' }
-    for (const b of this.boxes().filter((x) => x.state === 'idle' && now - x.lastUsed > limit(x).sec * 1000)) {
+    for (const b of this.boatBoxes().filter((x) => x.state === 'idle' && now - x.lastUsed > limit(x).sec * 1000)) {
       const running = this.boxes().filter((x) => x.env === b.env && x.size === b.size && (x.state === 'idle' || x.state === 'busy'))
       if (warm && running.length === 1) {
         rep.kept.push(b.name)
@@ -698,11 +713,11 @@ export class BoatPool {
       )
     }
     await Promise.all(stops)
-    for (const b of this.boxes().filter((x) => x.state === 'stopped' && now - x.since > this.d.cfg.pool.deleteAfterDays * 86400_000)) {
+    for (const b of this.boatBoxes().filter((x) => x.state === 'stopped' && now - x.since > this.d.cfg.pool.deleteAfterDays * 86400_000)) {
       this.deleteBox(b, `stopped for ${this.d.cfg.pool.deleteAfterDays} days`)
       rep.deleted.push(b.name)
     }
-    for (const b of this.boxes().filter((x) => x.state === 'quarantined' && now - x.since > this.d.cfg.pool.deleteAfterDays * 86400_000)) {
+    for (const b of this.boatBoxes().filter((x) => x.state === 'quarantined' && now - x.since > this.d.cfg.pool.deleteAfterDays * 86400_000)) {
       this.deleteBox(b, `quarantined for ${this.d.cfg.pool.deleteAfterDays} days`)
       rep.deleted.push(b.name)
     }
