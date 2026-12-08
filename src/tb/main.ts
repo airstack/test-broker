@@ -34,6 +34,8 @@ async function main() {
     } catch (e) {
       serverLog(`usage: closing open runs: ${(e as Error).message}`)
     }
+  // the ssh hosts only now: a second daemon started by mistake exits at listen() before it touches them (#42)
+  boat?.afterListen()
   serverLog(`test-brokerd listening on ${sock} (budget ${cfg.budgetFactor} × nproc; boat ${boat ? 'on' : 'off'})`)
   const stop = async (sig: string) => {
     serverLog(`${sig}: stopping`)

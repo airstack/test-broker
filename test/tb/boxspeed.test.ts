@@ -102,3 +102,11 @@ test('config: boat.speed and a suite\'s avoidSlow are checked', () => {
   assert.equal(parseRepoConfig({ boat: { remoteScript: 'r.sh' }, suites: { e2e: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', args: [] }] } } } }, '/w').suites.e2e.boat!.avoidSlow, false)
   assert.throws(() => parseRepoConfig(doc('yes'), '/w'), RepoConfigError)
 })
+
+test('ssh hosts (#42): a fast host does not make Boat boxes look slow; the host is scored against Boat boxes only', () => {
+  // three Boat boxes at 100 s, an ssh host at 50 s on the same shard
+  const runs = history(80, ['a', 'b', 'c', 'h'], { h: 0.5 }).map((r) => (r.shards![0].box === 'h' ? { ...r, whereRan: 'ssh' as const, shards: [{ ...r.shards![0], box: 'ssh-h', kind: 'ssh' as const, host: 'h' }] } : r))
+  const s = boxScores(runs, NOW, cfg())
+  for (const b of ['a', 'b', 'c']) assert.ok(Math.abs(s.get(b)!.score - 1) <= 0.05, `${b}: ${s.get(b)!.score}`)
+  assert.ok(Math.abs(s.get('ssh-h')!.score - 0.5) <= 0.05, `ssh-h: ${s.get('ssh-h')!.score}`)
+})

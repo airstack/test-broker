@@ -40,7 +40,7 @@ exit 0
 
 type Shard = { name: string; units?: number; memGb?: number; size?: string; args: string[] }
 
-function setup(o: { shards?: Shard[]; hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'; cfg?: (c: MachineConfig) => void; repo?: Record<string, unknown>; suite?: Record<string, unknown>; extraRepos?: unknown[]; extraUrl?: (r: string) => string; artifacts?: string[]; usage?: RunsDb } = {}) {
+async function setup(o: { start?: boolean; shards?: Shard[]; hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'; cfg?: (c: MachineConfig) => void; repo?: Record<string, unknown>; suite?: Record<string, unknown>; extraRepos?: unknown[]; extraUrl?: (r: string) => string; artifacts?: string[]; usage?: RunsDb } = {}) {
   const root = tmp('tb-ssh-')
   const { work } = makeOrigin(join(root, 'origins'), 'me/app')
   mkdirSync(join(work, '.test-broker'))
@@ -82,15 +82,16 @@ function setup(o: { shards?: Shard[]; hosts?: SshHostConfig[]; mode?: 'off' | 't
     const out = ev.filter((e) => e.t === 'log').map((e) => (e.t === 'log' ? e.data : '')).join('')
     return { id: a.run, code: done.t === 'done' ? done.code : -1, receipt: done.t === 'done' ? done.receipt : '', out, ev }
   }
+  if (o.start !== false) await runs.startSsh()
   return { root, work, cfg, ssh, boat, runs, ask, run, logs, mc }
 }
 
-const row = (t: ReturnType<typeof setup>, name: string) => t.runs.pool.boxes().find((b) => b.name === name)
+const row = (t: Awaited<ReturnType<typeof setup>>, name: string) => t.runs.pool.boxes().find((b) => b.name === name)
 
 test('ssh is off by default: no host rows, no ssh call, the run goes to Boat as before', async () => {
   assert.equal(MACHINE_DEFAULTS.ssh.mode, 'off')
   assert.deepEqual(parseMachineConfig({}).ssh.hosts, [])
-  const t = setup({ mode: 'off' })
+  const t = await setup({ mode: 'off' })
   assert.deepEqual(t.runs.pool.boxes(), [])
   const r = await t.run()
   assert.equal(r.code, 0, r.out + r.receipt)
@@ -101,11 +102,12 @@ test('ssh is off by default: no host rows, no ssh call, the run goes to Boat as 
 })
 
 test('a host row from an earlier config goes when ssh.mode is off (never a Boat call for it)', async () => {
-  const t = setup()
+  const t = await setup()
   assert.ok(row(t, 'ssh-h1'))
   const mc = structuredClone(t.mc)
   mc.ssh.mode = 'off'
   const again = new BoatRuns({ cfg: mc, stateDir: join(t.root, 'state'), boat: t.boat, log: () => {}, isPrivate: async () => true })
+  await again.startSsh()
   assert.equal(again.pool.boxes().length, 0)
   assert.ok(!t.boat.calls.some((c) => /ssh/.test(c)), t.boat.calls.join(','))
 })
@@ -113,7 +115,7 @@ test('a host row from an earlier config goes when ssh.mode is off (never a Boat 
 test('a full run on an ssh slot: slot prep, the seed and snapshot bundles, an extra repo bundle, no GitHub; usage and status say ssh', async () => {
   const gw = makeOrigin(join(tmp('tb-gw-'), 'o'), 'org/gw')
   const usage = new RunsDb(':memory:')
-  const t = setup({ usage, extraRepos: [{ name: 'gw', repo: 'org/gw', ref: gw.sha }], extraUrl: () => gw.bare, shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'g', units: 1, args: ['github'] }], hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }] })
+  const t = await setup({ usage, extraRepos: [{ name: 'gw', repo: 'org/gw', ref: gw.sha }], extraUrl: () => gw.bare, shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'g', units: 1, args: ['github'] }], hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }] })
   // uncommitted changes: the run's code goes as a snapshot bundle
   writeFileSync(join(t.work, 'f.txt'), 'changed\n')
   const r = await t.run()
@@ -159,7 +161,7 @@ test('a full run on an ssh slot: slot prep, the seed and snapshot bundles, an ex
 })
 
 test('a failed shard on an ssh host brings its artifacts back over scp', async () => {
-  const t = setup({ artifacts: ['out'], shards: [{ name: 'a', units: 1, args: ['fail'] }] })
+  const t = await setup({ artifacts: ['out'], shards: [{ name: 'a', units: 1, args: ['fail'] }] })
   const r = await t.run()
   assert.equal(r.code, 1, r.out + r.receipt)
   const f = join(t.root, 'state', 'runs', `${r.id}.artifacts`, 'a', 'out', 'dev.log')
@@ -168,32 +170,32 @@ test('a failed shard on an ssh host brings its artifacts back over scp', async (
 
 test('placement: ssh slots first by units, RAM and slots; what does not fit goes to Boat', async () => {
   // 4 CPUs (2 units), 8 GB, one slot (packing off): one shard there, one on Boat
-  let t = setup({ shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
+  let t = await setup({ shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
   let r = await t.run()
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.equal((r.out.match(/on=h1/g) ?? []).length, 1)
   assert.equal((r.out.match(/on=boat/g) ?? []).length, 1)
   // two slots: both on the host
-  t = setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }], shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
+  t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }], shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
   r = await t.run()
   assert.equal((r.out.match(/on=h1/g) ?? []).length, 2, r.out)
   // two slots, but RAM for one shard of 5 GB only
-  t = setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }], shards: [{ name: 'a', units: 1, memGb: 5, args: ['ok'] }, { name: 'b', units: 1, memGb: 5, args: ['ok'] }] })
+  t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }], shards: [{ name: 'a', units: 1, memGb: 5, args: ['ok'] }, { name: 'b', units: 1, memGb: 5, args: ['ok'] }] })
   r = await t.run()
   assert.equal((r.out.match(/on=h1/g) ?? []).length, 1, r.out)
   assert.equal((r.out.match(/on=boat/g) ?? []).length, 1, r.out)
   // with boat.packing on, a host takes as many shards as fit (slots default to its units)
-  t = setup({ cfg: (c) => { c.boat.packing = true }, shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
+  t = await setup({ cfg: (c) => { c.boat.packing = true }, shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
   r = await t.run()
   assert.equal((r.out.match(/on=h1/g) ?? []).length, 2, r.out)
   // a shard bigger than every host goes to Boat
-  t = setup({ shards: [{ name: 'a', units: 4, args: ['ok'] }] })
+  t = await setup({ shards: [{ name: 'a', units: 4, args: ['ok'] }] })
   r = await t.run()
   assert.match(r.out, /on=boat/)
 })
 
 test('trial: only a share of the runs uses the hosts; the rest run on Boat', async () => {
-  const t = setup({ mode: 'trial', cfg: (c) => { c.ssh.trialShare = 0.5 } })
+  const t = await setup({ mode: 'trial', cfg: (c) => { c.ssh.trialShare = 0.5 } })
   const where: string[] = []
   for (let i = 0; i < 4; i++) {
     const r = await t.run()
@@ -205,18 +207,18 @@ test('trial: only a share of the runs uses the hosts; the rest run on Boat', asy
 })
 
 test('opt out: a repo with boat.ssh false, or a suite with ssh false, runs on Boat only', async () => {
-  let t = setup({ repo: { ssh: false } })
+  let t = await setup({ repo: { ssh: false } })
   let r = await t.run()
   assert.match(r.out, /on=boat/)
-  assert.deepEqual(t.ssh.calls(), [])
-  t = setup({ suite: { ssh: false } })
+  assert.ok(!t.ssh.calls().some((c) => c.at(-1)!.includes('free_gb')), 'only the cleanup at start went to the host')
+  t = await setup({ suite: { ssh: false } })
   r = await t.run()
   assert.match(r.out, /on=boat/)
-  assert.deepEqual(t.ssh.calls(), [])
+  assert.ok(!t.ssh.calls().some((c) => c.at(-1)!.includes('free_gb')), 'only the cleanup at start went to the host')
 })
 
 test('a lost connection (ssh exit 255) is a host fault: charged, and the shard runs again on Boat', async () => {
-  const t = setup({ shards: [{ name: 'a', units: 1, args: ['lose'] }] })
+  const t = await setup({ shards: [{ name: 'a', units: 1, args: ['lose'] }] })
   const r = await t.run()
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.match(r.out, /connection to ssh host h1 lost \(ssh exit 255\)/)
@@ -228,7 +230,7 @@ test('a lost connection (ssh exit 255) is a host fault: charged, and the shard r
 })
 
 test('a host that is down: the shard is placed again (another host first, then Boat); the run is not failed', async () => {
-  const t = setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }], shards: [{ name: 'a', units: 1, args: ['ok'] }] })
+  const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }], shards: [{ name: 'a', units: 1, args: ['ok'] }] })
   // one host down: the shard goes to the other host
   t.ssh.down('h1')
   let r = await t.run()
@@ -245,7 +247,7 @@ test('a host that is down: the shard is placed again (another host first, then B
 })
 
 test('a host with too little free disk takes no shard (ssh.minFreeGb)', async () => {
-  const t = setup({ cfg: (c) => { c.ssh.minFreeGb = 1_000_000 } })
+  const t = await setup({ cfg: (c) => { c.ssh.minFreeGb = 1_000_000 } })
   const r = await t.run()
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.match(r.out, /on=boat/)
@@ -253,7 +255,7 @@ test('a host with too little free disk takes no shard (ssh.minFreeGb)', async ()
 })
 
 test('quarantine never deletes or stops an ssh host; reset brings it back as idle', async () => {
-  const t = setup({ cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  const t = await setup({ cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
   for (let i = 0; i < 3; i++) t.runs.pool.charge('ssh-h1', 'test')
   assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
   // the sweep (even days later) and reconcile leave it alone; maxBoxes does not count it
@@ -274,7 +276,7 @@ test('quarantine never deletes or stops an ssh host; reset brings it back as idl
 })
 
 test('drain: an ssh host gets no new shards and is kept; undrain brings it back', async () => {
-  const t = setup()
+  const t = await setup()
   const d = t.runs.drainBox('h1', 'testing')
   assert.ok(!('error' in d) && d.kept && !d.deleted, JSON.stringify(d))
   assert.ok(row(t, 'ssh-h1'))
@@ -289,25 +291,25 @@ test('drain: an ssh host gets no new shards and is kept; undrain brings it back'
 
 test('probe: an idle ssh host is probed over ssh and scored against the Boat size with as many CPUs', async () => {
   const usage = new RunsDb(':memory:')
-  const t = setup({ usage })
+  const t = await setup({ usage })
   const p = await t.runs.probeBox('h1')
   assert.ok(!('error' in p), JSON.stringify(p))
   assert.ok(!p.aborted && p.result && p.result.cpu1 != null, JSON.stringify(p))
   assert.deepEqual(p.faults, [])
   const [row0] = usage.boxProbesSince(0)
   assert.equal(row0.box, 'ssh-h1')
-  // 4 CPUs: a default box's peers
-  assert.equal(row0.size, 'default')
+  // 4 CPUs: scored against default boxes, never one of their peers
+  assert.equal(row0.size, 'ssh:default')
   assert.ok(t.ssh.calls().some((c) => c.at(-1)!.includes('probe.cpu1')))
 })
 
 test('Boat signed out: a run whose shards all fit on ssh hosts still runs; one that needs Boat gets the reason', async () => {
-  let t = setup()
+  let t = await setup()
   t.boat.signedOut = true
   const r = await t.run()
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.match(r.out, /on=h1/)
-  t = setup({ shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
+  t = await setup({ shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
   t.boat.signedOut = true
   const a = await t.ask()
   assert.ok('why' in a && /signed out/.test(a.why), JSON.stringify(a))
@@ -316,7 +318,7 @@ test('Boat signed out: a run whose shards all fit on ssh hosts still runs; one t
 })
 
 test('peek with ssh.mode on: the shards that fit show as ssh', async () => {
-  const t = setup()
+  const t = await setup()
   const p = await t.runs.peek({ repo: 'me/app', cfg: t.cfg, suite: t.cfg.suites.all, args: [] })
   assert.ok(!('why' in p), JSON.stringify(p))
   assert.deepEqual(p.shards.map((s) => [s.name, s.how, s.box]), [['a', 'ssh', 'ssh-h1']])
@@ -340,7 +342,7 @@ test('machine config: ssh hosts are checked (names, an ssh host never starting w
 })
 
 test('two runs at once share a host by slots: each gets its own slot dir and CPUs', async () => {
-  const t = setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }] })
+  const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }] })
   const [r1, r2] = await Promise.all([t.run(), t.run()])
   assert.equal(r1.code, 0, r1.out)
   assert.equal(r2.code, 0, r2.out)
@@ -351,4 +353,59 @@ test('two runs at once share a host by slots: each gets its own slot dir and CPU
   await t.runs.sshCleanup()
   assert.ok(t.ssh.calls().some((c) => c.at(-1)!.includes('cib/[0-9]*') && c.at(-1)!.includes('--kill')))
   assert.ok(!t.logs.some((l) => /cleanup at start failed/.test(l)), t.logs.join('\n'))
+})
+
+test('a daemon that does not own the socket yet never touches the hosts: no ssh call, no row synced, removed or set idle', async () => {
+  const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }] })
+  // the live daemon has a shard on h1
+  t.runs.pool.setState('ssh-h1', 'busy')
+  const before = t.ssh.calls().length
+  // a second daemon (started by mistake) with ssh off, and one with another host: built, never started
+  for (const mode of ['off', 'on'] as const) {
+    const mc = structuredClone(t.mc)
+    mc.ssh.mode = mode
+    if (mode === 'on') mc.ssh.hosts = [{ name: 'h2', host: 'h2', cpus: 4, memGb: 8 }]
+    new BoatRuns({ cfg: mc, stateDir: join(t.root, 'state'), boat: t.boat, log: () => {}, isPrivate: async () => true })
+  }
+  assert.equal(t.ssh.calls().length, before, 'no ssh call')
+  assert.deepEqual(t.runs.pool.boxes().map((b) => [b.name, b.state]), [['ssh-h1', 'busy']])
+})
+
+test('a host takes no shard (and no peek shows it) until its cleanup at start is done; a failed cleanup is tried again', async () => {
+  let t = await setup({ start: false })
+  // the cleanup is under way: not done yet
+  const started = t.runs.startSsh()
+  const p = await t.runs.peek({ repo: 'me/app', cfg: t.cfg, suite: t.cfg.suites.all, args: [] })
+  assert.ok('why' in p || p.shards.every((s) => s.how !== 'ssh'), JSON.stringify(p))
+  let r = await t.run()
+  assert.match(r.out, /on=boat/)
+  await started
+  r = await t.run()
+  assert.match(r.out, /on=h1/)
+  // a host down at start stays out of use; the sweep's next cleanup brings it in
+  t = await setup({ start: false })
+  t.ssh.down('h1')
+  await t.runs.startSsh()
+  assert.match(t.logs.join('\n'), /cleanup at start failed/)
+  r = await t.run()
+  assert.match(r.out, /on=boat/)
+  t.ssh.down('h1', false)
+  await t.runs.sshCleanup()
+  r = await t.run()
+  assert.match(r.out, /on=h1/)
+})
+
+test('a slot prep with no free_gb line (df failed) takes no shard there', async () => {
+  const t = await setup()
+  writeFileSync(join(t.ssh.root, 'hostbin', 'df'), '#!/usr/bin/env bash\nexit 1\n')
+  chmodSync(join(t.ssh.root, 'hostbin', 'df'), 0o755)
+  const r = await t.run()
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.out, /on=boat/)
+  assert.match(r.receipt, /no free_gb line/)
+})
+
+test('passEnv: GITHUB_TOKEN and GH_TOKEN may not be passed', () => {
+  for (const n of ['GITHUB_TOKEN', 'GH_TOKEN'])
+    assert.throws(() => parseRepoConfig({ boat: { remoteScript: 'r.sh', passEnv: [n] }, suites: { a: { local: { cpus: 1 } } } }, '/x'), new RegExp(`${n} may not be passed`))
 })

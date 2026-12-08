@@ -48,8 +48,12 @@ export function spawnRun(bin: string, args: string[], o: { stdin?: string; onDat
   })
 }
 
-/** every ssh call: never a prompt; a dead connection is found within about 45 s */
-export const SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15']
+/** every ssh call: never a prompt; a dead connection is found within about 45 s; only a known host key (never one
+ *  accepted on first sight, whatever ~/.ssh/config says); no agent, X11 or port forwarding; no local command */
+export const SSH_OPTS = [
+  '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15',
+  '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no',
+]
 
 /** ssh's own exit code for a connection that failed or was lost (a remote command can exit 255 too) */
 export const SSH_LOST = 255

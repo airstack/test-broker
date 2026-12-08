@@ -47,8 +47,8 @@ test('ssh comes before boat: the shard runs on the host slot with the real wrapp
   assert.equal(readFileSync(join(dir, 'artifacts', 'one', 'out', 'a.txt'), 'utf8'), 'art\n')
   assert.deepEqual(h.d.c.db.slots(), [])
   const run = f.calls().find((c) => c[0] === 'ssh' && c.some((x) => x.includes('cib-wrap.sh" ')))!
-  assert.deepEqual(run.slice(1, 6), ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', 'vps1'])
-  assert.match(run[6], /CIB_TOKEN_LINE=0/)
+  assert.deepEqual(run.slice(1, 16), ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ClearAllForwardings=yes', '-o', 'PermitLocalCommand=no', 'vps1'])
+  assert.match(run[16], /CIB_TOKEN_LINE=0/)
   assert.ok(f.calls().some((c) => c[0] === 'scp' && c.at(-1) === 'vps1:cib/0/remote.sh'))
   assert.equal(existsSync(join(f.home('vps1'), 'cib', '0', 'run.pid')), false)
 })

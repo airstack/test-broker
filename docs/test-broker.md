@@ -395,7 +395,7 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
   "ssh": {
     "mode": "trial",
     "trialShare": 0.2,
-    "hosts": [{ "name": "godlike", "host": "godlike-ny", "user": "tb", "cpus": 8, "memGb": 14, "slots": 2 }]
+    "hosts": [{ "name": "godlike", "host": "godlike-ny", "user": "tb", "cpus": 8, "memGb": 14, "slots": 1 }]
   }
 }
 ```
@@ -420,8 +420,8 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
 - **Placement.** At an ask, the run's shards go to the hosts first: biggest first, each to the host where it leaves
   the fewest units spare (a host that is not slow first). A host takes a shard while it has the shard's units in a
   row, its RAM (`memGb`), and a free slot. The shards that do not fit go to Boat as before (packing, waits, starts).
-  8 CPUs / 14 GB takes 2 shards of `units: 2, memGb: 5`, or one e2e shard of `memGb` 11. A shard bigger than every
-  host goes to Boat.
+  With `slots: 2`, 8 CPUs / 14 GB takes 2 shards of `units: 2, memGb: 5` (but see the RAM note in host setup), or one
+  e2e shard of `memGb` 11. A shard bigger than every host goes to Boat.
 - **Slots.** Each shard on a host gets its own slot dir (`~/cib/<slot>`, slot = its first unit), its own CPUs
   (`taskset`, `CIB_CPUSET`) and `CIB_SLOT`, `CIB_UNITS`, `CIB_CPUS`, `CIB_MEM_MB`, as with `boat.packing`, also when
   the host runs one shard at a time. More than one slot needs a remote script that keeps its slots apart (ports,
@@ -430,9 +430,19 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
 - **Code.** The same path as Boat: the seed bundle (the base, or the part the host's clone lacks), the run's snapshot
   bundle, and each extra repo's bundle (`boat.extraRepos`). A host needs **no GitHub login**, and test-broker never
   clones from GitHub there. A remote script that fetches from `origin` fails on a host as it fails on a Boat box.
+- **Start.** The daemon touches the hosts only after it owns its socket: a second test-brokerd started by mistake
+  exits at `listen()` before it can kill the live daemon's shards or change its host rows. Then it brings the rows in
+  line with the config (a row left busy by the last daemon is idle again), and kills what is left in every slot of
+  every host (`cib-wrap.sh --kill` per `~/cib/<slot>`: the last daemon's shards run in their own sessions and outlive
+  it). A host takes no shard, and `ask` does not show it, until its cleanup is done. A host that does not answer then
+  stays out of use; the sweep tries its cleanup again every minute.
+- **One login, one broker.** A host ignores the Boat pools' bounds: every repo of this daemon shares the host's login
+  and its `~/cib/repos` clones. Never share a host login with a ci-brokerd (or a second test-brokerd): each kills and
+  cleans the other's slots.
 - **Clean state.** A host is not fresh like a new Boat box. Before each shard, test-broker runs a slot prep over ssh:
   it makes the slot dir, kills what an earlier run left in the slot's process group (`cib-wrap.sh --kill`), removes
-  the slot's old bundles and artifacts tarball, and reads the free disk. The clones (`~/cib/repos`), the slot
+  the slot's old bundles and artifacts tarball, and reads the free disk (no `free_gb` line, or too little: no shard
+  there). The clones (`~/cib/repos`), the slot
   checkouts and the package caches stay: warm on purpose. The wrapper kills the slot's group again when the script
   ends. Containers a suite starts are the remote script's to remove (test-broker does not touch Docker).
 - **Faults.** A lost connection (ssh exits 255, or no exit status) is a **host fault**: the host is charged, the
@@ -447,8 +457,13 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
 - **Drains.** `test-broker box drain ssh-<name>` (or `<name>`): no new shards; the host is kept (never deleted) until
   `test-broker box undrain`. A retire for speed drains it the same way.
 - **Probes and speed.** An idle host is probed over ssh like an idle Boat box (after `probeIdleSec`, then every
-  `probeEveryMin`). Its probe score is against the Boat boxes with as many CPUs (8 CPUs: `large`). Its run score
-  compares its shard times with the same shards on Boat boxes. `test-broker boxes` shows both.
+  `probeEveryMin`). Its probe score is against the Boat boxes with as many CPUs (8 CPUs: `large`; runs.db stores the
+  probe's size as `ssh:large`). Its run score compares its shard times with the same shards on Boat boxes. Peers are
+  Boat boxes only: a host's times never move a Boat box's run or probe score, and never enter the queue's time
+  estimates (waits, start costs). `test-broker boxes` shows both scores.
+- **ssh options.** Every call uses `BatchMode=yes`, `StrictHostKeyChecking=yes` (only a host key already in
+  `known_hosts`), `ForwardAgent=no`, `ForwardX11=no`, `ClearAllForwardings=yes` and `PermitLocalCommand=no`, whatever
+  `~/.ssh/config` says. ci-broker's ssh runner uses the same options.
 - **Boat down.** When Boat is signed out or paused, a run whose shards all fit on hosts still runs there. One that
   needs Boat gets the Boat reason, as before.
 - **Records.** runs.db: a run with every shard on hosts has `where` `ssh` (else `boat`); each such shard has
@@ -471,22 +486,41 @@ On the VPS, as root, once:
    `/etc/ssh/sshd_config` set `PasswordAuthentication no`, `PermitRootLogin no` (or `prohibit-password`),
    `AllowUsers tb` (plus your admin user), and firewall port 22 to `tailscale0` (`ufw allow in on tailscale0 to any
    port 22`, `ufw deny 22`). Restart sshd.
-4. Install Node 24 system-wide (NodeSource apt, so it is on the PATH of `bash -lc`), `git`, `taskset` (util-linux),
-   and what the repos' remote scripts need that they do not install themselves. No GitHub token or login on the host.
-   Docker only if a suite needs it (then `usermod -aG docker tb`, and the remote script removes its containers).
-5. Disk: the clones, slot checkouts and caches live in `/home/tb/cib`. Give it 50 GB or more; below `minFreeGb` the
+4. Install Node 24 system-wide (NodeSource apt, so it is on the PATH of `bash -lc`), pnpm (`corepack enable`, or
+   `npm i -g pnpm`), `git`, `curl` and `taskset` (util-linux). No GitHub token or login on the host (`boat.passEnv`
+   refuses `GITHUB_TOKEN` and `GH_TOKEN`). Docker only if a suite needs it (then `usermod -aG docker tb`, and the
+   remote script removes its containers).
+5. What the repos' remote scripts install themselves. airship's `.test-broker/remote.sh`:
+   - installs `just` with `curl` from `https://just.systems` into `~/.local/bin` (the host needs that https access,
+     and `~/.local/bin` on the PATH of a login shell: Ubuntu's `~/.profile` adds it);
+   - runs `sudo apt-get update` and `sudo apt-get install` (e2e: `expect`, `ansifilter`, Playwright's browser libraries
+     through `playwright install --with-deps`);
+   - runs `sudo mount -t tmpfs -o size=6g,… tmpfs .wrangler` in each slot's checkout (else a warning, and disk);
+   - and the wrapper may `sudo -n umount` such mounts when it replaces a clone.
+   Either install those packages beforehand (`just`, `expect`, `ansifilter`, and once, as root,
+   `npx playwright install-deps chromium`) so the script finds them and never calls `apt-get`, or give `tb` a narrow
+   sudoers rule (`/etc/sudoers.d/tb`), for example:
+   ```
+   tb ALL=(root) NOPASSWD: /usr/bin/apt-get update *, /usr/bin/apt-get install *, /usr/bin/mount -t tmpfs *, /usr/bin/umount *
+   ```
+   Never a general `NOPASSWD: ALL`: a test run must not be root on the host.
+6. Disk: the clones, slot checkouts and caches live in `/home/tb/cib`. Give it 50 GB or more; below `minFreeGb` the
    host takes no shard.
+7. RAM: tmpfs counts as RAM. airship puts each slot's `.wrangler` on a tmpfs of up to 6 GB, and its `TMPDIR` on
+   `/dev/shm`. Two slots of a 5 GB shard plus a full 6 GB tmpfs each need about 22 GB: more than a 16 GB host. Start the
+   trial with `slots: 1`, or make the script's tmpfs smaller on the host, and set `memGb` from the measured peak (the
+   `resources:` line of each shard).
 
 On the dev box:
 
-6. Add an alias in `~/.ssh/config` (`Host godlike-ny`, `HostName <tailscale name>`, `User tb`).
-7. Connect once by hand (`ssh godlike-ny true`) to accept the host key. test-broker uses `BatchMode=yes`: an unknown
-   host key fails, it never prompts.
-8. Check it as test-brokerd will: `ssh -o BatchMode=yes godlike-ny 'bash -lc "node -v; git --version; nproc; df -h ~"'`.
+8. Add an alias in `~/.ssh/config` (`Host godlike-ny`, `HostName <tailscale name>`, `User tb`).
+9. Connect once by hand (`ssh godlike-ny true`) to accept the host key. test-broker uses `BatchMode=yes` and
+   `StrictHostKeyChecking=yes`: an unknown or changed host key fails, it never prompts or accepts.
+10. Check it as test-brokerd will: `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes godlike-ny 'bash -lc "node -v; git --version; nproc; df -h ~"'`.
 
 ### Rollout
 
-1. Add the host with `mode: "trial"` (`trialShare` 0.2) and restart test-brokerd. The log says `box ssh-godlike: ssh
+1. Add the host with `mode: "trial"` (`trialShare` 0.2, `slots: 1`) and restart test-brokerd. The log says `box ssh-godlike: ssh
    host …`. `test-broker boxes` lists it.
 2. Probe it: `test-broker box probe ssh-godlike`. Look at the probe score against the Boat boxes of its size.
 3. Let trial runs go for a day. Compare the shard times: `test-broker boxes` (run score: 1.0 = as fast as its peers)

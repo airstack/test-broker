@@ -363,12 +363,12 @@ export class BoatRuns implements BoatSide, Runs {
       try {
         for (const p of this.d.usage.boxProbesSince(this.d.now() - 24 * 3_600_000)) this.probedAt.set(p.box, Math.max(p.t, this.probedAt.get(p.box) ?? 0))
       } catch {}
-    // the ssh hosts' rows as the config says (none with ssh.mode off)
-    this.ssh.sync(this.pool, this.d.now())
     this.refreshSpeed()
     // a daemon that died mid-run left its boxes busy (or mid-resume): no run of this process uses them. The next run's
-    // wrapper kills whatever the old one left on a box; reconcile corrects the states against `boat list`.
+    // wrapper kills whatever the old one left on a box; reconcile corrects the states against `boat list`. The ssh
+    // hosts' rows wait for startSsh(): this daemon may not own the socket yet
     for (const b of this.pool.boxes()) {
+      if (isSshRow(b)) continue
       if (b.state === 'busy') this.pool.setState(b.name, 'idle', { reason: 'busy when test-brokerd started' })
       else if (b.state === 'resuming') this.pool.setState(b.name, 'stopped', { reason: 'resuming when test-brokerd started' })
     }
@@ -641,7 +641,7 @@ export class BoatRuns implements BoatSide, Runs {
     for (const s of [...shards].sort((a, b) => boxUnits(b) - boxUnits(a) || b.units - a.units)) {
       let best: { box: string; slot: number; slow: boolean; spare: number; spareMem: number } | null = null
       for (const b of this.pool.boxes()) {
-        if (!isSshRow(b) || exclude.has(b.name) || (b.state !== 'idle' && b.state !== 'busy')) continue
+        if (!isSshRow(b) || !this.sshClean.has(b.name) || exclude.has(b.name) || (b.state !== 'idle' && b.state !== 'busy')) continue
         if (this.flags.drain(b.name) || this.stealHigh(b.name) || (strict && this.isSlow(b.name))) continue
         if (b.state === 'busy' && b.infraFails >= Math.max(1, failLimit - 1)) continue
         const cap = this.ssh.cap(b.name)
@@ -1326,7 +1326,8 @@ export class BoatRuns implements BoatSide, Runs {
     // the time estimates learn from every shard that passed (runs.db or not)
     run.shards.forEach((s, i) => {
       const r = results?.[i]
-      if (r?.code === 0 && s.started) this.eta.add(s.etaKey, r.secs, s.how)
+      // Boat shards only: the queue's waits and start costs are Boat's (#42)
+      if (r?.code === 0 && s.started && !this.isSsh(s.box)) this.eta.add(s.etaKey, r.secs, s.how)
     })
     this.record(() => {
       const now = this.d.now()
@@ -1863,7 +1864,9 @@ export class BoatRuns implements BoatSide, Runs {
           // an ssh host is not fresh like a new Boat box: the slot's leftovers go first (#42); a full disk is the host's
           const pr = await this.d.boat.exec(id, sshSlotPrepCommand(s.slot), { timeoutSec: 60 })
           if (pr.code !== 0) throw new Error(`slot prep exited ${pr.code}${pr.code === 255 ? ' (ssh: connection failed)' : ''}: ${pr.out.trim().slice(-200)}`)
-          const free = Number(/free_gb=(\d+)/.exec(pr.out)?.[1] ?? NaN)
+          const m = /free_gb=(\d+)/.exec(pr.out)
+          if (!m) throw new Error(`slot prep printed no free_gb line (df failed?): ${pr.out.trim().slice(-200)}`)
+          const free = Number(m[1])
           if (free < this.d.cfg.ssh.minFreeGb) throw new Error(`${free} GB free on the host, under ssh.minFreeGb (${this.d.cfg.ssh.minFreeGb})`)
         } else {
           const mk = await this.d.boat.exec(id, `mkdir -p "$HOME/cib/${s.slot}" "$HOME/cib/extra"`, { timeoutSec: 60 })
@@ -2488,8 +2491,8 @@ export class BoatRuns implements BoatSide, Runs {
       }
       const res = parseProbe(r.out)
       const faults = r.code === 124 ? [`the probe timed out after ${c.probeTimeoutSec}s`] : r.code !== 0 ? [`the probe exec failed (${r.code == null ? 'no exit status' : `exit ${r.code}`})`] : probeFaults(res, c.probeMinFreeGb)
-      // an ssh host is scored against the Boat size with as many CPUs (#42)
-      const size = isSshRow(b) ? this.ssh.peerSize(name) : b.size
+      // an ssh host is scored against the Boat size with as many CPUs, and is never a peer of those boxes (#42)
+      const size = isSshRow(b) ? `ssh:${this.ssh.peerSize(name)}` : b.size
       this.record(() => this.d.usage!.boxProbe({ t: t0, box: name, size, secs, cpu1: res.cpu1, cpuN: res.cpuN, write: res.write, read: res.read, repoSecs: res.repoSecs, repoMb: res.repoMb, freeGb: res.freeGb, memMb: res.memMb, ioSome: res.ioSome, load1: res.load1, ok: !faults.length, faults }))
       this.d.log(`box ${name}: probe ${faults.length ? `FAULT (${faults.join('; ')})` : 'ok'} in ${secs}s: cpu ${res.cpu1}s/${res.cpuN}s, disk ${res.write}s/${res.read}s${res.repoMb != null ? `, repo ${res.repoMb} MB in ${res.repoSecs}s` : ''}, ${res.freeGb} GB free`)
       if (faults.length) this.pool.charge(name, `probe: ${faults.join('; ')}`.slice(0, 400))
@@ -2660,13 +2663,13 @@ export class BoatRuns implements BoatSide, Runs {
 
   /** reconcile with `boat list` now and every 5 min; sweep idle and old boxes every minute */
   startTimers(): () => void {
-    // a daemon that stopped mid-run left its ssh shards' scripts running on the hosts (their own sessions): stop them
-    this.track(this.sshCleanup())
     const rec = () => {
       this.track(this.pool.reconcile().catch((e) => this.d.log(`reconcile: ${(e as Error).message}`)))
       this.refreshSpeed()
     }
     const sw = () => {
+      // an ssh host whose cleanup failed at start (down then): tried again
+      if (this.sshStarted) this.track(this.sshCleanup())
       this.dropOffSizes()
       this.dropDrained()
       this.probeDue()
@@ -2690,12 +2693,37 @@ export class BoatRuns implements BoatSide, Runs {
     }
   }
 
-  /** At start, before any run: kill what is left in every slot of every ssh host (an earlier daemon's shards). */
+  /** ssh hosts whose cleanup is done: only these take shards (placeSsh, peeks) */
+  private sshClean = new Set<string>()
+  private sshCleaning = new Set<string>()
+  private sshStarted = false
+
+  /**
+   * The ssh hosts, once this daemon owns the socket (main.ts calls it after listen(): a second daemon started by
+   * mistake must not touch the live one's hosts): their rows as the config says, a row left busy by the last daemon
+   * idle again, then every slot of every host cleaned (sshCleanup). A host takes no shard until its cleanup is done.
+   */
+  async startSsh() {
+    this.sshStarted = true
+    this.ssh.sync(this.pool, this.d.now())
+    for (const b of this.pool.boxes()) if (isSshRow(b) && b.state === 'busy') this.pool.setState(b.name, 'idle', { reason: 'busy when test-brokerd started' })
+    await this.sshCleanup()
+  }
+
+  /** Kill what is left in every slot of each ssh host not cleaned yet (an earlier daemon's shards). Only before the
+   *  host's first shard of this daemon: nothing of ours runs there. A host that fails stays out of use; the sweep
+   *  tries it again. */
   async sshCleanup() {
     await Promise.all(
-      this.pool.boxes().filter((b) => isSshRow(b) && b.boatId && b.state !== 'busy').map(async (b) => {
-        const r = await this.d.boat.exec(b.boatId!, sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
-        if (r.code !== 0) this.d.log(`box ${b.name}: cleanup at start failed (${r.code}): ${r.out.trim().slice(-200)}`)
+      this.pool.boxes().filter((b) => isSshRow(b) && b.boatId && !this.sshClean.has(b.name) && !this.sshCleaning.has(b.name)).map(async (b) => {
+        this.sshCleaning.add(b.name)
+        try {
+          const r = await this.d.boat.exec(b.boatId!, sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
+          if (r.code === 0) this.sshClean.add(b.name)
+          else this.d.log(`box ${b.name}: cleanup at start failed (${r.code}): ${r.out.trim().slice(-200)}; no shards until it works`)
+        } finally {
+          this.sshCleaning.delete(b.name)
+        }
       }),
     )
   }
@@ -2711,7 +2739,8 @@ export class BoatRuns implements BoatSide, Runs {
 }
 
 /** Boat on, when the `boat` CLI answers; null (Boat off) otherwise. */
-export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: string) => void, usage: RunsDb | null = null): Promise<{ side: BoatSide; runs: Runs; stop: () => Promise<void> } | null> {
+/** afterListen: call once the socket is this daemon's (the ssh hosts start then) */
+export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: string) => void, usage: RunsDb | null = null): Promise<{ side: BoatSide; runs: Runs; stop: () => Promise<void>; afterListen: () => void } | null> {
   if (cfg.boat.maxBoxes === 0) return null
   const boat = new CliBoat(cfg.boatBin)
   let signedOut: unknown = null
@@ -2728,5 +2757,5 @@ export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: s
   const r = new BoatRuns({ cfg, stateDir, boat, log, usage })
   if (signedOut) r.auth.failed(signedOut)
   const stopTimers = r.startTimers()
-  return { side: r, runs: r, stop: async () => (stopTimers(), await r.stop()) }
+  return { side: r, runs: r, stop: async () => (stopTimers(), await r.stop()), afterListen: () => void r.startSsh().catch((e) => log(`ssh hosts: ${(e as Error).message}`)) }
 }

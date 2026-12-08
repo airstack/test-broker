@@ -1,6 +1,6 @@
 // One shard on an ssh host slot: upload the wrapper + the profile script (+ the snapshot bundle) to ~/cib/<slot>/ with
-// scp, run the wrapper over `ssh -o BatchMode=yes -o ServerAliveInterval=15 <host>`, kill the slot's process group on
-// cancel/timeout or a lost connection, then bring the profile's artifacts back. With `githubTokenCmd` the token is the
+// scp, run the wrapper over `ssh <SSH_OPTS> <host>` (BatchMode, a known host key, no forwarding), kill the slot's
+// process group on cancel/timeout or a lost connection, then bring the profile's artifacts back. With `githubTokenCmd` the token is the
 // first line of the ssh process's stdin (CIB_TOKEN_LINE=1): never in argv, never stored.
 import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
@@ -67,7 +67,7 @@ export class SshExecutor implements Executor {
     return spawnRun(this.cfg.sshBin, [...SSH_OPTS, host, cmd], { timeoutSec: this.cfg.sshCallTimeoutSec, ...o })
   }
   private scp(from: string, to: string): Promise<RunResult> {
-    return spawnRun(this.cfg.scpBin, ['-q', '-o', 'BatchMode=yes', from, to], { timeoutSec: Math.max(this.cfg.sshCallTimeoutSec, 600) })
+    return spawnRun(this.cfg.scpBin, ['-q', ...SSH_OPTS, from, to], { timeoutSec: Math.max(this.cfg.sshCallTimeoutSec, 600) })
   }
 
   /** The token for the remote script: the `secret` (a job secret), or `githubTokenCmd` (single). null with neither. Throws when it can't be had. */

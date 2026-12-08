@@ -39,3 +39,13 @@ test('probe scores: CPU against the other boxes of the size (median of the last 
   assert.equal(probeScores(rows.filter((r) => r.box === 'a' || r.box === 'd'), NOW, 24).size, 0)
   assert.equal(probeScores(rows, NOW + 48 * 3_600_000, 24).size, 0)
 })
+
+test('probe scores: an ssh host (size ssh:<size>, #42) is scored against the Boat boxes of that size, never their peer', () => {
+  const rows = ['a', 'b', 'c'].flatMap((b) => [1, 2, 3].map((i) => row(b, NOW - i * 600_000, 2)))
+  rows.push(...[1, 2, 3].map((i) => row('ssh-h', NOW - i * 600_000, 1, 1, { size: 'ssh:large' })))
+  const s = probeScores(rows, NOW, 24)
+  assert.equal(s.get('ssh-h')!.score, 0.5)
+  for (const b of ['a', 'b', 'c']) assert.equal(s.get(b)!.score, 1, b)
+  // with only one other Boat box of the size, the host does not make up the second peer
+  assert.equal(probeScores(rows.filter((r) => r.box !== 'c'), NOW, 24).get('a'), undefined)
+})

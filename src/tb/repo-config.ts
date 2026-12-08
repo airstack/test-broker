@@ -88,8 +88,9 @@ const KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}(\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,7}
 const DEFAULT_MAX_SEC = 3600
 /** a passEnv name: a plain shell variable name */
 export const PASS_ENV_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
-/** names a repo may not pass: the broker's own, and those that change how the shell, git or the loader run */
-const PASS_ENV_DENY = /^(CIB_.*|TEST_BROKER_.*|PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|IFS|ENV|BASH_ENV|BASH_.*|PS[0-9]|SHELLOPTS|LD_.*|GIT_.*|SSH_.*|TMPDIR)$/
+/** names a repo may not pass: the broker's own, those that change how the shell, git or the loader run, and GitHub
+ *  tokens (a box or an ssh host never gets a GitHub login) */
+const PASS_ENV_DENY = /^(CIB_.*|TEST_BROKER_.*|PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|IFS|ENV|BASH_ENV|BASH_.*|PS[0-9]|SHELLOPTS|LD_.*|GIT_.*|SSH_.*|TMPDIR|GITHUB_TOKEN|GH_TOKEN)$/
 /** the most names, and the longest value, a run passes */
 export const MAX_PASS_ENV = 32
 export const MAX_PASS_ENV_VALUE = 4096
