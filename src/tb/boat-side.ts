@@ -113,6 +113,8 @@ const installKey = (box: string, slot: number, repo: string) => `${box}#${slot}#
 
 /** cib-wrap.sh's exit code when the checkout held stale files of an earlier run's tree (#10): a box fault */
 export const STALE_TREE_EXIT = 98
+/** 128 + 9: SIGKILL (the kernel OOM killer's signal) */
+export const SIGKILL_EXIT = 137
 export const IO_FAULT_RE = /Input\/output error|\bEIO\b|Read-only file system|\bEROFS\b|No space left on device|\bENOSPC\b/
 
 /**
@@ -2095,10 +2097,20 @@ export class BoatRuns implements BoatSide, Runs {
         const oom = oomLines.report()
         if (oom) this.d.log(`box ${s.box}: OOM kill during ${name} of run ${run.id}: ${oomFault(oom, 0)}`)
         const oomBoxFault = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && !diskFault && oom ? oomFault(oom, oomLines.unreported()) : null
+        // the shard killed together with its wrapper (#51): SIGKILL (exit 137), and the wrapper printed no steal line, so
+        // it printed no OOM report either. Seen as pairs of packed shards killed in the same second: the box's memory ran
+        // out. A box fault, not charged (as an OOM kill). The wrapper's group may still run on the box: killed now
+        const wrapKilled = code === SIGKILL_EXIT && !st && !boxFailed && !ioFault && !stealFault && !diskFault && !oomBoxFault
+          ? 'killed (SIGKILL, exit 137) together with its wrapper, so no memory report: likely out of memory (the shards packed on the box)'
+          : null
+        if (wrapKilled) {
+          this.d.log(`box ${s.box}: ${name} of run ${run.id} ${wrapKilled}`)
+          await this.d.boat.exec(id, kill, { timeoutSec: 60 }).catch(() => null)
+        }
         // an incomplete install in this slot's checkout (#20): Node's "Cannot find module" for a file of node_modules. Its
         // other slots are fine: the slot's node_modules is removed, so the remote script installs again
         installLines.feed(partial)
-        const missing = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && !diskFault && !oomBoxFault ? installLines.fault() : null
+        const missing = code !== 0 && !boxFailed && !staleTree && !ioFault && !stealFault && !diskFault && !oomBoxFault && !wrapKilled ? installLines.fault() : null
         if (staleTree) {
           this.pool.charge(s.box, 'box tree mismatch (exit 98): stale files in the checkout')
           s.boxFault = 'box tree mismatch: the checkout held files of an earlier run (exit 98)'
@@ -2108,7 +2120,7 @@ export class BoatRuns implements BoatSide, Runs {
         }
         // a run that got through the remote script's setup (pass or test failure) clears the box's failures, only when
         // no other shard shares it (theirs may be failing there)
-        if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault && !missing && (!this.packed(s.box) || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
+        if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault && !wrapKilled && !missing && (!this.packed(s.box) || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
         if (boxFailed) {
           this.pool.charge(s.box, `exit ${code} (an infra code of ${o.repo})`)
           s.boxFault = `exit ${code}, an infra code of ${o.repo}`
@@ -2142,8 +2154,19 @@ export class BoatRuns implements BoatSide, Runs {
           s.log += `\n${say}`
           this.emit(run, { t: 'log', shard: name, data: say })
         }
+        if (wrapKilled) {
+          s.boxFault = wrapKilled
+          const say = `test-broker: ${wrapKilled} on box ${s.box}: the box, not the code under test\n`
+          s.log += `\n${say}`
+          this.emit(run, { t: 'log', shard: name, data: say })
+        } else if (code === SIGKILL_EXIT && !s.boxFault) {
+          // the wrapper lived: the script itself was killed, and the wrapper reported no OOM kill. Named, not a box fault
+          const say = `test-broker: the shard's script was killed (SIGKILL, exit 137) with no OOM kill reported: something on the box, or the tests, killed it\n`
+          s.log += `\n${say}`
+          this.emit(run, { t: 'log', shard: name, data: say })
+        }
         if (missing) await this.installFault(run, s, id, o.repo, missing)
-        else if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault) this.installFaults.delete(installKey(s.box, s.slot, o.repo))
+        else if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault && !wrapKilled) this.installFaults.delete(installKey(s.box, s.slot, o.repo))
         if (code !== 0 && !s.boxFault) await this.fetchArtifacts(run, s, id, o.cfg)
         return result(code)
       }

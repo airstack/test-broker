@@ -29,6 +29,9 @@ export type RunRow = {
   /** the sum over its shards; null: no shard printed a test count (a local run, typecheck, lint) */
   tests: { passed: number; failed: number; skipped: number } | null
   boxes: string[]
+  /** each shard's own exit code (its last try), in shard order: a run's exit can hide it (a shard killed with 137 makes
+   *  the run exit 1). null: no code (lost, cut short) */
+  shardCodes: { name: string; code: number | null }[]
 }
 
 export function runRow(r: UsageRun): RunRow {
@@ -46,7 +49,7 @@ export function runRow(r: UsageRun): RunRow {
     id: r.id, repo: r.repo, worktree: r.root, branch: r.branch, head: r.head, suite: r.suite, shape: r.shape, argsN: r.argsN, where: r.whereRan, boatWhy: r.boatWhy,
     startedAt: new Date(r.startedAt).toISOString(), secs: r.endedAt != null ? Math.round((r.endedAt - r.startedAt) / 1000) : null,
     exitCode: r.exitCode, endedHow: r.endedHow, result: runResult(r), planHours: r.planHours == null ? null : Math.round(r.planHours * 100) / 100,
-    tests, boxes: (r.shards ?? []).map((s) => s.box),
+    tests, boxes: (r.shards ?? []).map((s) => s.box), shardCodes: (r.shards ?? []).map((s) => ({ name: s.name, code: s.code ?? null })),
   }
 }
 
@@ -89,7 +92,8 @@ const KEY: Record<RunSort, (r: RunRow) => Key | Key[]> = {
   tests: (r) => (r.tests ? [r.tests.failed, r.tests.passed] : null),
   time: (r) => r.secs,
   planHours: (r) => r.planHours,
-  result: (r) => RESULT_RANK[r.result],
+  // the result, then the run's exit code, then its highest shard code: a 1 with a shard's 137 sorts apart from a plain 1
+  result: (r) => [RESULT_RANK[r.result], r.exitCode ?? -1, Math.max(-1, ...r.shardCodes.map((x) => x.code ?? -1))],
   branch: (r) => r.branch,
   boxes: (r) => r.boxes[0] ?? null,
 }
