@@ -417,3 +417,23 @@ test('OOM kills (#18): when the box\'s oom_kill count rises, the wrapper names t
   const quiet = spawnSync('bash', [join(slot(tmp(), 0, 'exit 0\n'), 'cib-wrap.sh'), 'sha1'], { encoding: 'utf8', env: { ...process.env, CIB_PROC_DIR: proc } })
   assert.doesNotMatch(quiet.stdout, /oom/)
 })
+
+test("the slot's RAM scratch (/dev/shm/cib-*-<slot>) goes after the run and on --kill; another slot's and other names stay", () => {
+  const home = tmp()
+  const shm = join(home, 'shm')
+  mkdirSync(shm)
+  for (const n of ['cib-me__app-13', 'cib-me__app-3x', 'other-3']) mkdirSync(join(shm, n))
+  const d = slot(home, 3, 'mkdir -p "$CIB_SHM_DIR/cib-me__app-$CIB_SLOT" && echo held > "$CIB_SHM_DIR/cib-me__app-$CIB_SLOT/state"; ls "$CIB_SHM_DIR"\n')
+  const env = { ...process.env, HOME: home, CIB_SLOT: '3', CIB_SHM_DIR: shm }
+  const r = spawnSync('bash', [join(d, 'cib-wrap.sh'), 'sha1'], { encoding: 'utf8', env })
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  // the run saw its scratch; after the run it is gone, and nothing else is
+  assert.match(r.stdout, /^cib-me__app-3$/m)
+  assert.equal(existsSync(join(shm, 'cib-me__app-3')), false)
+  for (const n of ['cib-me__app-13', 'cib-me__app-3x', 'other-3']) assert.ok(existsSync(join(shm, n)), n)
+  // a --kill (no CIB_SLOT in its env: the slot is the wrapper's dir) clears it too
+  mkdirSync(join(shm, 'cib-me__app-3'))
+  assert.equal(spawnSync('bash', [join(d, 'cib-wrap.sh'), '--kill'], { env: { ...process.env, HOME: home, CIB_SHM_DIR: shm } }).status, 0)
+  assert.equal(existsSync(join(shm, 'cib-me__app-3')), false)
+  assert.ok(existsSync(join(shm, 'cib-me__app-13')))
+})

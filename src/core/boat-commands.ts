@@ -16,7 +16,8 @@ export function remoteCommand(o: { slot: number; repo: string; sha: string; base
     // earlier attempts the broker lost on this slot: fenced on the box before this one starts
     ...(o.fence?.length ? [`CIB_FENCE=${q(o.fence.join(' '))}`] : []),
     // test-broker with boat.packing: the slot's share of the box
-    ...(o.share ? [`CIB_UNITS=${o.share.units}`, `CIB_CPUS=${o.share.cpus}`, `CIB_CPUSET=${q(o.share.cpuset)}`, `CIB_MEM_MB=${o.share.memMb}`] : []),
+    // an empty cpuset: the slot is not pinned (an ssh host with pin: false); no CIB_CPUSET at all
+    ...(o.share ? [`CIB_UNITS=${o.share.units}`, `CIB_CPUS=${o.share.cpus}`, ...(o.share.cpuset ? [`CIB_CPUSET=${q(o.share.cpuset)}`] : []), `CIB_MEM_MB=${o.share.memMb}`] : []),
     // test-broker: extra repos' bundles, one variable each (CIB_EXTRA_HELPER_SERVICE for helper-service)
     ...(o.extras ?? []).map((n) => `CIB_EXTRA_${n.toUpperCase().replace(/-/g, '_')}="$HOME/cib/extra/${n}.bundle"`),
     // test-broker: the wrapper seeds ~/cib/repos/<repo> from this bundle first, and moves the default branch to the base
@@ -47,6 +48,7 @@ export function seedProbeCommand(repo: string, base: string): string {
 }
 
 /** A slot's share of a packed box (test-broker, boat.packing). */
+/** cpuset '': not pinned (every CPU of the box) */
 export type SlotShare = { units: number; cpus: number; cpuset: string; memMb: number }
 
 /** Kill a slot's run; `fence`: that attempt id never runs on the slot, even if its exec lands later. */

@@ -345,6 +345,25 @@ test('machine config: ssh hosts are checked (names, an ssh host never starting w
   assert.throws(() => parseRepoConfig({ boat: { remoteScript: 'r.sh', ssh: 'no' }, suites: { a: { local: { cpus: 1 } } } }, '/x'), /boat\.ssh: must be true or false/)
 })
 
+test('a host with fsync: false and pin: false: shards run with fsync off and no CPUs of their own; units still place them', async () => {
+  const t = await setup({ shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }], hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2, fsync: false, pin: false }] })
+  const r = await t.run()
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.equal((r.out.match(/on=h1/g) ?? []).length, 2, r.out)
+  assert.equal((r.out.match(/nofsync=1/g) ?? []).length, 2, r.out)
+  // the share is still sent (units, CPUs, RAM), with no CPU set: the wrapper does not pin the slot
+  assert.equal((r.out.match(/units=1 cpuset= /g) ?? []).length, 2, r.out)
+  assert.doesNotMatch(r.out, /cib-wrap: slot \d+ on CPUs/)
+  assert.deepEqual([...r.receipt.matchAll(/ssh:h1 slot (\d)/g)].map((m) => m[1]).sort(), ['0', '1'])
+})
+
+test("machine config: an ssh host's fsync and pin are true or false", () => {
+  const c = parseMachineConfig({ ssh: { hosts: [{ name: 'a', host: 'x', cpus: 8, memGb: 14, fsync: false, pin: false }] } })
+  assert.deepEqual(c.ssh.hosts[0], { name: 'a', host: 'x', cpus: 8, memGb: 14, fsync: false, pin: false })
+  assert.equal(parseMachineConfig({ ssh: { hosts: [{ name: 'a', host: 'x', cpus: 8, memGb: 14 }] } }).ssh.hosts[0].fsync, undefined)
+  for (const k of ['fsync', 'pin']) assert.throws(() => parseMachineConfig({ ssh: { hosts: [{ name: 'a', host: 'x', cpus: 8, memGb: 14, [k]: 'no' }] } }), (e: Error) => e instanceof MachineConfigError && new RegExp(`${k}: must be true or false`).test(e.message))
+})
+
 test('two runs at once share a host by slots: each gets its own slot dir and CPUs', async () => {
   const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }] })
   const [r1, r2] = await Promise.all([t.run(), t.run()])

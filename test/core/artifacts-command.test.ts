@@ -50,6 +50,15 @@ test('remoteCommand: Boat runs turn fsync off (CIB_NOFSYNC=1, ); ssh runs do not
   assert.match(c, /\bCIB_NOFSYNC=1 bash "\$HOME\/cib\/0\/cib-wrap\.sh" 'abc' 'test'$/)
 })
 
+test('remoteCommand: a share with an empty cpuset (not pinned) sends no CIB_CPUSET; a pinned one does', () => {
+  const o = { slot: 2, repo: 'o/r', sha: 'abc', base: null, bundle: false, args: ['test'] }
+  const pinned = remoteCommand({ ...o, share: { units: 2, cpus: 4, cpuset: '4-7', memMb: 5120 } })
+  assert.match(pinned, /\bCIB_UNITS=2 CIB_CPUS=4 CIB_CPUSET='4-7' CIB_MEM_MB=5120\b/)
+  const free = remoteCommand({ ...o, share: { units: 2, cpus: 4, cpuset: '', memMb: 5120 } })
+  assert.match(free, /\bCIB_UNITS=2 CIB_CPUS=4 CIB_MEM_MB=5120\b/)
+  assert.doesNotMatch(free, /CIB_CPUSET/)
+})
+
 test('remoteCommand: CIB_DIRTY only when the caller knows (test-broker), so ci-broker scripts keep their bundle rule', () => {
   const o = { slot: 0, repo: 'o/r', sha: 'abc', base: 'b', bundle: true, args: ['test'] }
   assert.doesNotMatch(remoteCommand(o), /CIB_DIRTY/)
