@@ -414,6 +414,8 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `hosts[].user` | the login. Default: the alias's, else the local user. |
 | `hosts[].cpus`, `hosts[].memGb` | what shards may use there. Units are 2 CPUs each, as on Boat (8 CPUs = 4 units). Leave some RAM for the system (16 GB host: `memGb` 14). |
 | `hosts[].slots` | the most shards at once. Default: as many as fit with `boat.packing` on, else 1. |
+| `hosts[].fsync` | `false`: shards run with fsync off (`CIB_NOFSYNC=1`: the wrapper runs the script under `eatmydata` when it is on the host's PATH), as on Boat. For a host whose disk flushes slowly. Default `true` (fsync on). |
+| `hosts[].pin` | `false`: a shard is not pinned to its slot's CPUs (no `taskset`, no `CIB_CPUSET`) and may use every CPU of the host; units still count for placement. For shards that wait more than they compute. Default `true`. |
 
 A repo opts out with `.test-broker.json` `boat.ssh: false`; a suite with its own `boat.ssh: false`. Both then run on
 Boat only. The daemon reads the config at start: restart it after a change (`systemctl --user restart test-brokerd`).
@@ -426,10 +428,10 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
   With `slots: 2`, 8 CPUs / 14 GB takes 2 shards of `units: 2, memGb: 5` (but see the RAM note in host setup), or one
   e2e shard of `memGb` 11. A shard bigger than every host goes to Boat.
 - **Slots.** Each shard on a host gets its own slot dir (`~/cib/<slot>`, slot = its first unit), its own CPUs
-  (`taskset`, `CIB_CPUSET`) and `CIB_SLOT`, `CIB_UNITS`, `CIB_CPUS`, `CIB_MEM_MB`, as with `boat.packing`, also when
-  the host runs one shard at a time. More than one slot needs a remote script that keeps its slots apart (ports,
-  scratch dirs, containers): the same rule as `boat.packing`. fsync stays on (Boat turns it off: its disks flush
-  slowly).
+  (`taskset`, `CIB_CPUSET`; none with `pin: false`) and `CIB_SLOT`, `CIB_UNITS`, `CIB_CPUS`, `CIB_MEM_MB`, as with
+  `boat.packing`, also when the host runs one shard at a time. More than one slot needs a remote script that keeps its
+  slots apart (ports, scratch dirs, containers): the same rule as `boat.packing`. fsync stays on unless the host has
+  `fsync: false` (Boat always turns it off: its disks flush slowly).
 - **Code.** The same path as Boat: the seed bundle (the base, or the part the host's clone lacks), the run's snapshot
   bundle, and each extra repo's bundle (`boat.extraRepos`). A host needs **no GitHub login**, and test-broker never
   clones from GitHub there. A remote script that fetches from `origin` fails on a host as it fails on a Boat box.
@@ -447,7 +449,8 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
   the slot's old bundles and artifacts tarball, and reads the free disk (no `free_gb` line, or too little: no shard
   there). The clones (`~/cib/repos`), the slot
   checkouts and the package caches stay: warm on purpose. The wrapper kills the slot's group again when the script
-  ends. Containers a suite starts are the remote script's to remove (test-broker does not touch Docker).
+  ends. Every kill of a slot's group also removes the slot's RAM scratch, `/dev/shm/cib-<name>-<slot>` (airship's
+  remote script keeps its `TMPDIR` there), so an idle slot holds no RAM. Containers a suite starts are the remote script's to remove (test-broker does not touch Docker).
 - **Faults.** A lost connection (ssh exits 255, or no exit status) is a **host fault**: the host is charged, the
   slot's group is killed, and the shard runs again on another host or on Boat (the box-fault path). A host that does
   not answer, or has too little free disk, before the shard runs: charged, and the shard is placed again on another
@@ -492,7 +495,11 @@ On the VPS, as root, once:
 4. Install Node 24 system-wide (NodeSource apt, so it is on the PATH of `bash -lc`), pnpm (`corepack enable`, or
    `npm i -g pnpm`), `git`, `curl` and `taskset` (util-linux). No GitHub token or login on the host (`boat.passEnv`
    refuses `GITHUB_TOKEN` and `GH_TOKEN`). Docker only if a suite needs it (then `usermod -aG docker tb`, and the
-   remote script removes its containers).
+   remote script removes its containers). Or, with no root at run time, Homebrew owned by the run user (`brew install
+   node pnpm just`): then put `eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv bash)"` at the **top** of the
+   user's `~/.bashrc`, above Ubuntu's "not running interactively" return, so `bash -lc` finds brew's tools.
+   `~/.config` must belong to the run user (wrangler writes `~/.config/.wrangler`; a root-owned one fails airship's
+   `bundle-deps` guard).
 5. What the repos' remote scripts install themselves. airship's `.test-broker/remote.sh`:
    - installs `just` with `curl` from `https://just.systems` into `~/.local/bin` (the host needs that https access,
      and `~/.local/bin` on the PATH of a login shell: Ubuntu's `~/.profile` adds it);
@@ -512,14 +519,19 @@ On the VPS, as root, once:
 7. RAM: tmpfs counts as RAM. airship puts each slot's `.wrangler` on a tmpfs of up to 6 GB, and its `TMPDIR` on
    `/dev/shm`. Two slots of a 5 GB shard plus a full 6 GB tmpfs each need about 22 GB: more than a 16 GB host. Start the
    trial with `slots: 1`, or make the script's tmpfs smaller on the host, and set `memGb` from the measured peak (the
-   `resources:` line of each shard).
+   `resources:` line of each shard). Add a swap file (for example 8 GB, `vm.swappiness=10`) as a safety net: with no
+   swap, a host that runs out of RAM stalls and the OOM killer ends shards.
+8. Disk flush: check how long an fsync takes (`dd if=/dev/zero of=f bs=4k count=500 oflag=dsync`). A VPS can take
+   several ms each (the Godlike box: about 5.7 ms; 500 took 2.4 s), and a dev stack's SQLite (airship's e2e, on disk
+   when its tmpfs cannot be mounted) then crawls. Set the host's `fsync: false` and put `eatmydata` on the PATH
+   (`apt-get install eatmydata`, or `brew install libeatmydata`): the airship e2e set then ran in 579 s there.
 
 On the dev box:
 
-8. Add an alias in `~/.ssh/config` (`Host godlike-ny`, `HostName <tailscale name>`, `User tb`).
-9. Connect once by hand (`ssh godlike-ny true`) to accept the host key. test-broker uses `BatchMode=yes` and
+9. Add an alias in `~/.ssh/config` (`Host godlike-ny`, `HostName <tailscale name>`, `User tb`).
+10. Connect once by hand (`ssh godlike-ny true`) to accept the host key. test-broker uses `BatchMode=yes` and
    `StrictHostKeyChecking=yes`: an unknown or changed host key fails, it never prompts or accepts.
-10. Check it as test-brokerd will: `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes godlike-ny 'bash -lc "node -v; git --version; nproc; df -h ~"'`.
+11. Check it as test-brokerd will: `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes godlike-ny 'bash -lc "node -v; git --version; nproc; df -h ~"'`.
 
 ### Rollout
 

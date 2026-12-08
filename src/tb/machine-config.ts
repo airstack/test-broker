@@ -80,8 +80,11 @@ export type MachineConfig = {
 export type SshMode = 'off' | 'trial' | 'on'
 /** One host. name: its box name is `ssh-<name>`; host: an ssh alias or host name (a Tailscale name); user: the login
  *  (else the alias's); cpus and memGb: what shards may use there (units: 2 CPUs each); slots: the most shards at once
- *  (default: as many as fit with boat.packing on, else 1) */
-export type SshHostConfig = { name: string; host: string; user?: string; cpus: number; memGb: number; slots?: number }
+ *  (default: as many as fit with boat.packing on, else 1); fsync: false runs shards with fsync off (CIB_NOFSYNC=1,
+ *  eatmydata), for a host whose disk flushes slowly (default true: fsync on); pin: false lets a slot's shard use every
+ *  CPU of the host (no taskset; units still count for placement), for shards that wait more than they compute
+ *  (default true: each slot on its own CPUs) */
+export type SshHostConfig = { name: string; host: string; user?: string; cpus: number; memGb: number; slots?: number; fsync?: boolean; pin?: boolean }
 export type SshConfig = {
   mode: SshMode
   /** trial: the share of runs (0-1) that use the hosts */
@@ -283,7 +286,7 @@ function parseSsh(v: unknown, where: string): SshConfig {
         const w = `${where}.hosts[${i}]`
         if (!h || typeof h !== 'object' || Array.isArray(h)) throw new MachineConfigError(`${w}: must be an object with name, host, cpus, memGb`)
         const o = h as Record<string, unknown>
-        for (const hk of Object.keys(o)) if (!['name', 'host', 'user', 'cpus', 'memGb', 'slots'].includes(hk)) throw new MachineConfigError(`${w}: unknown key "${hk}"`)
+        for (const hk of Object.keys(o)) if (!['name', 'host', 'user', 'cpus', 'memGb', 'slots', 'fsync', 'pin'].includes(hk)) throw new MachineConfigError(`${w}: unknown key "${hk}"`)
         if (typeof o.name !== 'string' || !SSH_NAME_RE.test(o.name)) throw new MachineConfigError(`${w}.name: must be 1-31 lowercase letters, digits or -`)
         if (names.has(o.name)) throw new MachineConfigError(`${w}.name: ${o.name} is named twice`)
         names.add(o.name)
@@ -294,6 +297,11 @@ function parseSsh(v: unknown, where: string): SshConfig {
         const memGb = num(o.memGb, `${w}.memGb`, 1, 4096)
         const out: SshHostConfig = { name: o.name, host: o.host, cpus, memGb }
         if (o.user !== undefined) out.user = o.user as string
+        for (const bk of ['fsync', 'pin'] as const) {
+          if (o[bk] === undefined) continue
+          if (typeof o[bk] !== 'boolean') throw new MachineConfigError(`${w}.${bk}: must be true or false`)
+          out[bk] = o[bk] as boolean
+        }
         if (o.slots !== undefined) {
           const n = num(o.slots, `${w}.slots`, 1, 64)
           if (!Number.isInteger(n)) throw new MachineConfigError(`${w}.slots: must be a whole number`)

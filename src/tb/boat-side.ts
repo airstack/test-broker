@@ -1933,12 +1933,15 @@ export class BoatRuns implements BoatSide, Runs {
         const args = s.shard.passArgs ? [...s.shard.args, ...o.args] : s.shard.args
         // fenced by every kill of this attempt: an exec that reaches the box after the broker gave up never runs
         const attemptId = `${run.id}.${name}.${attempt}`
-        // an ssh host's slot always gets its share (its own CPUs), also when it runs one shard at a time
-        const share = this.packed(s.box) ? shareOf(s.slot, s.shard.units, s.shard.memMb) : undefined
+        // an ssh host's slot always gets its share (its own CPUs), also when it runs one shard at a time; a host with
+        // pin: false gives the share without CPUs of its own (the shard may use every CPU of the host)
+        const host = ssh ? this.ssh.host(s.box) : null
+        const share0 = this.packed(s.box) ? shareOf(s.slot, s.shard.units, s.shard.memMb) : undefined
+        const share = share0 && host?.pin === false ? { ...share0, cpuset: '' } : share0
         const slotKey = `${s.box}#${s.slot}`
         const fence = this.lost.get(slotKey) ?? []
-        // fsync off on Boat only (its disks flush slowly); an ssh host keeps its own disk as it is
-        const cmd = remoteCommand({ slot: s.slot, repo: o.repo, sha: sn.sha, base: sn.base, bundle: !!sn.bundle, dirty: sn.dirty, args, noFsync: !ssh, seed: seeded, extras: sn.extras.map((x) => x.name), env: o.env, attempt: attemptId, fence, ...(share ? { share } : {}), ...(sn.branch ? { defaultBranch: sn.branch } : {}) })
+        // fsync off on Boat (its disks flush slowly); an ssh host keeps it on unless its config says fsync: false
+        const cmd = remoteCommand({ slot: s.slot, repo: o.repo, sha: sn.sha, base: sn.base, bundle: !!sn.bundle, dirty: sn.dirty, args, noFsync: ssh ? host?.fsync === false : true, seed: seeded, extras: sn.extras.map((x) => x.name), env: o.env, attempt: attemptId, fence, ...(share ? { share } : {}), ...(sn.branch ? { defaultBranch: sn.branch } : {}) })
         // on any kill (deadline, maxSec, silence, cancel) stop the remote process group now, not after exec returns
         const boxId = id
         const kill = killCommand(s.slot, attemptId)

@@ -27,7 +27,11 @@
 # reaching the box. slot.lock (fd 7) covers the fence check + start + run.pid, and every kill: a kill either fences an
 # attempt before it starts or finds it in run.pid.
 # CIB_CPUSET (test-broker, boat.packing): the script runs under `taskset -c $CIB_CPUSET`, so shards that share a box
-# keep to their own CPUs. CIB_UNITS, CIB_CPUS and CIB_MEM_MB tell the script its share.
+# keep to their own CPUs (none: not pinned, as on an ssh host with pin: false). CIB_UNITS, CIB_CPUS and CIB_MEM_MB tell
+# the script its share.
+# A slot's RAM scratch: /dev/shm/cib-<name>-<slot> (any <name>; airship's remote.sh uses cib-<owner__repo>-<slot> as
+# its TMPDIR). Every kill of the slot's group removes it (before a run, after it, and --kill): RAM a run left there
+# is not held while the slot is idle, on a host that is always on.
 # Stale tree check (#10): when the script ends with the slot's checkout (~/cib/<slot>/<owner__name>, the path the remote
 # scripts use) at <sha>, every tracked regular file is hashed (0.3-2 s for 7,500 files on a Boat box) and compared with <sha>.
 # A file that differs and that this run did not write (older than the run's start) is stale: git's checkout skipped
@@ -48,7 +52,8 @@
 # wrapper prints `cib-wrap: oom kill: <n> process(es) ... box memory <total> MB, lowest available <min> MB`, and one
 # `cib-wrap: oom victim: pid <pid> (<name>), <rss> MB resident, <this shard|not this shard|owner unknown>` line for
 # each kill it finds in the kernel log (dmesg, else sudo -n dmesg). test-broker reads them: a failed shard with an OOM
-# kill on its box is a box fault. CIB_PROC_DIR (tests only) replaces /proc for vmstat and meminfo.
+# kill on its box is a box fault. CIB_PROC_DIR (tests only) replaces /proc for vmstat and meminfo; CIB_SHM_DIR (tests
+# only) replaces /dev/shm.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pidf="$here/run.pid"
@@ -122,6 +127,19 @@ kill_group() {
   fi
   # the run is gone: its start ticks too (--kill prints its steal line before this)
   rm -f "$pidf" "$tokf" "$attf" "$here/run.ticks"
+  clear_scratch
+}
+
+# The slot's RAM scratch (/dev/shm/cib-*-<slot>, see the top): gone with the slot's processes. The slot is this
+# script's dir name (~/cib/<slot>); `-<slot>` at the end, so slot 1 never matches slot 11's. Only the login's own
+# entries (find -user): another login's never.
+clear_scratch() {
+  local s shm="${CIB_SHM_DIR:-/dev/shm}"
+  s=$(basename "$here")
+  case "$s" in '' | *[!0-9]*) return 0 ;; esac
+  [ -d "$shm" ] || return 0
+  find "$shm" -mindepth 1 -maxdepth 1 -user "$(id -u)" -name "cib-*-$s" -exec rm -rf {} + 2>/dev/null
+  return 0
 }
 
 # The tracked regular files of checkout <dir> that differ from its HEAD, which must be <sha>, and are not newer than
@@ -261,8 +279,8 @@ nofsync() {
 # the leftover directory.
 drop_clone() {
   local name="$1" d m p r
-  # a packed box: another slot may be running on that clone right now
-  if [ -n "${CIB_CPUSET:-}" ]; then
+  # a packed box (a share: CIB_UNITS, with or without CIB_CPUSET): another slot may be running on that clone now
+  if [ -n "${CIB_UNITS:-}" ] || [ -n "${CIB_CPUSET:-}" ]; then
     for p in "$HOME"/cib/[0-9]*/run.pid; do
       [ "$p" = "$pidf" ] && continue
       r=$(cat "$p" 2>/dev/null)
