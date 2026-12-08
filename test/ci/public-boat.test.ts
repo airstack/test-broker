@@ -297,7 +297,7 @@ test('db: a v3 file is migrated in place (jobs kept), boxes get pub_repo and env
   void DatabaseSync
 })
 
-test('db: a v4 file is migrated in place, boxes get the resume hold; test-broker\'s old boxes.db too (#46)', () => {
+test('db: a v4 file gets the resume hold columns in place and stays v4 (an older release still opens it); test-broker\'s old boxes.db too (#46)', () => {
   const path = join(tmp(), 'brokerd.db')
   const fresh = new Db(path)
   fresh.raw.exec('ALTER TABLE boxes DROP COLUMN hold_until; ALTER TABLE boxes DROP COLUMN hold_charges; PRAGMA user_version = 4')

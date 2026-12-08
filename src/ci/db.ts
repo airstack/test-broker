@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
 import { addBoxColumns, BoxTable, type BoxPatch, type BoxRow, type BoxStore } from '../core/boxes-db.ts'
 
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 4
 
 const SCHEMA = `
 CREATE TABLE jobs (
@@ -299,12 +299,14 @@ export class Db implements BoxStore {
     let db = new DatabaseSync(path)
     const v = (db.prepare('PRAGMA user_version').get() as R).user_version as number
     const hasTables = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").get()
-    // v3 → v4 in place (jobs kept): the boxes' public-lane mark and first-seen environment version
-    // v4 → v5 in place: the boxes' resume hold (#46)
-    const inPlace = hasTables && (v === 3 || v === 4)
+    db.exec('PRAGMA busy_timeout = 5000;')
+    // v3 → v4 in place (jobs kept): the boxes' public-lane mark and first-seen environment version. Box columns added
+    // since v4 (#46: the resume hold) are added on every open with no version change, so an older release still opens
+    // the file (a version it does not know would be moved aside, with the jobs)
+    const inPlace = hasTables && (v === 3 || v === SCHEMA_VERSION)
     if (inPlace) {
       addBoxColumns(db)
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+      if (v === 3) db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
     } else if (hasTables && v !== SCHEMA_VERSION) {
       db.close()
       this.movedAside = `v${v}-${now}`

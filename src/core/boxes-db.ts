@@ -72,7 +72,14 @@ const ADDED_COLUMNS: [string, string][] = [
 /** A boxes table an older build made gains any missing column (its rows are kept). */
 export function addBoxColumns(db: DatabaseSync) {
   const cols = new Set((db.prepare('PRAGMA table_info(boxes)').all() as R[]).map((c) => c.name as string))
-  for (const [c, type] of ADDED_COLUMNS) if (!cols.has(c)) db.exec(`ALTER TABLE boxes ADD COLUMN ${c} ${type}`)
+  for (const [c, type] of ADDED_COLUMNS)
+    if (!cols.has(c))
+      try {
+        db.exec(`ALTER TABLE boxes ADD COLUMN ${c} ${type}`)
+      } catch (e) {
+        // another process added it between the read and the ALTER
+        if (!/duplicate column name/i.test((e as Error).message)) throw e
+      }
 }
 
 type R = Record<string, any>
