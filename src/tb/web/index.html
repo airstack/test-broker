@@ -218,7 +218,7 @@ function liveSummary(sum) {
 const STATE_CLS = { running: "run", starting: "muted", waiting: "muted", fallback: "warn" };
 function whereCell(r) {
   const w = r.where || {};
-  if (w.kind === "local") return `<td>local · ${esc(w.host || "")}${w.cpus != null ? ` <span class="muted">(${w.cpus} CPU${w.cpus === 1 ? "" : "s"})</span>` : ""}</td>`;
+  if (w.kind === "local") return `<td>local${w.host ? " · " + esc(w.host) : ""}${w.cpus != null ? ` <span class="muted">(${w.cpus} CPU${w.cpus === 1 ? "" : "s"})</span>` : ""}</td>`;
   if (w.kind === "boat" && r.shards && r.shards.length > 1) {
     const open = state.liveOpen.has(r.id) ? "open" : "";
     return `<td><details class="shards" data-live="${esc(r.id)}" ${open}><summary>boat · ${r.shards.length} shards on ${(w.boxes || []).length} box${(w.boxes || []).length === 1 ? "" : "es"}</summary>${r.shards.map(s => `<div>${esc(s.name)} → ${esc(shortBox(s.box))}${s.state !== "running" ? ` <span class="muted">(${esc(s.state)})</span>` : ""}</div>`).join("")}</details></td>`;
@@ -229,6 +229,7 @@ function whereCell(r) {
 }
 function renderLive(st) {
   const L = st?.live;
+  if (L) for (const id of [...state.liveOpen]) if (!L.runs.some(r => r.id === id)) state.liveOpen.delete(id); // forget ended runs
   if (!L) { $("#live").innerHTML = `<h2>Live runs</h2><p class="muted" style="margin:0">${st ? "This daemon does not list live runs." : "The daemon does not answer."}</p>`; return; }
   const rows = L.runs.map(r => `<tr class="${r.open ? "click" : ""} ${r.state === "fallback" ? "fallback" : ""}" ${r.open ? `data-live-run="${esc(r.open.run)}"` : ""}>
     <td class="mono">${esc(r.id)}</td><td title="${esc(r.branch ? "branch " + r.branch : "")}">${esc(r.repo)}${r.worktree ? ` <span class="muted">· ${esc(r.worktree)}</span>` : ""}</td><td>${esc(r.suite)}</td>
