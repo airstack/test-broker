@@ -91,6 +91,9 @@ export type UsageShard = {
   waitGaveUp?: boolean
   /** what its output held, summed up as it came in: kept when the log file is compressed or deleted */
   log?: LogSummary
+  /** it ran on an ssh host (#42), `host` (box is `ssh-<host>`); none: on a Boat box */
+  kind?: 'ssh'
+  host?: string
 }
 /** a shard's output in short (src/tb/logsum.ts) */
 export type LogSummary = {
@@ -108,7 +111,8 @@ export type LogSummary = {
 }
 export type UsageRun = {
   id: string; repo: string; root: string; branch: string | null; head: string | null; tree: string | null
-  suite: string; shape: 'whole' | 'narrowed'; argsN: number; whereRan: 'boat' | 'local' | 'advised'; boatWhy: string | null
+  /** whereRan 'ssh': every shard ran on an ssh host (#42); a run with only some shards there is 'boat' */
+  suite: string; shape: 'whole' | 'narrowed'; argsN: number; whereRan: 'boat' | 'ssh' | 'local' | 'advised'; boatWhy: string | null
   startedAt: number; endedAt: number | null; exitCode: number | null; endedHow: string | null
   cpus: number; cpuMin: number | null; planHours: number | null; shards: UsageShard[] | null
   /** the hash of its suite args ('-': none; argsKey in eta.ts); null on rows from before it was kept */
@@ -177,9 +181,10 @@ export class RunsDb {
   setGit(id: string, g: { branch?: string | null; head?: string | null; tree?: string | null }) {
     this.raw.prepare('UPDATE runs SET branch = coalesce(?, branch), head = coalesce(?, head), tree = coalesce(?, tree) WHERE id = ?').run(g.branch ?? null, g.head ?? null, g.tree ?? null, id)
   }
-  endRun(id: string, e: { endedAt: number; exitCode: number | null; endedHow: string; cpuMin: number; planHours: number; shards?: UsageShard[] }) {
-    this.raw.prepare('UPDATE runs SET ended_at = ?, exit_code = ?, ended_how = ?, cpu_min = ?, plan_hours = ?, shards = coalesce(?, shards) WHERE id = ?')
-      .run(e.endedAt, e.exitCode, e.endedHow, e.cpuMin, e.planHours, e.shards ? JSON.stringify(e.shards) : null, id)
+  /** whereRan: where its shards ended up (a shard placed again may have left an ssh host) */
+  endRun(id: string, e: { endedAt: number; exitCode: number | null; endedHow: string; cpuMin: number; planHours: number; shards?: UsageShard[]; whereRan?: UsageRun['whereRan'] }) {
+    this.raw.prepare('UPDATE runs SET ended_at = ?, exit_code = ?, ended_how = ?, cpu_min = ?, plan_hours = ?, shards = coalesce(?, shards), where_ran = coalesce(?, where_ran) WHERE id = ?')
+      .run(e.endedAt, e.exitCode, e.endedHow, e.cpuMin, e.planHours, e.shards ? JSON.stringify(e.shards) : null, e.whereRan ?? null, id)
   }
   /** at daemon start: a run still open was cut by the restart (its lease or Boat run is gone); returns how many */
   closeOpen(now: number): number {

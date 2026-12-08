@@ -92,7 +92,7 @@ export class EtaModel {
   /** learn from runs.db: the passing Boat shards since `t` */
   load(db: RunsDb, t: number) {
     for (const r of db.runsSince(t)) {
-      if (r.whereRan !== 'boat' || !r.shards) continue
+      if ((r.whereRan !== 'boat' && r.whereRan !== 'ssh') || !r.shards) continue
       for (const s of r.shards as (UsageShard & { argsKey?: string })[]) {
         if (s.code !== 0 || !s.secs) continue
         this.add({ repo: r.repo, suite: r.suite, shape: r.shape, shard: s.name, argsKey: s.argsKey ?? (r.argsN ? null : '-') }, s.secs, s.how)

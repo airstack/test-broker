@@ -72,7 +72,7 @@ export function boxScores(runs: UsageRun[], now: number, c: SpeedConfig): Map<st
   type S = { box: string; secs: number; t: number }
   const byKey = new Map<string, S[]>()
   for (const r of runs) {
-    if (r.whereRan !== 'boat' || !r.shards || r.startedAt < from - near || r.startedAt > now) continue
+    if ((r.whereRan !== 'boat' && r.whereRan !== 'ssh') || !r.shards || r.startedAt < from - near || r.startedAt > now) continue
     for (const s of r.shards as (UsageShard & { argsKey?: string })[]) {
       if (s.code !== 0 || s.secs == null || s.secs < c.minSecs || s.argsKey == null || !s.box) continue
       const k = `${r.repo}|${r.suite}|${r.shape}|${s.name}|${s.argsKey}`

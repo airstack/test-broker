@@ -51,21 +51,23 @@ const USAGE = `test-broker — fast admission for local test runs (never queues)
   test-broker logs <run> [-f]           a Boat run's output; -f follows
   test-broker cancel <run>
   test-broker boxes [--json]            the Boat pool's boxes: speed score (a shard's time ÷ the same shard's on other
-        boxes; 1.0 = as fast as its peers), slow, drained; slowest first
+        boxes; 1.0 = as fast as its peers), slow, drained; slowest first. ssh hosts (ssh-<name>) are listed too
   test-broker box drain <box> [--reason "<why>"]
         no new shards on the box (its name, Boat id, or last 6 characters); it is deleted once free and the pool makes
-        a new one when it needs one. For a box you know is bad; slow boxes are found and retired on their own
+        a new one when it needs one. For a box you know is bad; slow boxes are found and retired on their own. An
+        ssh host is kept (never deleted) and gets no shards until it is undrained
   test-broker box undrain <box>         undo a drain of a box not deleted yet
   test-broker box probe <box>           a speed and health check of an idle running box now (about 15 s; a stopped
         box is not started for it). test-brokerd probes idle boxes itself after each start and every 30 min
-  test-broker reset                     quarantined Boat boxes become usable again (as stopped; their fail counts cleared)
+  test-broker reset                     quarantined Boat boxes become usable again (as stopped; ssh hosts as idle;
+        their fail counts cleared)
   test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
         Boat and local test use per day and repo (plan hours: 1 = a default box for an hour, large = 2/h), the
         costliest suites, today's box hours against the daily target (the plan's hours left over the days left), and
         steering counts; --runs lists every run (worktree, branch, suite, cost, result, steering)
 `
 
-export type Msg = { t: 'answer'; answer: Answer } | { t: 'run'; run: string; event: RunEvent } | { t: 'status'; [k: string]: unknown } | { t: 'ok' } | { t: 'reset'; boxes: number } | { t: 'boxes'; [k: string]: unknown } | { t: 'drain'; box: string; state: string; deleted: boolean } | { t: 'undrain'; box: string; was: { by: string; reason: string } } | { t: 'probe'; [k: string]: unknown } | { t: 'end' } | { t: 'error'; error: string }
+export type Msg = { t: 'answer'; answer: Answer } | { t: 'run'; run: string; event: RunEvent } | { t: 'status'; [k: string]: unknown } | { t: 'ok' } | { t: 'reset'; boxes: number } | { t: 'boxes'; [k: string]: unknown } | { t: 'drain'; box: string; state: string; deleted: boolean; kept?: boolean } | { t: 'undrain'; box: string; was: { by: string; reason: string } } | { t: 'probe'; [k: string]: unknown } | { t: 'end' } | { t: 'error'; error: string }
 
 export class Conn {
   private buf = ''
@@ -406,6 +408,7 @@ export function peekText(p: PeekInfo): string {
   if (b) {
     const what = (s: BoatPeek['shards'][number]) =>
       s.how === 'shared' || s.how === 'reused' ? `now on ${s.box} (${s.how})`
+      : s.how === 'ssh' ? `now on ssh host ${s.box}`
       : s.how === 'wait' ? `waits about ${s.startSec}s for ${s.box}`
       : s.how === 'resume' ? `resumes ${s.box} (about ${s.startSec}s)`
       : s.how === 'create' ? `creates a box (about ${s.startSec}s)`
@@ -442,7 +445,7 @@ async function cmdReset(argv: string[]): Promise<number> {
 type BoxesView = {
   speed: { mode: string; slowAt: number; clearAt: number; retireAfterMin: number; maxRetirePerDay: number; minSamples: number; stealSlowPct?: number }
   retiredToday: number
-  boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null }[]
+  boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null; kind?: 'ssh'; host?: string; unitsUsed?: number; units?: number }[]
 }
 
 export function boxesText(v: BoxesView): string {
@@ -452,6 +455,7 @@ export function boxesText(v: BoxesView): string {
   L.push(`${'box'.padEnd(w)}  ${'state'.padEnd(11)}  score  shards  probe  disk  probed  steal  note`)
   for (const b of v.boxes) {
     const note = [
+      b.kind === 'ssh' ? `ssh host ${b.host} (${b.unitsUsed ?? 0}/${b.units ?? 0} units in use)` : '',
       b.slow ? `slow${b.slowMin != null ? ` for ${b.slowMin} min` : ''}` : '',
       b.drain ? `drained (${b.drain.by}: ${b.drain.reason})` : '',
       b.infraFails ? `${b.infraFails} infra fail(s)` : '',
@@ -518,7 +522,7 @@ async function cmdBox(argv: string[]): Promise<number> {
     }
     return x.faults.length ? 1 : 0
   }
-  if (m?.t === 'drain') process.stdout.write(`${m.box}: drained; ${m.deleted ? 'it was free: deleted now' : `it is ${m.state}: deleted once free`}\n`)
+  if (m?.t === 'drain') process.stdout.write(`${m.box}: drained; ${m.kept ? 'an ssh host: no new shards until `test-broker box undrain`' : m.deleted ? 'it was free: deleted now' : `it is ${m.state}: deleted once free`}\n`)
   else if (m?.t === 'undrain') process.stdout.write(`${m.box}: undrained (was drained by ${m.was.by}: ${m.was.reason})\n`)
   else return 1
   return 0
