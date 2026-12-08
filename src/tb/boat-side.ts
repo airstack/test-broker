@@ -60,6 +60,7 @@ export function poolConfig(cfg: MachineConfig): { cfg: PoolCfg; resource: PoolRe
     // adopt this host's pool boxes (tbx-<host>-…) too
     poolHost: cfg.boat.hostId,
     infraFailLimit: 3,
+    infraFailWindowSec: cfg.boat.infraFailWindowSec,
     startsReserve: cfg.boat.startsReserve,
     pool: { ttlSec: cfg.boat.ttlSec, idleStopSec: cfg.boat.idleStopMin * 60, warmHours: null, deleteAfterDays: cfg.boat.stoppedDeleteHours / 24 },
   }
@@ -93,6 +94,11 @@ type ShardRun = {
   /** its box failed under it for a reason of Boat's (its sandbox was not ready: Boat was updating it, #26): it runs
    *  again on another box, and the box is not charged */
   notReady?: boolean
+  /** its box did not start (a resume or create that failed or timed out, #31): it is placed again, once */
+  startFault?: string | null
+  /** how many times it was placed again (a box fault, or a box that did not start); a start deadline armed for one
+   *  placement does not judge the next */
+  moves: number
 }
 
 /** how long a box Boat said was not ready (updating, #26) gets no new shards */
@@ -162,6 +168,8 @@ type Run = {
   logBytes: number
   /** end the run as not started (exit 3: the caller runs here); set while it runs */
   notStart: ((why: string) => void) | null
+  /** boxes that did not start for this run: none of its shards is placed on them again */
+  badStarts: Set<string>
   /** the tree the run tests, once the snapshot is made: HEAD, and the snapshot commit when the worktree had changes */
   tree?: { head: string; commit: string; dirty: boolean }
 }
@@ -532,9 +540,10 @@ export class BoatRuns implements BoatSide, Runs {
       id, repo: o.repo, suite: o.suite.name, owner: o.owner, events: [], subs: new Set(), done: false, doneAt: 0,
       logFile: join(this.d.stateDir, 'runs', `${id}.log`), timers: [], logBytes: 0,
       notStart: null,
+      badStarts: new Set(),
       shards: shards.map((x) => ({
         shard: x.shard, box: x.box, size: x.size, slot: x.slot, how: x.how, ac: new AbortController(), fetch: new AbortController(), why: null, ready: false, started: false, t0: this.d.now(), log: '', artifacts: null, left: false,
-        etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null,
+        etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null, moves: 0,
       })),
     }
     // the units are the run's from now on (a claim served while the run was placed holds its units under the pending name)
@@ -809,7 +818,7 @@ export class BoatRuns implements BoatSide, Runs {
         continue
       }
       const cost = Math.round(this.eta.startCost(w.key(s)))
-      const stopped = boxes.find((b) => b.state === 'stopped' && fit.includes(b.size) && !taken.has(b.name))
+      const stopped = boxes.find((b) => b.state === 'stopped' && !this.pool.resumeHeld(b.name) && fit.includes(b.size) && !taken.has(b.name))
       if (noStart()) shards.push({ name: s.name, how: 'none', box: null, startSec: null, runSec })
       else if (stopped) {
         taken.add(stopped.name)
@@ -846,7 +855,7 @@ export class BoatRuns implements BoatSide, Runs {
     for (const s of shards) want.set(s.size, (want.get(s.size) ?? 0) + 1)
     const missing: string[] = []
     for (const [size, n] of want) {
-      const have = this.pool.boxes().filter((b) => b.env === env && b.size === size && fit(b) && (b.state === 'idle' || b.state === 'stopped')).length
+      const have = this.pool.boxes().filter((b) => b.env === env && b.size === size && fit(b) && (b.state === 'idle' || (b.state === 'stopped' && !this.pool.resumeHeld(b.name)))).length
       for (let i = have; i < n; i++) missing.push(size)
     }
     // a missing box is created as part of the run (a create takes about 10 s); the start deadline still holds, so a
@@ -928,7 +937,7 @@ export class BoatRuns implements BoatSide, Runs {
         const kb = SIZE_UNITS[b] >= target ? SIZE_UNITS[b] - target : 100 + target - SIZE_UNITS[b]
         return ka - kb
       })
-      const free = (size: string, state: string) => this.pool.boxes().filter((b) => b.env === env && b.size === size && b.state === state && only.allow(b) && !this.occ.has(b.name))
+      const free = (size: string, state: string) => this.pool.boxes().filter((b) => b.env === env && b.size === size && b.state === state && !(state === 'stopped' && this.pool.resumeHeld(b.name)) && only.allow(b) && !this.occ.has(b.name))
       let size = pref[0]
       let avoid: string[] = []
       // a box that is not slow first (idle, then stopped: a resume beats a slow box), then a slow one
@@ -1105,7 +1114,8 @@ export class BoatRuns implements BoatSide, Runs {
     }
     // the deadline covers placing and starting the boxes, and is held while a box hydrates; uploads (a seed can be
     // 100 MB) have their own limit. A shard that waited for a box has its own, from when it got the box (waitForBox)
-    this.startDeadline(run, cfg.startDeadlineSec, () => run.shards.filter((s) => !(s.ready || s.wait || s.waitedSecs != null)),
+    // a shard placed again (its box did not start) has its own deadline, from then
+    this.startDeadline(run, cfg.startDeadlineSec, () => run.shards.filter((s) => !(s.ready || s.wait || s.waitedSecs != null || s.moves > 0)),
       () => run.notStart!(`not every shard was running within ${cfg.startDeadlineSec}s (plus any wait for a box to hydrate)`))
     // a shard's wait for a box does not come out of the suite's maxSec
     const waitMax = Math.max(0, ...run.shards.map((s) => (s.wait ? s.wait.limitSec + cfg.startDeadlineSec : 0)))
@@ -1454,9 +1464,17 @@ export class BoatRuns implements BoatSide, Runs {
    * the repo), once more on another box. The receipt says why.
    */
   private async shard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; env?: Record<string, string>; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
-    const first = await this.shardOn(run, s, o, snap, silentSec)
+    let first = await this.shardOn(run, s, o, snap, silentSec)
+    // its box did not start: placed again, and the try there is its first (#31)
+    let startNote: string | null = null
+    if (s.startFault) {
+      const moved = await this.startAgain(run, s, o, first)
+      if (typeof moved !== 'string') return moved
+      startNote = moved
+      first = await this.shardOn(run, s, o, snap, silentSec)
+    }
     const fault = s.boxFault
-    if (!fault) return first
+    if (!fault) return startNote && first.code === 0 && !first.reason ? { ...first, reason: startNote } : first
     const hung = s.hung
     if (s.ac.signal.aborted) {
       // a hang is the one killed shard that runs again: a new signal for the new box (a cancel or a run-wide kill sets
@@ -1487,6 +1505,42 @@ export class BoatRuns implements BoatSide, Runs {
     if (hung) this.hangVerdict(run, from, name, silentSec, second.code !== null && !s.boxFault, !!s.boxFault && s.hung)
     if (s.boxFault) return { ...second, reason: `box fault on ${from} (${fault}), and again on ${s.box} (${s.boxFault})${second.infra ? '' : ': it may be the tests, not the boxes'}` }
     return second.code === 0 ? { ...second, reason: `ran again on ${s.box} after a box fault on ${from}: ${fault}` } : second
+  }
+
+  /**
+   * The shard's box did not start (#31): place the shard again (an idle or stopped box, a wait for a busy one, or a
+   * new box; never a box that did not start for this run), with its own start deadline from now. The run's other
+   * shards go on. With no box for it, the run ends as not started, as before. Returns the note for its receipt, or
+   * the shard's result when it was not placed.
+   */
+  private async startAgain(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, first: ShardResult): Promise<string | ShardResult> {
+    const from = s.box
+    const fault = s.startFault!
+    const name = s.shard.name
+    s.startFault = null
+    s.boxFault = null
+    run.badStarts.add(from)
+    if (s.ac.signal.aborted) return first
+    const sb = o.cfg.suites[run.suite]?.boat
+    const wait: WaitCtx | undefined = sb && this.d.cfg.boat.packing ? { maxWait: () => Math.min(this.d.cfg.boat.maxWaitSec, sb.maxWaitSec ?? o.cfg.boat!.maxWaitSec), key: () => s.etaKey, pressure: this.pressure() } : undefined
+    const why = await this.moveShard(run, s, o, from, wait)
+    if (why) {
+      if (!s.ac.signal.aborted) run.notStart?.(`box ${from} did not start (${fault}), and ${name} has no other box: ${why}`)
+      return { ...first, reason: `box ${from} did not start (${fault}); no other box for ${name} (${why})` }
+    }
+    // its own start deadline from now (a wait arms one at its end instead)
+    const sec = this.d.cfg.boat.startDeadlineSec
+    const n = s.moves
+    if (!s.wait)
+      this.startDeadline(run, sec, () => (!s.ready && !s.left && s.moves === n ? [s] : []),
+        () => run.notStart?.(`${name} was not running within ${sec}s of being placed again on ${s.box} (box ${from} did not start: ${fault})`))
+    const at = s.wait ? `${s.box} (wait, about ${Math.round(s.wait.etaSec)}s)` : `${s.box}${this.d.cfg.boat.packing ? ` slot ${s.slot}` : ''} (${s.how})`
+    const say = `box ${from} did not start (${fault}); ${name} placed again on ${at}`
+    this.d.log(`run ${run.id}: ${say}`)
+    this.emit(run, { t: 'state', shard: name, state: 'retrying', message: say })
+    s.log += `\ntest-broker: ${say}\n`
+    this.emit(run, { t: 'log', shard: name, data: `test-broker: ${say}\n` })
+    return `placed again: box ${from} did not start (${fault})`
   }
 
   /**
@@ -1523,18 +1577,30 @@ export class BoatRuns implements BoatSide, Runs {
     return st ? `; the box's newest CPU steal: ${st.pct}% (${st.src}, ${Math.round((this.d.now() - st.t) / 60_000)} min ago)` : ''
   }
 
-  /** Place a shard again (no wait) on a box other than `from`; null when it has one, else why not. */
-  private async moveShard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, from: string): Promise<string | null> {
+  /** Place a shard again on a box other than `from` (and none that did not start for this run); with `wait` (packing),
+   *  a wait for a busy box may be its place (s.wait). Null when it has one, else why not. */
+  private async moveShard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, from: string, wait?: WaitCtx): Promise<string | null> {
     const env = this.envOf(o.cfg)
     const gate = await this.poolGate(env)
     if ('none' in gate) return gate.none
     const suite = o.cfg.suites[run.suite]
     const rules = suite ? this.boxRules(gate, suite) : gate
-    const only: BoxFilter = { ...rules, allow: (b) => b.name !== from && rules.allow(b) }
+    const only: BoxFilter = { ...rules, allow: (b) => b.name !== from && !run.badStarts.has(b.name) && rules.allow(b) }
     const sizes = this.d.cfg.boat.sizes as string[]
-    const r = await this.serial(() => (this.d.cfg.boat.packing ? this.pack(env, o.repo, [s.shard], only) : this.placeEach(env, o.repo, [{ shard: s.shard, size: s.size ?? sizeFor(boxUnits(s.shard), sizes)! }], only)))
+    const r = await this.serial(() => (this.d.cfg.boat.packing ? this.pack(env, o.repo, [s.shard], only, wait ?? null) : this.placeEach(env, o.repo, [{ shard: s.shard, size: s.size ?? sizeFor(boxUnits(s.shard), sizes)! }], only)))
     if ('why' in r) return r.why
     const p = r.picks[0]
+    if (p.wait) {
+      if (s.ac.signal.aborted) {
+        this.dropWait(p.wait, o.repo)
+        return s.why ?? 'cancelled'
+      }
+      // the claim is the run's from now on (as reserve makes it); its start deadline counts from the end of the wait
+      p.wait.holder = `${run.id}/${s.shard.name}`
+      if (p.wait.slot != null) this.occupy(p.box, p.wait.slot, s.shard.units, p.wait.holder, s.shard.memMb)
+      Object.assign(s, { box: p.box, size: p.size, slot: -1, how: 'wait', left: false, t0: this.d.now(), wait: p.wait, moves: s.moves + 1 })
+      return null
+    }
     if (s.ac.signal.aborted) {
       if (this.d.cfg.boat.packing) this.occupy(p.box, p.slot, s.shard.units, null)
       if (p.how !== 'shared' && !this.occ.has(p.box)) this.undoPicks([p])
@@ -1542,7 +1608,7 @@ export class BoatRuns implements BoatSide, Runs {
       return s.why ?? 'cancelled'
     }
     // its time counts from the new box (the failed try is not this box's, nor the shard's estimate's)
-    Object.assign(s, { box: p.box, size: p.size, slot: p.slot, how: p.how, left: false, t0: this.d.now() })
+    Object.assign(s, { box: p.box, size: p.size, slot: p.slot, how: p.how, left: false, t0: this.d.now(), moves: s.moves + 1 })
     if (this.d.cfg.boat.packing) this.occupy(p.box, p.slot, s.shard.units, `${run.id}/${s.shard.name}`, s.shard.memMb)
     return null
   }
@@ -1608,7 +1674,16 @@ export class BoatRuns implements BoatSide, Runs {
       try {
         await this.startBox(s.box)
       } catch (e) {
-        return this.startFailed(run, s, `box ${s.box} did not start: ${(e as Error).message}`, result)
+        const why = `box ${s.box} did not start: ${(e as Error).message}`
+        // the first box that does not start for this shard: it is placed again (shard()) and the run goes on (#31); a
+        // second one ends the run as not started. A 401 is not the box's: no other box would start either
+        if (s.moves === 0 && !sig.aborted && !isUnauthorized(e) && !this.auth.why()) {
+          this.outage.failed(s.box, why)
+          s.startFault = (e as Error).message.split('\n')[0].slice(0, 200)
+          s.boxFault = `did not start: ${s.startFault}`
+          return result(null, why, true)
+        }
+        return this.startFailed(run, s, why, result)
       }
       id = this.pool.d.db.box(s.box)?.boatId ?? null
       if (!id) return this.startFailed(run, s, `box ${s.box} has no Boat id`, result)
@@ -1875,8 +1950,9 @@ export class BoatRuns implements BoatSide, Runs {
     if (slot === 'aborted') return s.why ?? 'cancelled'
     s.waitedSecs = Math.round((this.d.now() - s.t0) / 1000)
     s.wait = null
-    // its own start deadline, from now (it covers a placing again too)
-    this.startDeadline(run, this.d.cfg.boat.startDeadlineSec, () => (!s.ready && !s.left ? [s] : []),
+    // its own start deadline, from now (it covers a placing again too; not a later one after its box did not start)
+    const n = s.moves
+    this.startDeadline(run, this.d.cfg.boat.startDeadlineSec, () => (!s.ready && !s.left && s.moves === n ? [s] : []),
       () => run.notStart?.(`${s.shard.name} was not running within ${this.d.cfg.boat.startDeadlineSec}s of the end of its wait (plus any wait for its box to hydrate)`))
     if (slot != null) {
       s.slot = slot
@@ -1885,11 +1961,12 @@ export class BoatRuns implements BoatSide, Runs {
     } else {
       s.waitGaveUp = true
       // placed again as any shard is, with no wait: idle, stopped, new
-      const only = await this.poolGate(this.envOf(o.cfg))
-      if ('none' in only) {
+      const gate = await this.poolGate(this.envOf(o.cfg))
+      if ('none' in gate) {
         run.notStart?.(`${s.shard.name} has no box after its wait`)
-        return `no box after the wait: ${only.none}`
+        return `no box after the wait: ${gate.none}`
       }
+      const only: BoxFilter = { ...gate, allow: (b) => !run.badStarts.has(b.name) && gate.allow(b) }
       const r = await this.serial(() => this.pack(this.envOf(o.cfg), o.repo, [s.shard], only))
       if ('why' in r) {
         run.notStart?.(`${s.shard.name} has no box after its wait`)

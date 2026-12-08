@@ -29,6 +29,8 @@ export class FakeBoat implements Boat {
   calls: string[] = []
   failCreate = false
   failResume = false
+  /** the next resumes throw this (Boat's own text: a timeout, or "not ready (state: updating)"); the box stays as it is */
+  resumeError: string | null = null
   /** Make the next N list() calls throw. */
   failList = 0
   /** Make the next N starts() calls throw. */
@@ -132,6 +134,7 @@ export class FakeBoat implements Boat {
     this.calls.push(`resume ${id}`)
     await this.wait('resume')
     if (this.failResume) throw new Error('boat resume failed')
+    if (this.resumeError) throw new Error(this.resumeError)
     this.spend()
     const b = this.get(id)
     b.state = 'ready'

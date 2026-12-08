@@ -130,6 +130,8 @@ export type Config = {
   shardTimeoutSec: number
   interestGraceSec: number
   infraFailLimit: number
+  /** Boat: infra failures of one box within this many seconds of its last counted one count as one (#38) */
+  infraFailWindowSec: number
   retentionDays: number
   artifactsMaxMb: number
   snapshotMaxFileMb: number
@@ -214,6 +216,7 @@ export function defaults(env: NodeJS.ProcessEnv = process.env): Config {
     shardTimeoutSec: 7200,
     interestGraceSec: 30,
     infraFailLimit: 2,
+    infraFailWindowSec: 30,
     retentionDays: 14,
     artifactsMaxMb: 200,
     snapshotMaxFileMb: 50,
@@ -318,7 +321,7 @@ export function loadConfig(path = defaultConfigPath(), env: NodeJS.ProcessEnv = 
 export const SPLIT_PATH_KEYS = ['stateDir', 'socketPath', 'profilesDir', 'boatBin', 'ghBin', 'sshBin', 'scpBin', 'githubSocketPath', 'localLockPath', 'daemonLockPath', 'runnersJson', 'releaseFile', 'layout']
 const ROOT_KEYS = new Set([
   'daemonId', 'resources', 'sshCallTimeoutSec', 'githubPollSec', 'githubFindSec', 'gitUrl', 'runnersPerRepo', 'localMaxLoadFactor', 'startsReserve',
-  'boatCallTimeoutSec', 'queueTimeoutSec', 'shardTimeoutSec', 'interestGraceSec', 'infraFailLimit', 'retentionDays', 'artifactsMaxMb', 'snapshotMaxFileMb',
+  'boatCallTimeoutSec', 'queueTimeoutSec', 'shardTimeoutSec', 'interestGraceSec', 'infraFailLimit', 'infraFailWindowSec', 'retentionDays', 'artifactsMaxMb', 'snapshotMaxFileMb',
   'bundleWaitSec', 'tickSec', 'reconcileSec', 'pruneSec', 'gitTimeoutSec', 'pool', 'local', 'trust', 'credentials', 'secrets',
 ])
 /** tuning.json: the operator's allowlist (dotted). `pool.*` = any pool key. */

@@ -89,6 +89,8 @@ test('a box charged infraFailLimit times in a row is quarantined: stopped, never
     await runOnce(h, 0, onBox(h, B))
     await h.settle()
     h.d.c.db.updateBox(A, { lastRepo: 'me/app' })
+    // failures within infraFailWindowSec (30 s) count as one (#38)
+    h.advance(60_000)
   }
   assert.equal(box(h, A).state, 'quarantined')
   assert.ok(h.boat.calls.includes(`stop ${onBox(h, A)}`))

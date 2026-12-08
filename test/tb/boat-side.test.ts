@@ -1184,7 +1184,8 @@ test('queue: a waiter that gives up and finds no box ends the run as not started
 test('infra exit codes: a box whose shards exit with one is charged and quarantined after 3 in a row; a test failure is not charged', async () => {
   const remote = `#!/usr/bin/env bash\n[ "$2" = broken ] && { echo "cannot fetch"; exit 91; }\n[ "$2" = fail ] && exit 1\nexit 0\n`
   for (const mode of ['broken', 'fail']) {
-    const t = setup({ remote, shards: [{ name: 'a', args: [mode] }], cfg: (c) => { c.boat.infraExitCodes = { 'me/app': [91] } } })
+    // infraFailWindowSec 0: each of the three quick runs counts (#38)
+    const t = setup({ remote, shards: [{ name: 'a', args: [mode] }], cfg: (c) => { c.boat.infraExitCodes = { 'me/app': [91] }; c.boat.infraFailWindowSec = 0 } })
     poolBox(t)
     await t.runs.pool.reconcile()
     const [box] = t.runs.pool.boxes().map((b) => b.name)
@@ -1214,7 +1215,10 @@ test('infra exit codes: the repo key wins over the machine map', () => {
 // ---- the warm pool (Part B)
 
 const wsetup = (o: { usage?: RunsDb } = {}) => {
-  let clock = Date.now()
+  // the tests move the clock on by minutes; a start in a UTC day's last 2 hours would cross midnight (days, the
+  // day's starts), so it starts 2 hours earlier then
+  const real = Date.now()
+  let clock = real % 86_400_000 >= 22 * 3_600_000 ? real - 2 * 3_600_000 : real
   const t = setup({ ...(o.usage ? { usage: o.usage } : {}), now: () => clock, remote: SLOT_REMOTE, shards: [{ name: 'a', units: 2, args: ['a'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large']; c.boat.idleStopMin = 8 } })
   const sweep = () => (t.runs as unknown as { sweepWarm(): Promise<unknown> }).sweepWarm()
   return { t, sweep, tick: (min: number) => (clock += min * 60_000), now: () => clock }
@@ -1242,9 +1246,11 @@ test('warm pool: idle boxes past the warm target stop after shortIdleMin; the ta
   await w.sweep()
   assert.deepEqual(states(w.t), ['stopped', 'stopped', 'stopped'], 'the warm box stops at idleStopMin')
   assert.equal(usage.boxEventsSince(0).filter((e) => e.state === 'stopping').at(-1)!.reason, 'idle')
-  const day = poolDays(usage.runsSince(0), usage.boxEventsSince(0), 0, w.now() + 1)
-  assert.equal(day.at(-1)!.earlyStops, 2)
-  assert.ok(day.at(-1)!.hours.earlyTail > 0 && day.at(-1)!.hours.tail > 0)
+  // summed over the days: the clock starts at the real time, so near midnight UTC the test spans two days
+  const days = poolDays(usage.runsSince(0), usage.boxEventsSince(0), 0, w.now() + 1)
+  const sum = (f: (d: (typeof days)[number]) => number) => days.reduce((a, d) => a + f(d), 0)
+  assert.equal(sum((d) => d.earlyStops), 2)
+  assert.ok(sum((d) => d.hours.earlyTail) > 0 && sum((d) => d.hours.tail) > 0)
 })
 
 test('warm pool: the starts guard keeps every box on idleStopMin; no activity and no load: target 0', async () => {
@@ -1340,50 +1346,124 @@ test('peek at the starts reserve: a shard that needs a box start gets none (the 
   assert.equal((await runToEnd(t, one.run)).code, 0)
 })
 
-test('a box that fails to resume ends the run as not started (exit 3, the CLI runs it here), counts toward quarantine, and Boat pauses after failures on 2 boxes', async () => {
+test('a box that fails to resume: only its shard is placed again (here a new box), the run passes; the box is charged (#31)', async () => {
   const t = setup({ shards: [{ name: 'a', args: ['ok'] }, { name: 'b', args: ['ok'] }] })
-  idleBoxes(t, 2, 'stopped')
+  poolBox(t)
+  const bad = poolBox(t, 'stopped')
   await t.runs.pool.reconcile()
   t.boat.failResume = true
   const a = await t.ask()
   assert.ok('run' in a, JSON.stringify(a))
-  const ev = t.collect(a.run)
-  await until(() => ev.some((e) => e.t === 'done'), 'done')
-  const done = ev.find((e) => e.t === 'done')!
-  assert.deepEqual(done.t === 'done' && [done.code, done.notStarted], [3, true])
-  assert.match(done.t === 'done' ? done.receipt : '', /not started: box .* did not start: boat resume failed/)
-  await t.runs.idle()
-  // the resume failures were charged to the boxes
-  assert.ok(t.runs.pool.boxes().some((b) => b.infraFails >= 1 && /resume failed/.test(b.reason ?? '')), JSON.stringify(t.runs.pool.boxes()))
-  // each shard's failed resume counts (2 boxes): a second run passes outageFails (3)
-  if (!t.runs.outage.view().paused) {
-    const a2 = await t.ask()
-    assert.ok('run' in a2, JSON.stringify(a2))
-    const ev2 = t.collect(a2.run)
-    await until(() => ev2.some((e) => e.t === 'done'), 'done 2')
-    await t.runs.idle()
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`placed again: box ${bad.name} did not start \\(boat resume failed\\)`))
+  assert.match(r.out, new RegExp(`test-broker: box ${bad.name} did not start \\(boat resume failed\\); \\w placed again on \\S+ \\(created\\)`))
+  const row = t.runs.pool.boxes().find((b) => b.name === bad.name)!
+  assert.deepEqual([row.state, row.infraFails], ['stopped', 1])
+  assert.match(row.reason ?? '', /resume failed/)
+  assert.equal(t.runs.pool.boxes().filter((b) => b.state === 'idle').length, 2, 'the good box and the new one')
+})
+
+test('a box that fails to resume, and no other box for its shard: the run ends as not started (exit 3); Boat pauses after failures on 2 boxes', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }, { name: 'b', args: ['ok'] }], cfg: (c) => (c.boat.maxBoxes = 2) })
+  idleBoxes(t, 2, 'stopped')
+  await t.runs.pool.reconcile()
+  t.boat.failResume = true
+  for (let i = 0; i < 3 && !t.runs.outage.view().paused; i++) {
+    const a = await t.ask()
+    assert.ok('run' in a, JSON.stringify(a))
+    const r = await runToEnd(t, a.run)
+    assert.equal(r.code, 3, r.receipt)
+    assert.match(r.receipt, /not started: box .* did not start.*boat resume failed/)
   }
+  assert.ok(t.runs.pool.boxes().every((b) => b.infraFails >= 1 && /resume failed/.test(b.reason ?? '')), JSON.stringify(t.runs.pool.boxes()))
   const a3 = await t.ask()
   assert.ok('why' in a3 && /^Boat paused until/.test(a3.why), JSON.stringify(a3))
   assert.equal(t.runs.status().outage.paused, true)
   assert.ok(t.logs.some((l) => /boat: paused until/.test(l)), t.logs.join('\n'))
 })
 
-test('a box that fails to resume 3 times in a row is quarantined', async () => {
-  const t = setup({ shards: [{ name: 'a', args: ['ok'] }], cfg: (c) => (c.boat.outageFails = 0) })
+test('a shard placed again has its own start deadline, from then: a start past the run\'s deadline is not a miss; a slow one is (#31)', async () => {
+  for (const late of [false, true]) {
+    const t = setup({ shards: [{ name: 'a', args: ['ok'] }], cfg: (c) => (c.boat.startDeadlineSec = 3) })
+    poolBox(t, 'stopped')
+    await t.runs.pool.reconcile()
+    t.boat.failResume = true
+    let resume!: () => void
+    t.boat.gate.resume = new Promise((r) => (resume = r))
+    let create!: () => void
+    t.boat.gate.create = new Promise((r) => (create = r))
+    const a = await t.ask()
+    assert.ok('run' in a, JSON.stringify(a))
+    const ev = t.collect(a.run)
+    // the resume fails at 2 s; the new box is up 1.5 s later (past the run's 3 s, not its own), or 4.5 s later (past its own)
+    setTimeout(resume, 2000)
+    await until(() => t.logs.some((l) => / placed again on /.test(l)), 'placed again')
+    setTimeout(create, late ? 4500 : 1500)
+    const r = await runToEnd(t, a.run)
+    if (late) {
+      assert.equal(r.code, 3, r.receipt)
+      assert.match(r.receipt, /not started: a was not running within 3s of being placed again on \S+ \(box \S+ did not start: boat resume failed\)/)
+    } else {
+      assert.equal(r.code, 0, r.receipt)
+      assert.ok(!ev.some((e) => e.t === 'state' && e.state === 'start-deadline'))
+    }
+  }
+})
+
+test('a shard placed again whose new box does not start either: the run ends as not started (#31)', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
+  const bad = poolBox(t, 'stopped')
+  await t.runs.pool.reconcile()
+  t.boat.failResume = true
+  t.boat.failCreate = true
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 3, r.receipt)
+  assert.match(r.receipt, /not started: box \S+ did not start: boat new failed/)
+  assert.match(r.out, new RegExp(`box ${bad.name} did not start \\(boat resume failed\\); a placed again on`))
+})
+
+test('a box that fails to resume 3 times in a row (minutes apart) is quarantined', async () => {
+  let now = Date.now()
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }], now: () => now, cfg: (c) => { c.boat.outageFails = 0; c.boat.maxBoxes = 1 } })
   idleBoxes(t, 1, 'stopped')
   await t.runs.pool.reconcile()
   t.boat.failResume = true
   for (let i = 0; i < 3; i++) {
     const a = await t.ask()
     if (!('run' in a)) break
-    const ev = t.collect(a.run)
-    await until(() => ev.some((e) => e.t === 'done'), `done ${i}`)
-    await t.runs.idle()
+    // the third failure quarantines it, and a new box takes its place: that run passes there
+    assert.equal((await runToEnd(t, a.run)).code, i < 2 ? 3 : 0)
+    // failures within infraFailWindowSec count as one (#38)
+    now += 60_000
   }
   const q = t.runs.pool.boxes().filter((b) => b.state === 'quarantined')
   assert.equal(q.length, 1, JSON.stringify(t.runs.pool.boxes()))
   assert.match(q[0].reason ?? '', /3 infra failures in a row; last: resume failed/)
+})
+
+test('the incident of #31: one packed box\'s resume times out; its shards go to another box, the others go on; the box is counted once and taken as idle when Boat brings it up', async () => {
+  const t = setup({ remote: SLOT_REMOTE, shards: [{ name: 'x', units: 2, args: ['x'] }, { name: 'y', units: 2, args: ['y'] }, { name: 'z', units: 2, args: ['z'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large']; c.boat.outageFails = 0 } })
+  largeBox(t)
+  const slow = largeBox(t, 'stopped')
+  await t.runs.pool.reconcile()
+  t.boat.resumeError = 'boat resume timed out after 120s'
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`placed again: box ${slow.name} did not start \\(boat resume timed out after 120s\\)`))
+  for (const s of ['x', 'y', 'z']) assert.match(r.out, new RegExp(`shard=${s} slot=`))
+  let row = t.runs.pool.boxes().find((b) => b.name === slow.name)!
+  assert.deepEqual([row.state, row.infraFails], ['stopped', 1])
+  assert.equal(t.runs.pool.resumeHeld(slow.name), true, 'not resumed again while Boat may still bring it up')
+  // Boat brings it up: reconcile takes it as idle, and the timeout is not counted
+  slow.state = 'ready'
+  await t.runs.pool.reconcile()
+  row = t.runs.pool.boxes().find((b) => b.name === slow.name)!
+  assert.deepEqual([row.state, row.infraFails], ['idle', 0])
 })
 
 // ---- box speed and drains
@@ -1615,6 +1695,8 @@ test('probe: faults charge the box; 3 in a row quarantine it', async () => {
   for (let i = 0; i < 3; i++) {
     const r = await t.runs.probeBox(b.name)
     assert.ok(!('error' in r) && r.faults.length === 1, JSON.stringify(r))
+    // faults within infraFailWindowSec of each other count as one (#38)
+    now += 60_000
   }
   assert.equal(t.runs.pool.boxes()[0].state, 'quarantined')
   assert.deepEqual(usage.boxProbesSince(0).map((p) => p.ok), [false, false, false])

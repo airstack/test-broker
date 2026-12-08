@@ -38,6 +38,9 @@ export type MachineConfig = {
     outageFails: number
     outageWindowMin: number
     outagePauseMin: number
+    /** infra failures of one box within this many seconds of its last counted one count as one (one Boat event fails
+     *  every shard on a box at once, #38); 0: each counts */
+    infraFailWindowSec: number
     /** box TTL given to `boat new` / extended on use */
     ttlSec: number
     /** a failed shard's artifacts larger than this (compressed) are not brought back */
@@ -105,7 +108,7 @@ export const STEER_LOG_ONLY: readonly SteerCheck[] = ['perWorktree']
 export const MACHINE_DEFAULTS: MachineConfig = {
   budgetFactor: 1,
   boatBin: 'boat',
-  boat: { maxBoxes: 12, startsReserve: 20, startDeadlineSec: 90, silentSec: 600, idleStopMin: 15, shortIdleMin: 2, hintTtlMin: 60, maxWaitSec: 180, stoppedDeleteHours: 48, outageFails: 3, outageWindowMin: 5, outagePauseMin: 5, ttlSec: 7 * 24 * 3600, artifactsMaxMb: 200, sizes: [...BOX_SIZES], owners: [], hostId: defaultHostId(), packing: false, infraExitCodes: {}, speed: { ...SPEED_DEFAULTS } },
+  boat: { maxBoxes: 12, startsReserve: 20, startDeadlineSec: 90, silentSec: 600, idleStopMin: 15, shortIdleMin: 2, hintTtlMin: 60, maxWaitSec: 180, stoppedDeleteHours: 48, outageFails: 3, outageWindowMin: 5, outagePauseMin: 5, infraFailWindowSec: 30, ttlSec: 7 * 24 * 3600, artifactsMaxMb: 200, sizes: [...BOX_SIZES], owners: [], hostId: defaultHostId(), packing: false, infraExitCodes: {}, speed: { ...SPEED_DEFAULTS } },
   keepDays: 14,
   compressAfterHours: 24,
   steer: { mode: 'log', checks: {}, heavyCpuMin: 15, heavyRuns: 8, sameTreeHours: 12, heavyPerWorktreePerHour: 2, sameCodeRuns: 2, sameCodeHours: 1, softAt: 0.7, fairWindowHours: 3, reserveHours: 0 },
@@ -164,7 +167,7 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
     if (!d.boat || typeof d.boat !== 'object') throw new MachineConfigError(`${where}.boat: must be an object`)
     const lim: Record<Exclude<keyof MachineConfig['boat'], 'sizes' | 'owners' | 'hostId' | 'packing' | 'infraExitCodes' | 'speed'>, [number, number]> = {
       maxBoxes: [0, 20], startsReserve: [0, 10000], startDeadlineSec: [5, 600], silentSec: [30, 86400],
-      idleStopMin: [1, 1440], shortIdleMin: [1, 1440], hintTtlMin: [1, 1440], maxWaitSec: [0, 900], stoppedDeleteHours: [1, 24 * 30], outageFails: [0, 100], outageWindowMin: [1, 120], outagePauseMin: [1, 120], ttlSec: [3600, 30 * 86400], artifactsMaxMb: [1, 2048],
+      idleStopMin: [1, 1440], shortIdleMin: [1, 1440], hintTtlMin: [1, 1440], maxWaitSec: [0, 900], stoppedDeleteHours: [1, 24 * 30], outageFails: [0, 100], outageWindowMin: [1, 120], outagePauseMin: [1, 120], infraFailWindowSec: [0, 3600], ttlSec: [3600, 30 * 86400], artifactsMaxMb: [1, 2048],
     }
     for (const [k, v] of Object.entries(d.boat)) {
       if (k === 'sizes') {
