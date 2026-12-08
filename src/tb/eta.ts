@@ -89,12 +89,12 @@ export class EtaModel {
     return Math.max(10, q(c, 0.5) - q(w, 0.5))
   }
 
-  /** learn from runs.db: the passing Boat shards since `t` */
+  /** learn from runs.db: the passing Boat shards since `t` (not an ssh host's: its times are not a Boat box's, #42) */
   load(db: RunsDb, t: number) {
     for (const r of db.runsSince(t)) {
       if (r.whereRan !== 'boat' || !r.shards) continue
       for (const s of r.shards as (UsageShard & { argsKey?: string })[]) {
-        if (s.code !== 0 || !s.secs) continue
+        if (s.code !== 0 || !s.secs || s.kind === 'ssh') continue
         this.add({ repo: r.repo, suite: r.suite, shape: r.shape, shard: s.name, argsKey: s.argsKey ?? (r.argsN ? null : '-') }, s.secs, s.how)
       }
     }

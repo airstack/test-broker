@@ -59,6 +59,7 @@ Core (`src/core/`):
 | `snapshot.ts` | the working tree as a commit (temp index), head candidates, the bundle stream |
 | `summary.ts` | shard results → the receipt (text, markdown, JSON) |
 | `shell.ts` | `q`: shell single-quoting |
+| `ssh.ts` | `spawnRun`; `SshHost`: one host over `ssh -o BatchMode=yes` with a box's calls (exec, upload, download) |
 | `wrap/cib-wrap.sh` | the generic wrapper uploaded to every remote run |
 
 test-broker (`src/tb/`):
@@ -79,6 +80,7 @@ test-broker (`src/tb/`):
 | `eta.ts` | how long a shard takes (the queue's waits, the start cost) |
 | `warm.ts` | the warm pool's target |
 | `boxspeed.ts`, `probe.ts` | box speed scores, idle-box probes, box flags (drains) |
+| `ssh-hosts.ts` | ssh hosts (#42): their rows in the pool (`ssh-<name>`, never started, stopped or deleted), their room, trial picks, and the Boat interface that sends `ssh:` ids over ssh |
 | `outage.ts` | the Boat outage pause |
 | `housekeep.ts` | the state dir's disk use (compress, delete, seeds) |
 | `logsum.ts` | a shard's output in short |
@@ -118,7 +120,7 @@ ci-broker daemon (`src/ci/daemon/`):
 | `resources.ts` | `Placement`, `Outcome`, the `Executor` interface, the kind order |
 | `exec-local.ts` | a whole mode on this machine: a `--shared` clone, container or host, job secrets by name, regular-only artifacts, `removeTree` |
 | `exec-boat.ts` | a shard on a Boat box: start, upload, run, kill, artifacts (the commands: `src/core/boat-commands.ts`) |
-| `exec-ssh.ts` | a shard on an ssh host slot; the token line on stdin |
+| `exec-ssh.ts` | a shard on an ssh host slot; the token line on stdin (`spawnRun` is in `src/core/ssh.ts`) |
 | `exec-github.ts` | a whole mode on GitHub-hosted CI: dispatch, find, poll, log, download, cancel |
 | `checks.ts` | `ci-broker check`: the profile's check shard on one resource; health updates |
 | `recovery.ts` | daemon start: re-queue running shards, kill leftovers, free slots |
@@ -331,7 +333,8 @@ not reusable.
   `ShardControl` holds shard runs until the test ends them. `gate` holds create, resume and stop (transitional
   states). `budget`, `failStarts`, `failCreate` and `unreachable` inject the rest.
 - `test/fake-ssh.ts`: real bash `ssh` and `scp` scripts. Each host is a directory used as HOME. A `<host>.down` file
-  makes it unreachable (exit 255). Every call's argv is logged, so tests can assert no token is in argv.
+  makes it unreachable (exit 255). Every call's argv is logged, so tests can assert no token is in argv. Both
+  brokers' ssh tests use it (`test/ci/ssh.test.ts`, `test/tb/ssh.test.ts`).
 - `test/fake-gh.ts`: an in-process `gh` behind the daemon's injected runner: statuses, `repo view`, `workflow run`,
   `run list/view/download/cancel`.
 - `test/fake-github-api.ts`: the trust layer's `gh api -i`, built from the answers recorded from the real API in

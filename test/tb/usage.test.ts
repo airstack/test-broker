@@ -55,7 +55,7 @@ test('usage report: per day and repo, the costliest suites, and the day target f
   db.boxEvent({ t: T0 + 3 * H, box: 'b1', size: 'large', state: 'stopped', repo: 'o/a' })
   const u = usageReport(db, { days: 1, now })
   assert.equal(u.days.length, 1)
-  assert.deepEqual(u.days[0].repos['o/a'], { runs: 2, boat: 1, local: 1, failed: 1, cpuMin: 312, shardHours: 1, boxHours: 2 })
+  assert.deepEqual(u.days[0].repos['o/a'], { runs: 2, boat: 1, ssh: 0, local: 1, failed: 1, cpuMin: 312, shardHours: 1, boxHours: 2, sshHours: 0 })
   assert.equal(u.days[0].repos['o/b'].runs, 1)
   assert.deepEqual(u.suites[0], { repo: 'o/a', suite: 'test-all', shape: 'whole', runs: 2, medianCpuMin: 240, shardHours: 1, boat: 1, local: 1, heavy: null })
   // the day's target: 100 h left at the first snapshot over the 10 days left then

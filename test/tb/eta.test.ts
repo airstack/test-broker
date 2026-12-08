@@ -56,3 +56,16 @@ test('load: passing Boat shards from runs.db; an old narrowed row (no argsKey) c
   assert.deepEqual(m.estimate(K), { p75: 200, p90: 200 })
   assert.equal(m.estimate({ ...K, argsKey: argsKey(['nothing']) })!.p75, 200)
 })
+
+test('load: ssh shards (#42) are not Boat times: neither an ssh run nor an ssh shard of a Boat run counts', () => {
+  const db = new RunsDb(':memory:')
+  const shard = (o: object) => ({ name: 'int', box: 'b', size: 'large', slot: 0, how: 'reused', units: 2, memMb: 4096, code: 0, started: true, argsKey: K.argsKey, ...o })
+  for (let i = 0; i < 5; i++) {
+    db.startRun({ id: `s${i}`, repo: 'o/r', root: '/w', suite: 'int', shape: 'narrowed', argsN: 1, whereRan: 'ssh', boatWhy: null, startedAt: 1000 + i, cpus: 4, shards: [shard({ secs: 10, box: 'ssh-h', kind: 'ssh', host: 'h' })] as never })
+    db.startRun({ id: `m${i}`, repo: 'o/r', root: '/w', suite: 'int', shape: 'narrowed', argsN: 1, whereRan: 'boat', boatWhy: null, startedAt: 2000 + i, cpus: 4, shards: [shard({ secs: 10, box: 'ssh-h', kind: 'ssh', host: 'h' })] as never })
+    db.startRun({ id: `b${i}`, repo: 'o/r', root: '/w', suite: 'int', shape: 'narrowed', argsN: 1, whereRan: 'boat', boatWhy: null, startedAt: 3000 + i, cpus: 4, shards: [shard({ secs: 100 })] as never })
+  }
+  const m = new EtaModel()
+  m.load(db, 0)
+  assert.deepEqual(m.estimate(K), { p75: 100, p90: 100 })
+})

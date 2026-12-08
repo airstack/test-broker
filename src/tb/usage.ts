@@ -2,6 +2,7 @@
 // (src/db.ts RunsDb); this module only does the arithmetic, so the report and (later) steering read the same numbers.
 import type { BoxEventRow, LogSummary, PlanRow, RunsDb, UsageRun, UsageShard } from './runs-db.ts'
 import { EARLY_STOP_REASON, EARLY_STOP_WINDOW_MS } from './warm.ts'
+import { isSshRow } from './ssh-hosts.ts'
 
 /** Boat bills a default box (4 CPUs) 1 plan hour an hour, a large one (8 CPUs) 2: one plan hour is 4 CPUs for an hour */
 export const CPUS_PER_PLAN_HOUR = 4
@@ -24,14 +25,16 @@ export function parseResources(log: string): Pick<UsageShard, 'peakRamMb' | 'cpu
 /** UTC day of a time, `2026-11-18` */
 const dayOf = (t: number) => new Date(t).toISOString().slice(0, 10)
 
-type Bucket = { runs: number; boat: number; local: number; failed: number; cpuMin: number; shardHours: number; boxHours: number }
-const bucket = (): Bucket => ({ runs: 0, boat: 0, local: 0, failed: 0, cpuMin: 0, shardHours: 0, boxHours: 0 })
+/** ssh: runs only on ssh hosts; sshHours: the hours the ssh hosts were busy (no Boat cost: a fixed monthly price, #42) */
+type Bucket = { runs: number; boat: number; ssh: number; local: number; failed: number; cpuMin: number; shardHours: number; boxHours: number; sshHours: number }
+const bucket = (): Bucket => ({ runs: 0, boat: 0, ssh: 0, local: 0, failed: 0, cpuMin: 0, shardHours: 0, boxHours: 0, sshHours: 0 })
 
 /**
  * Box hours per day and repo from the state changes: a box costs its size's rate while up; each up stretch goes to
- * the repo the box last ran (so the idle time before a stop counts against that repo, as Boat bills it).
+ * the repo the box last ran (so the idle time before a stop counts against that repo, as Boat bills it). Boat boxes
+ * only; `ssh`: the ssh hosts' busy hours instead (an hour an hour, whatever the host's size: Boat bills nothing).
  */
-export function boxHours(events: BoxEventRow[], from: number, to: number): Map<string, Map<string, number>> {
+export function boxHours(events: BoxEventRow[], from: number, to: number, ssh = false): Map<string, Map<string, number>> {
   const out = new Map<string, Map<string, number>>() // day → repo → hours
   const add = (a: number, b: number, size: string, repo: string) => {
     a = Math.max(a, from)
@@ -39,18 +42,18 @@ export function boxHours(events: BoxEventRow[], from: number, to: number): Map<s
     while (a < b) {
       const end = Math.min(b, (Math.floor(a / DAY) + 1) * DAY)
       const d = out.get(dayOf(a)) ?? new Map<string, number>()
-      d.set(repo, (d.get(repo) ?? 0) + ((end - a) / 3_600_000) * (SIZE_RATE[size] ?? 1))
+      d.set(repo, (d.get(repo) ?? 0) + ((end - a) / 3_600_000) * (ssh ? 1 : (SIZE_RATE[size] ?? 1)))
       out.set(dayOf(a), d)
       a = end
     }
   }
   const byBox = new Map<string, BoxEventRow[]>()
-  for (const e of events) byBox.set(e.box, [...(byBox.get(e.box) ?? []), e])
+  for (const e of events) if (isSshRow(e) === ssh) byBox.set(e.box, [...(byBox.get(e.box) ?? []), e])
   for (const evs of byBox.values()) {
     evs.sort((x, y) => x.t - y.t || x.id - y.id)
     for (let i = 0; i < evs.length; i++) {
       const e = evs[i]
-      if (!UP.has(e.state)) continue
+      if (ssh ? e.state !== 'busy' : !UP.has(e.state)) continue
       add(e.t, i + 1 < evs.length ? evs[i + 1].t : to, e.size, e.repo ?? '(none)')
     }
   }
@@ -88,7 +91,8 @@ export type UsageReport = {
   to: string
   days: { day: string; repos: Record<string, Bucket> }[]
   suites: { repo: string; suite: string; shape: string; runs: number; medianCpuMin: number | null; shardHours: number; boat: number; local: number; heavy: boolean | null }[]
-  today: { day: string; boxHours: number; target: number | null; hoursLeft: number | null; walletHours: number | null; daysLeft: number | null; boatLast24h: number | null; at: number | null }
+  /** sshHours: the ssh hosts' busy hours today (not Boat's: they cost a fixed monthly price) */
+  today: { day: string; boxHours: number; sshHours: number; target: number | null; hoursLeft: number | null; walletHours: number | null; daysLeft: number | null; boatLast24h: number | null; at: number | null }
   /** steering per repo and check: advised (not run), would advise (log mode: ran), confirmed (ran on a reason) */
   steer: { repo: string; check: string; advised: number; wouldAdvise: number; confirmed: number }[]
   /** with `runs`: every run in the window, newest first (the stable per-run view for agents) */
@@ -134,6 +138,8 @@ export function poolDays(runs: UsageRun[], events: BoxEventRow[], from: number, 
       } else d.startsAvoided++
     }
   }
+  // the Boat pool only: ssh hosts are always on and start nothing
+  events = events.filter((e) => !isSshRow(e))
   const byBox = new Map<string, BoxEventRow[]>()
   for (const e of events) byBox.set(e.box, [...(byBox.get(e.box) ?? []), e])
   // a restart records every box's state again: the same state twice in a row is one stretch
@@ -184,7 +190,7 @@ export type UsageRunView = {
   startedAt: string; endedAt: string | null; secs: number | null; exitCode: number | null; endedHow: string | null
   cpus: number; cpuMin: number | null; planHours: number | null; heavy: boolean | null
   steer: { checks: { check: string; mode: string; message: string }[]; advised: boolean; confirm: string | null } | null
-  shards: { name: string; box: string; size: string; units: number; memMb: number; secs: number | null; code: number | null; peakRamMb?: number; cpuMean?: number; cpuP95?: number; how?: string; waitSecs?: number; waitGaveUp?: boolean; log?: LogSummary }[] | null
+  shards: { name: string; box: string; size: string; units: number; memMb: number; secs: number | null; code: number | null; peakRamMb?: number; cpuMean?: number; cpuP95?: number; how?: string; waitSecs?: number; waitGaveUp?: boolean; log?: LogSummary; kind?: 'ssh'; host?: string }[] | null
 }
 
 const iso = (t: number | null) => (t == null ? null : new Date(t).toISOString())
@@ -197,6 +203,7 @@ export function runView(r: UsageRun): UsageRunView {
     shards: r.shards?.map((x) => ({
       name: x.name, box: x.box, size: x.size, units: x.units, memMb: x.memMb, secs: x.secs, code: x.code, ...(x.peakRamMb != null ? { peakRamMb: x.peakRamMb, cpuMean: x.cpuMean, cpuP95: x.cpuP95 } : {}),
       how: x.how, ...(x.waitSecs != null ? { waitSecs: x.waitSecs } : {}), ...(x.waitGaveUp ? { waitGaveUp: true } : {}), ...(x.log ? { log: x.log } : {}),
+      ...(x.kind === 'ssh' ? { kind: 'ssh' as const, host: x.host! } : {}),
     })) ?? null,
   }
 }
@@ -223,13 +230,16 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
     const b = at(dayOf(r.startedAt), r.repo)
     b.runs++
     if (r.whereRan === 'boat') b.boat++
+    else if (r.whereRan === 'ssh') b.ssh++
     else if (r.whereRan === 'local') b.local++
     if (r.exitCode != null && r.exitCode !== 0) b.failed++
     b.cpuMin += r.cpuMin ?? 0
     b.shardHours += r.planHours ?? 0
   }
-  for (const [day, repos] of boxHours(db.boxEventsSince(from), from, now)) for (const [repo, h] of repos) if (want(repo)) at(day, repo).boxHours += h
-  for (const d of days.values()) for (const b of Object.values(d)) Object.assign(b, { cpuMin: r2(b.cpuMin), shardHours: r2(b.shardHours), boxHours: r2(b.boxHours) })
+  const events = db.boxEventsSince(from)
+  for (const [day, repos] of boxHours(events, from, now)) for (const [repo, h] of repos) if (want(repo)) at(day, repo).boxHours += h
+  for (const [day, repos] of boxHours(events, from, now, true)) for (const [repo, h] of repos) if (want(repo)) at(day, repo).sshHours += h
+  for (const d of days.values()) for (const b of Object.values(d)) Object.assign(b, { cpuMin: r2(b.cpuMin), shardHours: r2(b.shardHours), boxHours: r2(b.boxHours), sshHours: r2(b.sshHours) })
 
   const keys = new Map<string, UsageRun[]>()
   for (const r of runs) {
@@ -247,7 +257,9 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
   }).sort((a, b) => b.shardHours - a.shardHours || (b.medianCpuMin ?? 0) - (a.medianCpuMin ?? 0))
 
   const today = dayOf(now)
-  const all = boxHours(db.boxEventsSince(Math.floor(now / DAY) * DAY), Math.floor(now / DAY) * DAY, now).get(today)
+  const todayEvents = db.boxEventsSince(Math.floor(now / DAY) * DAY)
+  const all = boxHours(todayEvents, Math.floor(now / DAY) * DAY, now).get(today)
+  const sshAll = boxHours(todayEvents, Math.floor(now / DAY) * DAY, now, true).get(today)
   const p: PlanRow | null = db.lastPlan()
   const target = dayTarget(db, now, o.reserveHours ?? 0)
   const st = new Map<string, UsageReport['steer'][number]>()
@@ -271,6 +283,7 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
     today: {
       day: today,
       boxHours: r2([...(all?.values() ?? [])].reduce((n, h) => n + h, 0)),
+      sshHours: r2([...(sshAll?.values() ?? [])].reduce((n, h) => n + h, 0)),
       target: target == null ? null : r2(target),
       hoursLeft: p ? r2(p.hoursLeft) : null,
       walletHours: p?.walletHours != null ? r2(p.walletHours) : null,
@@ -285,10 +298,12 @@ export function formatUsage(u: UsageReport): string {
   const L: string[] = []
   L.push(`test-broker usage ${u.from} .. ${u.to} (plan hours: 1 = a default box for an hour; large = 2/h)`)
   L.push('')
-  L.push('day         repo                               runs  boat local fail  cpu-min  shard-h  box-h')
+  // the ssh columns only when an ssh host ran something in the window (#42)
+  const ssh = u.days.some((d) => Object.values(d.repos).some((b) => b.ssh || b.sshHours))
+  L.push(`day         repo                               runs  boat local fail  cpu-min  shard-h  box-h${ssh ? '   ssh  ssh-h' : ''}`)
   for (const d of u.days)
     for (const [repo, b] of Object.entries(d.repos).sort(([, x], [, y]) => y.boxHours - x.boxHours))
-      L.push(`${d.day}  ${repo.padEnd(34)} ${String(b.runs).padStart(4)} ${String(b.boat).padStart(5)} ${String(b.local).padStart(5)} ${String(b.failed).padStart(4)} ${b.cpuMin.toFixed(0).padStart(8)} ${b.shardHours.toFixed(1).padStart(8)} ${b.boxHours.toFixed(1).padStart(6)}`)
+      L.push(`${d.day}  ${repo.padEnd(34)} ${String(b.runs).padStart(4)} ${String(b.boat).padStart(5)} ${String(b.local).padStart(5)} ${String(b.failed).padStart(4)} ${b.cpuMin.toFixed(0).padStart(8)} ${b.shardHours.toFixed(1).padStart(8)} ${b.boxHours.toFixed(1).padStart(6)}${ssh ? ` ${String(b.ssh).padStart(5)} ${b.sshHours.toFixed(1).padStart(6)}` : ''}`)
   L.push('')
   L.push('costliest suites (repo, suite, shape): runs, median cpu-min, shard plan hours')
   for (const s of u.suites.slice(0, 15))
@@ -311,7 +326,8 @@ export function formatUsage(u: UsageReport): string {
   L.push(
     `today (${t.day} UTC): ${t.boxHours.toFixed(1)} box hours` +
       (t.target != null ? ` of a ${t.target.toFixed(1)} h daily target (${t.hoursLeft} plan h${t.walletHours != null ? ` + ${t.walletHours} wallet h` : ''} left over ${t.daysLeft} days)` : ' (no plan snapshot yet)') +
-      (t.boatLast24h != null ? `; Boat's own last 24 h: ${t.boatLast24h} h` : ''),
+      (t.boatLast24h != null ? `; Boat's own last 24 h: ${t.boatLast24h} h` : '') +
+      (t.sshHours ? `; ssh hosts busy ${t.sshHours.toFixed(1)} h (no Boat cost)` : ''),
   )
   return L.join('\n')
 }

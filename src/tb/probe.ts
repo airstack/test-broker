@@ -118,14 +118,16 @@ export function probeScores(rows: BoxProbeRow[], now: number, ageHours: number):
     if (!a) byBox.set(r.box, (a = []))
     a.push(r)
   }
-  const per = new Map<string, { size: string; cpu: number; disk: number; probes: number; last: number }>()
+  // `ssh:<size>`: an ssh host (#42), scored against the Boat boxes of that size and never one of their peers
+  const per = new Map<string, { size: string; ssh: boolean; cpu: number; disk: number; probes: number; last: number }>()
   for (const [box, a] of byBox) {
     const l = a.sort((x, y) => x.t - y.t).slice(-3)
-    per.set(box, { size: l[l.length - 1].size, cpu: median(l.map((x) => x.cpu1! + x.cpuN!)), disk: median(l.map((x) => x.write! + x.read!)), probes: l.length, last: l[l.length - 1].t })
+    const z = l[l.length - 1].size
+    per.set(box, { size: z.replace(/^ssh:/, ''), ssh: z.startsWith('ssh:'), cpu: median(l.map((x) => x.cpu1! + x.cpuN!)), disk: median(l.map((x) => x.write! + x.read!)), probes: l.length, last: l[l.length - 1].t })
   }
   const out = new Map<string, ProbeScore>()
   for (const [box, p] of per) {
-    const others = [...per].filter(([b, x]) => b !== box && x.size === p.size).map(([, x]) => x)
+    const others = [...per].filter(([b, x]) => b !== box && !x.ssh && x.size === p.size).map(([, x]) => x)
     if (others.length < 2) continue
     const cpu = p.cpu / median(others.map((x) => x.cpu))
     const disk = p.disk / median(others.map((x) => x.disk))

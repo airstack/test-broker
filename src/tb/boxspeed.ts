@@ -69,16 +69,17 @@ const median = (a: number[]) => {
 export function boxScores(runs: UsageRun[], now: number, c: SpeedConfig): Map<string, BoxScore> {
   const from = now - c.ageHours * 3_600_000
   const near = c.nearHours * 3_600_000
-  type S = { box: string; secs: number; t: number }
+  /** ssh: a shard on an ssh host (#42): scored against Boat boxes, never a peer of one */
+  type S = { box: string; secs: number; t: number; ssh: boolean }
   const byKey = new Map<string, S[]>()
   for (const r of runs) {
-    if (r.whereRan !== 'boat' || !r.shards || r.startedAt < from - near || r.startedAt > now) continue
+    if ((r.whereRan !== 'boat' && r.whereRan !== 'ssh') || !r.shards || r.startedAt < from - near || r.startedAt > now) continue
     for (const s of r.shards as (UsageShard & { argsKey?: string })[]) {
       if (s.code !== 0 || s.secs == null || s.secs < c.minSecs || s.argsKey == null || !s.box) continue
       const k = `${r.repo}|${r.suite}|${r.shape}|${s.name}|${s.argsKey}`
       let a = byKey.get(k)
       if (!a) byKey.set(k, (a = []))
-      a.push({ box: s.box, secs: s.secs, t: r.startedAt })
+      a.push({ box: s.box, secs: s.secs, t: r.startedAt, ssh: s.kind === 'ssh' })
     }
   }
   const ratios = new Map<string, { t: number; r: number }[]>()
@@ -86,7 +87,8 @@ export function boxScores(runs: UsageRun[], now: number, c: SpeedConfig): Map<st
     if (new Set(a.map((x) => x.box)).size < 3) continue
     for (const s of a) {
       if (s.t < from) continue
-      const others = a.filter((x) => x.box !== s.box && Math.abs(x.t - s.t) <= near)
+      // the peers are Boat boxes only: a Boat box against Boat boxes, an ssh host against Boat boxes
+      const others = a.filter((x) => !x.ssh && x.box !== s.box && Math.abs(x.t - s.t) <= near)
       if (others.length < 3 || new Set(others.map((x) => x.box)).size < 2) continue
       let l = ratios.get(s.box)
       if (!l) ratios.set(s.box, (l = []))

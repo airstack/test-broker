@@ -82,7 +82,7 @@ export function unitsPerAgent(db: RunsDb, repo: string, now: number): number | n
   if (!runs.length) return null
   const spans: { a: number; b: number; units: number }[] = []
   for (const r of runs)
-    for (const s of r.whereRan === 'boat' ? (r.shards ?? []) : []) {
+    for (const s of r.whereRan === 'boat' ? (r.shards ?? []).filter((x) => x.kind !== 'ssh') : []) {
       if (!s.secs || !s.started) continue
       const a = r.startedAt + (s.waitSecs ?? 0) * 1000
       spans.push({ a, b: a + s.secs * 1000, units: s.units })

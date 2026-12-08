@@ -1,56 +1,18 @@
 // One shard on an ssh host slot: upload the wrapper + the profile script (+ the snapshot bundle) to ~/cib/<slot>/ with
-// scp, run the wrapper over `ssh -o BatchMode=yes -o ServerAliveInterval=15 <host>`, kill the slot's process group on
-// cancel/timeout or a lost connection, then bring the profile's artifacts back. With `githubTokenCmd` the token is the
+// scp, run the wrapper over `ssh <SSH_OPTS> <host>` (BatchMode, a known host key, no forwarding), kill the slot's
+// process group on cancel/timeout or a lost connection, then bring the profile's artifacts back. With `githubTokenCmd` the token is the
 // first line of the ssh process's stdin (CIB_TOKEN_LINE=1): never in argv, never stored.
-import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Config, ResourceCfg } from '../config.ts'
 import type { JobRow } from '../db.ts'
 import { artifactsCommand, killCommand, remoteCommand } from '../../core/boat-commands.ts'
+import { SSH_OPTS, spawnRun, type RunResult } from '../../core/ssh.ts'
 import type { RemoteBundles } from './exec-boat.ts'
 import type { Executor, Outcome, RunCtx } from './resources.ts'
 
-export type RunResult = { code: number; out: string }
-
-/**
- * Run a command; resolves with its exit code (null exit → 255 for ssh-like "no status", 124 on timeout). Output goes to
- * `onData` and is kept (capped) in `out`. `stdin` is written then closed; without it stdin is closed at once.
- */
-export function spawnRun(bin: string, args: string[], o: { stdin?: string; onData?: (s: string) => void; signal?: AbortSignal; timeoutSec?: number; keep?: number } = {}): Promise<RunResult> {
-  return new Promise((resolve) => {
-    let out = ''
-    const keep = o.keep ?? 1 << 20
-    let p: ReturnType<typeof spawn>
-    try {
-      p = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] })
-    } catch (e) {
-      return resolve({ code: 127, out: (e as Error).message })
-    }
-    const on = (d: Buffer) => {
-      const s = d.toString()
-      if (out.length < keep) out += s
-      o.onData?.(s)
-    }
-    p.stdout!.on('data', on)
-    p.stderr!.on('data', on)
-    p.stdin!.on('error', () => {})
-    p.stdin!.end(o.stdin ?? '')
-    let timedOut = false
-    const t = o.timeoutSec ? setTimeout(() => ((timedOut = true), p.kill('SIGKILL')), o.timeoutSec * 1000) : null
-    const abort = () => p.kill('SIGTERM')
-    if (o.signal?.aborted) abort()
-    o.signal?.addEventListener('abort', abort, { once: true })
-    p.on('error', (e) => on(Buffer.from(`${bin}: ${e.message}\n`)))
-    p.on('close', (code) => {
-      if (t) clearTimeout(t)
-      o.signal?.removeEventListener('abort', abort)
-      resolve({ code: timedOut ? 124 : (code ?? 255), out })
-    })
-  })
-}
-
-const SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15']
+// moved to src/core/ssh.ts (test-broker's ssh hosts use them too)
+export { spawnRun, type RunResult } from '../../core/ssh.ts'
 
 /** One line per fact: disk_free_gb, sudo (yes|no), mem_kb, nproc. */
 export const REPORT_SCRIPT = [
@@ -105,7 +67,7 @@ export class SshExecutor implements Executor {
     return spawnRun(this.cfg.sshBin, [...SSH_OPTS, host, cmd], { timeoutSec: this.cfg.sshCallTimeoutSec, ...o })
   }
   private scp(from: string, to: string): Promise<RunResult> {
-    return spawnRun(this.cfg.scpBin, ['-q', '-o', 'BatchMode=yes', from, to], { timeoutSec: Math.max(this.cfg.sshCallTimeoutSec, 600) })
+    return spawnRun(this.cfg.scpBin, ['-q', ...SSH_OPTS, from, to], { timeoutSec: Math.max(this.cfg.sshCallTimeoutSec, 600) })
   }
 
   /** The token for the remote script: the `secret` (a job secret), or `githubTokenCmd` (single). null with neither. Throws when it can't be had. */
