@@ -212,7 +212,7 @@ export class Checks {
     }
     release()
     if (out.notStarted) {
-      if (placement.box && placement.how === 'resumed') c.pool?.charge(placement.box, out.reason ?? 'resume failed')
+      // no charge here: the pool charged a failed resume itself (Jobs.shardEnded)
       return finish(null, null, `not checked: ${out.reason ?? 'the resource did not start'}`, report)
     }
     if (ac.signal.aborted && outer?.aborted) return finish(null, null, 'not checked: the check was cancelled', report)

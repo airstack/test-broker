@@ -1472,6 +1472,55 @@ test('the incident of #31: one packed box\'s resume times out; its shards go to 
   assert.deepEqual([row.state, row.infraFails], ['idle', 0])
 })
 
+test('a resume Boat answers "not ready (state: updating)": the shard is placed again, the box is not charged and not resumed again for a while (#38, #46)', async () => {
+  const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
+  const bad = poolBox(t, 'stopped')
+  await t.runs.pool.reconcile()
+  t.boat.resumeError = `boat resume failed (1): {"code":"machine_not_running","error":"Sandbox ${bad.id} is not ready (state: updating).","status":409}`
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, new RegExp(`placed again: box ${bad.name} did not start \\(.*not ready \\(state: updating\\)`))
+  assert.match(r.out, new RegExp(`a placed again on \\S+ \\(created\\)`))
+  const row = t.runs.pool.boxes().find((b) => b.name === bad.name)!
+  assert.deepEqual([row.state, row.infraFails], ['stopped', 0])
+  assert.match(row.reason ?? '', /Boat says the sandbox is not ready/)
+  assert.equal(t.runs.pool.resumeHeld(bad.name), true)
+})
+
+test('a shard placed again through a wait for a busy box (#31): it runs there once the box frees; the wait does not come out of the suite\'s maxSec (#46)', async () => {
+  // run one holds the only idle box for 5 s; run two (maxSec 3 s) resumes the stopped box, which fails
+  const { t, learn } = qsetup({ hold: 5, maxWait: 0 })
+  largeBox(t)
+  const bad = largeBox(t, 'stopped')
+  await t.runs.pool.reconcile()
+  learn(1)
+  const one = await t.ask()
+  assert.ok('run' in one, JSON.stringify(one))
+  const busy = t.runs.pool.boxes().find((b) => b.state === 'busy')!.name
+  const doc = { boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', units: 4, args: ['hold', '1'] }] } } } }
+  const cfg = parseRepoConfig(doc, t.work)
+  cfg.suites.all.boat!.maxSec = 3
+  t.boat.failResume = true
+  let resume!: () => void
+  t.boat.gate.resume = new Promise((r) => (resume = r))
+  const two = await t.runs.tryRun({ repo: 'me/app', cfg, suite: cfg.suites.all, args: [], owner: 'c2' })
+  assert.ok('run' in two, JSON.stringify(two))
+  assert.ok(t.logs.some((l) => l.includes(`${bad.name}`) && l.includes('(resumed)')), t.logs.join('\n'))
+  // the shard may wait now: placed again, it waits for the busy box rather than start a new one
+  t.mc.boat.maxWaitSec = 180
+  resume()
+  const r2 = await runToEnd(t, two.run)
+  assert.equal(r2.code, 0, r2.out + r2.receipt)
+  assert.match(r2.out, new RegExp(`box ${bad.name} did not start \\(boat resume failed\\); a placed again on ${busy} \\(wait, about`))
+  assert.match(r2.receipt, new RegExp(`placed again: box ${bad.name} did not start`))
+  assert.doesNotMatch(r2.receipt, /maxSec/)
+  assert.match(r2.out, /shard=hold slot=0/)
+  assert.equal((await runToEnd(t, one.run)).code, 0)
+  assert.deepEqual(t.runs.pool.boxes().map((b) => b.name).sort(), [bad.name, busy].sort(), 'no box was created')
+})
+
 // ---- box speed and drains
 
 const setScores = (t: ReturnType<typeof setup>, m: Record<string, number>) => {

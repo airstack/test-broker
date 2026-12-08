@@ -174,6 +174,8 @@ type Run = {
   notStart: ((why: string) => void) | null
   /** boxes that did not start for this run: none of its shards is placed on them again */
   badStarts: Set<string>
+  /** when the suite's maxSec kills the run (Date.now() time); a shard placed again through a wait moves it on */
+  maxEnd: number
   /** the tree the run tests, once the snapshot is made: HEAD, and the snapshot commit when the worktree had changes */
   tree?: { head: string; commit: string; dirty: boolean }
 }
@@ -545,6 +547,7 @@ export class BoatRuns implements BoatSide, Runs {
       logFile: join(this.d.stateDir, 'runs', `${id}.log`), timers: [], logBytes: 0,
       notStart: null,
       badStarts: new Set(),
+      maxEnd: 0,
       shards: shards.map((x) => ({
         shard: x.shard, box: x.box, size: x.size, slot: x.slot, how: x.how, ac: new AbortController(), fetch: new AbortController(), why: null, ready: false, started: false, t0: this.d.now(), log: '', artifacts: null, left: false,
         etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null, moves: 0,
@@ -1047,7 +1050,8 @@ export class BoatRuns implements BoatSide, Runs {
     while (this.pool.liveCount() + sizes.length > max) {
       const victim = this.pool
         .boxes()
-        .filter((b) => (b.state === 'idle' || b.state === 'stopped') && !(b.env === env && sizes.includes(b.size)))
+        // a held box is not free: Boat may still be starting it (BoatPool.evict)
+        .filter((b) => (b.state === 'idle' || (b.state === 'stopped' && !this.pool.resumeHeld(b.name))) && !(b.env === env && sizes.includes(b.size)))
         .sort((x, y) => rank(x.state) - rank(y.state) || x.lastUsed - y.lastUsed)[0]
       if (!victim || !this.pool.evict(victim.name, `make room for ${env} ${sizes.join(', ')} box(es)`)) return false
     }
@@ -1125,8 +1129,18 @@ export class BoatRuns implements BoatSide, Runs {
     this.startDeadline(run, cfg.startDeadlineSec, () => run.shards.filter((s) => !(s.ready || s.wait || s.waitedSecs != null || s.moves > 0)),
       () => run.notStart!(`not every shard was running within ${cfg.startDeadlineSec}s (plus any wait for a box to hydrate)`))
     // a shard's wait for a box does not come out of the suite's maxSec
+    // (nor does the wait of a shard placed again: startAgain moves run.maxEnd on)
     const waitMax = Math.max(0, ...run.shards.map((s) => (s.wait ? s.wait.limitSec + cfg.startDeadlineSec : 0)))
-    run.timers.push(setTimeout(() => abortAll(`over the suite's maxSec (${sb.maxSec}s)`), (sb.maxSec + waitMax) * 1000))
+    run.maxEnd = Date.now() + (sb.maxSec + waitMax) * 1000
+    const overMax = () => {
+      if (run.done) return
+      const left = run.maxEnd - Date.now()
+      if (left <= 0) return abortAll(`over the suite's maxSec (${sb.maxSec}s)`)
+      const t = setTimeout(overMax, left)
+      t.unref?.()
+      run.timers.push(t)
+    }
+    run.timers.push(setTimeout(overMax, (sb.maxSec + waitMax) * 1000))
     for (const t of run.timers) t.unref?.()
     // the snapshot and the box starts go on together
     const snap = (async () => {
@@ -1538,7 +1552,9 @@ export class BoatRuns implements BoatSide, Runs {
     // its own start deadline from now (a wait arms one at its end instead)
     const sec = this.d.cfg.boat.startDeadlineSec
     const n = s.moves
-    if (!s.wait)
+    // its wait does not come out of the suite's maxSec (as for a wait at the start)
+    if (s.wait) run.maxEnd += (s.wait.limitSec + sec) * 1000
+    else
       this.startDeadline(run, sec, () => (!s.ready && !s.left && s.moves === n ? [s] : []),
         () => run.notStart?.(`${name} was not running within ${sec}s of being placed again on ${s.box} (box ${from} did not start: ${fault})`))
     const at = s.wait ? `${s.box} (wait, about ${Math.round(s.wait.etaSec)}s)` : `${s.box}${this.d.cfg.boat.packing ? ` slot ${s.slot}` : ''} (${s.how})`

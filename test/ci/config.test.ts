@@ -44,6 +44,19 @@ test('a daemonId that would break box names is refused', () => {
   assert.throws(() => loadConfig(p, { HOME: '/h' }), /daemonId/)
 })
 
+test('infraFailLimit and infraFailWindowSec are checked for type and range (#46)', () => {
+  const d = mkdtempSync(join(tmpdir(), 'cib-'))
+  const p = join(d, 'config.json')
+  const load = (o: object) => {
+    writeFileSync(p, JSON.stringify(o))
+    return loadConfig(p, { HOME: '/h' })
+  }
+  for (const v of [0, -1, 2.5, '2', null, 101]) assert.throws(() => load({ infraFailLimit: v }), /infraFailLimit must be a whole number from 1 to 100/, String(v))
+  for (const v of [-1, '30', null, 3601]) assert.throws(() => load({ infraFailWindowSec: v }), /infraFailWindowSec must be a number from 0 to 3600/, String(v))
+  const c = load({ infraFailLimit: 3, infraFailWindowSec: 0 })
+  assert.deepEqual([c.infraFailLimit, c.infraFailWindowSec], [3, 0])
+})
+
 test('no resources key → local + boat for every profile, boat maxBoxes 10', () => {
   const c = loadConfig('/nonexistent', { HOME: '/h' })
   assert.deepEqual(resolveResources(c), [

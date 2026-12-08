@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { boxName, inWarmHours, parseBoxName, parseLegacyName } from '../../src/core/boatpool.ts'
+import { BoatPool, boxName, inWarmHours, parseBoxName, parseLegacyName } from '../../src/core/boatpool.ts'
 import { harness } from '../harness.ts'
 
 test('box names: cib-<daemonId>-<env>-<size>-<rand6>; another daemon\'s and v0.1 names are told apart', () => {
@@ -298,4 +298,86 @@ test('a resume that times out is counted once, the box is not resumed again for 
   row = pool.boxes()[0]
   assert.deepEqual([row.state, row.infraFails, row.reason], ['idle', 0, null])
   assert.equal(pool.resumeHeld(bx.name), false)
+})
+
+const TIMEOUT = 'boat resume timed out after 120s'
+
+test('the resume hold is on the box\'s row: after a restart the box is still not resumed, and its charge is still taken back when it comes up (#46)', async () => {
+  const h = harness({ cfg: { infraFailLimit: 3 } })
+  const bx = h.boat.addBox('cib-tst-acme-default-aaaaaa', 'stopped')
+  await h.d.c.pool!.reconcile()
+  h.boat.resumeError = TIMEOUT
+  await h.d.c.pool!.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  await assert.rejects(h.d.c.pool!.start(bx.name), /timed out/)
+  // a restart: a new pool on the same DB, nothing in memory
+  const pool = new BoatPool(h.d.c.pool!.d)
+  assert.equal(pool.resumeHeld(bx.name), true)
+  const r = await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  assert.ok('box' in r && r.how === 'created', JSON.stringify(r))
+  bx.state = 'ready'
+  await pool.reconcile()
+  const row = pool.boxes().find((b) => b.name === bx.name)!
+  assert.deepEqual([row.state, row.infraFails, row.holdUntil, row.holdCharges], ['idle', 0, null, 0])
+})
+
+test('a box whose resume timed out comes up after the hold ended: its charges are still taken back (#46)', async () => {
+  const h = harness({ cfg: { infraFailLimit: 3 } })
+  const bx = h.boat.addBox('cib-tst-acme-default-aaaaaa', 'stopped')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  h.boat.resumeError = TIMEOUT
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] }), { box: bx.name, how: 'resumed' })
+    await assert.rejects(pool.start(bx.name), /timed out/)
+    // past the hold: it is resumed again, and a second timeout counts again
+    h.advance(11 * 60_000)
+    assert.equal(pool.resumeHeld(bx.name), false)
+  }
+  let row = pool.boxes()[0]
+  assert.deepEqual([row.state, row.infraFails, row.holdCharges], ['stopped', 2, 2])
+  h.advance(30 * 60_000)
+  bx.state = 'ready'
+  await pool.reconcile()
+  row = pool.boxes()[0]
+  assert.deepEqual([row.state, row.infraFails, row.holdCharges, row.reason], ['idle', 0, 0, null])
+  assert.ok(h.logs.some((l) => l.includes('those 2 failures are not counted')), h.logs.join('\n'))
+})
+
+test('a pass (resetFails) leaves nothing to take back: a later failure stays counted when the box comes up (#46)', async () => {
+  const h = harness({ cfg: { infraFailLimit: 3 } })
+  const bx = h.boat.addBox('cib-tst-acme-default-aaaaaa', 'stopped')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  h.boat.resumeError = TIMEOUT
+  await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  await assert.rejects(pool.start(bx.name), /timed out/)
+  pool.resetFails(bx.name)
+  h.advance(60_000)
+  pool.charge(bx.name, 'no exit status')
+  bx.state = 'ready'
+  await pool.reconcile()
+  assert.deepEqual([pool.boxes()[0].state, pool.boxes()[0].infraFails], ['idle', 1])
+})
+
+test('a held box keeps its place under maxBoxes: it is not deleted to make room while Boat may still start it (#46)', async () => {
+  const h = harness({ resources: [{ id: 'boat', kind: 'boat', profiles: ['*'], maxBoxes: 2 }] })
+  const held = h.boat.addBox('cib-tst-acme-default-aaaaaa', 'stopped')
+  h.boat.addBox('cib-tst-acme-large-bbbbbb', 'ready')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  pool.setState('cib-tst-acme-large-bbbbbb', 'busy')
+  h.boat.resumeError = TIMEOUT
+  await pool.place({ env: 'acme', size: 'default', repo: 'me/app', avoid: [] })
+  await assert.rejects(pool.start(held.name), /timed out/)
+  assert.equal(pool.resumeHeld(held.name), true)
+  // another size at maxBoxes: the held box would be the one to delete; it is not
+  const r = await pool.place({ env: 'acme', size: 'xlarge', repo: 'me/app', avoid: [] })
+  assert.ok('none' in r && /at maxBoxes \(2\)/.test(r.none), JSON.stringify(r))
+  assert.equal(pool.evict(held.name, 'test'), false)
+  const c = await pool.placeForCheck('other', 'me/app', true)
+  assert.ok('none' in c && /at maxBoxes/.test(c.none), JSON.stringify(c))
+  assert.deepEqual(pool.boxes().map((b) => b.name).sort(), [held.name, 'cib-tst-acme-large-bbbbbb'])
+  // after the hold it is free again
+  h.advance(11 * 60_000)
+  assert.equal(pool.evict(held.name, 'test'), true)
 })

@@ -420,7 +420,8 @@ export class Jobs {
     if (why === 'timeout') end('failed', null, `timeout after ${c.cfg.shardTimeoutSec}s`)
     else if (why === 'cancel' || job.state === 'cancelling' || isTerminal(job.state)) end(job.error ? 'error' : 'cancelled', null, job.error ?? 'cancelled')
     else if (out.notStarted) {
-      if (p.box && p.how === 'resumed') c.pool?.charge(p.box, out.reason ?? 'resume failed')
+      // no charge here: the pool charged a failed resume itself (not a 401, a Boat "updating" answer, or a timeout
+      // again within its hold), and a trust refusal is not the box's
       // the queue clock keeps running: a shard whose box never starts must still reach queueTimeoutSec
       requeue({ queuedAt: shard.queuedAt }, out.reason ?? 'the resource did not start')
     } else {
