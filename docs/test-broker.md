@@ -375,3 +375,119 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 - Code: `src/tb/`, on top of the shared `src/core/` (the Boat CLI wrapper, the box pool, the remote wrapper,
   snapshots and receipts). It never imports `src/ci/`.
 
+
+## ssh hosts (#42)
+
+An ssh host is an always-on machine (a VPS) that runs shards over ssh, beside the Boat pool. It costs a fixed monthly
+price and needs no box start, so test-broker uses it **before** Boat. It is **off** unless the machine config names
+hosts and sets a mode.
+
+### Config
+
+Machine config (`~/.config/test-broker/config.json`), key `ssh`:
+
+```json
+{
+  "ssh": {
+    "mode": "trial",
+    "trialShare": 0.2,
+    "hosts": [{ "name": "godlike", "host": "godlike-ny", "user": "tb", "cpus": 8, "memGb": 14, "slots": 2 }]
+  }
+}
+```
+
+| key | meaning |
+|---|---|
+| `mode` | `off` (default): no host is used. `trial`: only a share of the runs puts its shards on the hosts first; the rest run on Boat as before. `on`: every run puts its shards on the hosts first, then on Boat. |
+| `trialShare` | `trial`: the share of runs (0-1, default 0.2) that use the hosts, spread evenly (0.2: every 5th run). |
+| `minFreeGb` | a shard does not start on a host with less free disk in the home (default 10). It goes to another host or Boat. |
+| `sshBin`, `scpBin` | the `ssh` and `scp` commands (default `ssh`, `scp`). |
+| `hosts[].name` | 1-31 lowercase letters, digits or `-`. The host's box is `ssh-<name>`. |
+| `hosts[].host` | an ssh alias (`~/.ssh/config`) or a host name, such as a Tailscale name. |
+| `hosts[].user` | the login. Default: the alias's, else the local user. |
+| `hosts[].cpus`, `hosts[].memGb` | what shards may use there. Units are 2 CPUs each, as on Boat (8 CPUs = 4 units). Leave some RAM for the system (16 GB host: `memGb` 14). |
+| `hosts[].slots` | the most shards at once. Default: as many as fit with `boat.packing` on, else 1. |
+
+A repo opts out with `.test-broker.json` `boat.ssh: false`; a suite with its own `boat.ssh: false`. Both then run on
+Boat only. The daemon reads the config at start: restart it after a change (`systemctl --user restart test-brokerd`).
+
+### What happens
+
+- **Placement.** At an ask, the run's shards go to the hosts first: biggest first, each to the host where it leaves
+  the fewest units spare (a host that is not slow first). A host takes a shard while it has the shard's units in a
+  row, its RAM (`memGb`), and a free slot. The shards that do not fit go to Boat as before (packing, waits, starts).
+  8 CPUs / 14 GB takes 2 shards of `units: 2, memGb: 5`, or one e2e shard of `memGb` 11. A shard bigger than every
+  host goes to Boat.
+- **Slots.** Each shard on a host gets its own slot dir (`~/cib/<slot>`, slot = its first unit), its own CPUs
+  (`taskset`, `CIB_CPUSET`) and `CIB_SLOT`, `CIB_UNITS`, `CIB_CPUS`, `CIB_MEM_MB`, as with `boat.packing`, also when
+  the host runs one shard at a time. More than one slot needs a remote script that keeps its slots apart (ports,
+  scratch dirs, containers): the same rule as `boat.packing`. fsync stays on (Boat turns it off: its disks flush
+  slowly).
+- **Code.** The same path as Boat: the seed bundle (the base, or the part the host's clone lacks), the run's snapshot
+  bundle, and each extra repo's bundle (`boat.extraRepos`). A host needs **no GitHub login**, and test-broker never
+  clones from GitHub there. A remote script that fetches from `origin` fails on a host as it fails on a Boat box.
+- **Clean state.** A host is not fresh like a new Boat box. Before each shard, test-broker runs a slot prep over ssh:
+  it makes the slot dir, kills what an earlier run left in the slot's process group (`cib-wrap.sh --kill`), removes
+  the slot's old bundles and artifacts tarball, and reads the free disk. The clones (`~/cib/repos`), the slot
+  checkouts and the package caches stay: warm on purpose. The wrapper kills the slot's group again when the script
+  ends. Containers a suite starts are the remote script's to remove (test-broker does not touch Docker).
+- **Faults.** A lost connection (ssh exits 255, or no exit status) is a **host fault**: the host is charged, the
+  slot's group is killed, and the shard runs again on another host or on Boat (the box-fault path). A host that does
+  not answer, or has too little free disk, before the shard runs: charged, and the shard is placed again on another
+  host, then Boat; the run is not failed for it. Infra exit codes, I/O faults, OOM kills, hangs, stale trees and
+  incomplete installs work as on a Boat box. Charges follow the same rules (`infraFailLimit` 3 in a row,
+  `boat.infraFailWindowSec`). A test command that exits 255 itself looks like a lost connection: it runs once more
+  elsewhere, then the receipt says `it may be the tests, not the boxes`.
+- **Quarantine** takes a host out of use. It is never stopped or deleted. `test-broker reset` brings it back (as
+  idle).
+- **Drains.** `test-broker box drain ssh-<name>` (or `<name>`): no new shards; the host is kept (never deleted) until
+  `test-broker box undrain`. A retire for speed drains it the same way.
+- **Probes and speed.** An idle host is probed over ssh like an idle Boat box (after `probeIdleSec`, then every
+  `probeEveryMin`). Its probe score is against the Boat boxes with as many CPUs (8 CPUs: `large`). Its run score
+  compares its shard times with the same shards on Boat boxes. `test-broker boxes` shows both.
+- **Boat down.** When Boat is signed out or paused, a run whose shards all fit on hosts still runs there. One that
+  needs Boat gets the Boat reason, as before.
+- **Records.** runs.db: a run with every shard on hosts has `where` `ssh` (else `boat`); each such shard has
+  `kind: "ssh"` and `host`, and its box is `ssh-<name>`. A host costs **no Boat plan hours**: its shards add none,
+  and its busy time is not in the box hours or the Boat pool. `test-broker usage` shows ssh runs and the hosts' busy
+  hours apart (`ssh`, `ssh-h`, and `ssh hosts busy … h` today). `test-broker status` has `ssh` (mode and hosts), each
+  host in `boxes` (`kind`, `host`, units and RAM used), and `kind`/`host` on each run's shards on a host. `test-broker
+  ask` shows a shard that fits on a host now as `now on ssh host ssh-<name>` (mode `on` only: a trial run is picked
+  at the ask).
+- **Not ssh.** ssh hosts are part of the Boat side: with Boat off on this machine (`boat.maxBoxes` 0, or no `boat`
+  CLI), no host is used either.
+
+### Host setup
+
+On the VPS, as root, once:
+
+1. Make a user with no sudo: `adduser --disabled-password tb`.
+2. Put the dev box's public key in `/home/tb/.ssh/authorized_keys` (mode 600, dir 700).
+3. Join the host to the tailnet (`tailscale up`). Let sshd take keys only, from the tailnet only: in
+   `/etc/ssh/sshd_config` set `PasswordAuthentication no`, `PermitRootLogin no` (or `prohibit-password`),
+   `AllowUsers tb` (plus your admin user), and firewall port 22 to `tailscale0` (`ufw allow in on tailscale0 to any
+   port 22`, `ufw deny 22`). Restart sshd.
+4. Install Node 24 system-wide (NodeSource apt, so it is on the PATH of `bash -lc`), `git`, `taskset` (util-linux),
+   and what the repos' remote scripts need that they do not install themselves. No GitHub token or login on the host.
+   Docker only if a suite needs it (then `usermod -aG docker tb`, and the remote script removes its containers).
+5. Disk: the clones, slot checkouts and caches live in `/home/tb/cib`. Give it 50 GB or more; below `minFreeGb` the
+   host takes no shard.
+
+On the dev box:
+
+6. Add an alias in `~/.ssh/config` (`Host godlike-ny`, `HostName <tailscale name>`, `User tb`).
+7. Connect once by hand (`ssh godlike-ny true`) to accept the host key. test-broker uses `BatchMode=yes`: an unknown
+   host key fails, it never prompts.
+8. Check it as test-brokerd will: `ssh -o BatchMode=yes godlike-ny 'bash -lc "node -v; git --version; nproc; df -h ~"'`.
+
+### Rollout
+
+1. Add the host with `mode: "trial"` (`trialShare` 0.2) and restart test-brokerd. The log says `box ssh-godlike: ssh
+   host …`. `test-broker boxes` lists it.
+2. Probe it: `test-broker box probe ssh-godlike`. Look at the probe score against the Boat boxes of its size.
+3. Let trial runs go for a day. Compare the shard times: `test-broker boxes` (run score: 1.0 = as fast as its peers)
+   and `test-broker usage --runs --json` (shards with `kind: "ssh"` against the same shards on Boat).
+4. The pilot rule: keep the host only if it is at least as fast as a Boat large box per CPU (run and probe scores 1.0
+   or less).
+5. Then set `mode: "on"` and restart: ssh slots first for every run, Boat for the rest.
+6. To stop at any time: `mode: "off"` and restart. The host's row goes; Boat runs everything as before.
