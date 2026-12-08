@@ -82,6 +82,12 @@ test('usage: a Boat run is recorded with its shards, its tree and its cost; box 
   const t = setup({ usage })
   const a = await t.ask()
   assert.ok('run' in a, JSON.stringify(a))
+  // status: the run's start, worktree and where (#41); its branch once git answers
+  const sr = t.runs.status().runs.find((x) => x.id === a.run)!
+  assert.equal(typeof sr.startedAt, 'number')
+  assert.equal(sr.root, t.work)
+  assert.equal(sr.where.kind, 'boat')
+  assert.deepEqual(sr.where.boxes, [...new Set(sr.shards.map((s) => s.box))])
   await until(() => t.runs.status().runs.every((r) => r.done), 'the run to end')
   await t.runs.idle()
   const [r] = usage.runsSince(0)
