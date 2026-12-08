@@ -34,7 +34,8 @@ th { color: var(--muted); font-weight: 500; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 tr.click { cursor: pointer; } tr.click:hover td { background: var(--hover); }
 tr.failed td { background: var(--bad-bg); } tr.failed td:first-child { box-shadow: inset 3px 0 var(--bad); }
-tr.advised td { background: var(--warn-bg); } tr.advised td:first-child { box-shadow: inset 3px 0 var(--warn); }
+tr.advised td, tr.fallback td { background: var(--warn-bg); } tr.advised td:first-child, tr.fallback td:first-child { box-shadow: inset 3px 0 var(--warn); }
+details.shards summary { cursor: pointer; } details.shards div { padding-left: 14px; }
 th.sort { cursor: pointer; user-select: none; } th.sort:hover, th.sorted { color: var(--text); }
 th .ar { font-size: 10px; }
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
@@ -178,7 +179,7 @@ try {
 const utcDay = (t = Date.now()) => new Date(t).toISOString().slice(0, 10);
 const addDays = (day, n) => utcDay(Date.parse(day) + n * 86400000);
 const PRESETS = { today: () => [utcDay(), utcDay()], yesterday: () => [addDays(utcDay(), -1), addDays(utcDay(), -1)], d7: () => [addDays(utcDay(), -6), utcDay()], d30: () => [addDays(utcDay(), -29), utcDay()] };
-const state = { view: "runs", run: null, days: 7, repo: "", logAtBottom: true,
+const state = { view: "runs", run: null, days: 7, repo: "", logAtBottom: true, liveOpen: new Set(),
   preset: "today", from: utcDay(), to: utcDay(), result: "", sort: "started", dir: "desc", limit: 300 };
 let timer = null;
 let gen = 0;
@@ -195,11 +196,47 @@ function pills(st) {
     if (b.outage?.paused) P.push(`<span class="pill bad">Boat outage pause${b.outage.until ? " until " + new Date(b.outage.until).toLocaleTimeString() : ""}</span>`);
     const by = {}; for (const x of b.boxes || []) by[x.state] = (by[x.state] || 0) + 1;
     P.push(`<span class="pill">boxes: ${Object.entries(by).map(([k, v]) => `${v} ${esc(k)}`).join(", ") || "none"}</span>`);
-    const live = (b.runs || []).filter(r => !r.done).length;
-    P.push(`<span class="pill ${live ? "run" : ""}">${live} run(s) live</span>`);
   }
+  const sum = st.live?.summary;
+  if (sum) P.push(`<span class="pill ${sum.total ? "run" : ""}">${sum.total} live${sum.total ? ` (${kindCounts(sum)})` : ""}</span>`);
   if (st.box) P.push(`<span class="pill">local: load ${num(st.box.load1)} / ${st.box.nproc} CPUs, ${st.box.leasedCpus} leased</span>`);
   $("#pills").innerHTML = P.join("");
+}
+
+// the live runs card (Runs tab): this machine's live runs, from st.live (liveRuns in src/tb/web-runs.ts)
+const kindCounts = sum => Object.entries(sum.byKind).map(([k, n]) => `${n} ${esc(k)}`).join(", ");
+function liveSummary(sum) {
+  const parts = Object.entries(sum.byKind).map(([k, n]) => k === "boat" ? `${n} boat (${sum.boxes} box${sum.boxes === 1 ? "" : "es"})` : `${n} ${esc(k)}`);
+  let s = `<b>${sum.total} live</b>${parts.length ? ": " + parts.join(", ") : ""}`;
+  if (sum.nproc != null) {
+    s += ` · this machine: ${sum.leasedCpus ?? 0} of ${sum.nproc} CPUs leased, load ${num(sum.load1)}`;
+    // much load and few leased CPUs: the load is not test-broker's
+    if (sum.load1 > sum.nproc * 0.75 && (sum.leasedCpus ?? 0) < sum.nproc / 4) s += ` <span class="warn">(most of the load is from outside test-broker)</span>`;
+  }
+  return s;
+}
+const STATE_CLS = { running: "run", starting: "muted", waiting: "muted", fallback: "warn" };
+function whereCell(r) {
+  const w = r.where || {};
+  if (w.kind === "local") return `<td>local · ${esc(w.host || "")}${w.cpus != null ? ` <span class="muted">(${w.cpus} CPU${w.cpus === 1 ? "" : "s"})</span>` : ""}</td>`;
+  if (w.kind === "boat" && r.shards && r.shards.length > 1) {
+    const open = state.liveOpen.has(r.id) ? "open" : "";
+    return `<td><details class="shards" data-live="${esc(r.id)}" ${open}><summary>boat · ${r.shards.length} shards on ${(w.boxes || []).length} box${(w.boxes || []).length === 1 ? "" : "es"}</summary>${r.shards.map(s => `<div>${esc(s.name)} → ${esc(shortBox(s.box))}${s.state !== "running" ? ` <span class="muted">(${esc(s.state)})</span>` : ""}</div>`).join("")}</details></td>`;
+  }
+  if (w.kind === "boat") return `<td>boat · ${esc((w.boxes || []).map(shortBox).join(", "))}</td>`;
+  // a kind this page does not know yet (ssh: a host): its name and where
+  return `<td>${esc(w.kind || "?")}${w.host ? " · " + esc(w.host) : w.boxes ? " · " + esc(w.boxes.join(", ")) : ""}</td>`;
+}
+function renderLive(st) {
+  const L = st?.live;
+  if (!L) { $("#live").innerHTML = `<h2>Live runs</h2><p class="muted" style="margin:0">${st ? "This daemon does not list live runs." : "The daemon does not answer."}</p>`; return; }
+  const rows = L.runs.map(r => `<tr class="${r.open ? "click" : ""} ${r.state === "fallback" ? "fallback" : ""}" ${r.open ? `data-live-run="${esc(r.open.run)}"` : ""}>
+    <td class="mono">${esc(r.id)}</td><td title="${esc(r.branch ? "branch " + r.branch : "")}">${esc(r.repo)}${r.worktree ? ` <span class="muted">· ${esc(r.worktree)}</span>` : ""}</td><td>${esc(r.suite)}</td>
+    ${whereCell(r)}<td class="num">${dur(r.sinceSec)}</td>
+    <td><span class="${STATE_CLS[r.state] || ""}">${esc(r.state)}</span>${r.detail ? ` <span class="muted">${esc(r.detail)}</span>` : ""}</td></tr>`).join("");
+  $("#live").innerHTML = `<h2>Live runs</h2><p style="margin:0 0 8px">${liveSummary(L.summary)}</p>${L.runs.length ? `<table><tr><th>run</th><th>repo · worktree</th><th>suite</th><th>where</th><th class="num">running for</th><th>state</th></tr>${rows}</table>` : `<p class="muted" style="margin:0">No run is live now. Finished runs are in the table below.</p>`}`;
+  for (const d of document.querySelectorAll("#live details[data-live]")) d.ontoggle = () => { if (d.open) state.liveOpen.add(d.dataset.live); else state.liveOpen.delete(d.dataset.live); };
+  for (const tr of document.querySelectorAll("#live tr[data-live-run]")) tr.onclick = e => { if (!e.target.closest("details")) go("run", tr.dataset.liveRun); };
 }
 
 function resultCell(r) {
@@ -285,8 +322,7 @@ async function viewRuns(my) {
   fresh(my);
   pills(st);
   if (!$("#runstable")) runsSkeleton();
-  const live = (st?.boat?.runs || []).filter(r => !r.done);
-  $("#live").innerHTML = `<h2>Live Boat runs (${live.length})</h2>${live.length ? `<table><tr><th>run</th><th>repo</th><th>suite</th><th>shards → box</th></tr>${live.map(r => `<tr class="click" data-run="${esc(r.id)}"><td class="mono">${esc(r.id)}</td><td>${esc(r.repo)}</td><td>${esc(r.suite)}</td><td>${r.shards.map(s => `${esc(s.name)} → ${esc(shortBox(s.box))}${s.started ? "" : " <span class=muted>(starting)</span>"}`).join("<br>")}</td></tr>`).join("")}</table>` : `<p class="muted" style="margin:0">No Boat run is running now.</p>`}`;
+  renderLive(st);
   // the filter bar: set it only where it differs, so a refresh does not close an open date picker
   for (const b of document.querySelectorAll("#presets button")) b.classList.toggle("on", b.dataset.p === state.preset);
   for (const [id, v] of [["from", state.from], ["to", state.to]]) if (document.activeElement !== $("#" + id) && $("#" + id).value !== v) $("#" + id).value = v;

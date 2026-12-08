@@ -156,6 +156,13 @@ touches the daemon or its runs. It has no route that changes anything.
 - Behind a proxy panel bridge (for example the CLIProxyAPI usage-server plugin), the bridge sends the token as
   `X-Bridge-Token`. The page finds its data path from its own URL, or from `"bridgeApi": "/v0/management/..."` in
   `web.json`.
+- The Live runs card shows this machine's live runs: local runs (leases) and Boat runs, newest first. Each row
+  has where it runs (`local · <host> (N CPUs)`, or `boat · <box>`; a Boat run with many shards expands to shard →
+  box), how long it has run, and its state: starting (a box starts), waiting (for a busy box), running, or
+  fallback (a local run after its Boat run did not start: its result is LOCAL-PASS or LOCAL-FAIL). A click on a
+  Boat run opens its log; a click on a local run opens the run. The line above the table counts the runs and
+  shows the CPUs leased and the load here: a high load with few leased CPUs comes from outside test-broker.
+  Finished runs are in the runs table below.
 - The runs table shows a range of UTC days, with a repo and a result filter (failed, advised, passed, running,
   other). A click on a column header sorts every run in the range and filter, not only the rows shown; the page
   shows 300 at a time. Tests are passed / failed / skipped summed over the run's shards (hover for the total;

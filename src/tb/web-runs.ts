@@ -1,5 +1,6 @@
 // The web view's runs table: the runs of a UTC day range, filtered by repo and result, sorted on any column, a page
-// at a time. The sort and the filters work on every run in the range, not only on the page shown.
+// at a time. The sort and the filters work on every run in the range, not only on the page shown. Also the live
+// runs card: this machine's live runs from the daemon's status (liveRuns).
 import type { RunsDb, UsageRun } from './runs-db.ts'
 
 const DAY = 86_400_000
@@ -127,4 +128,87 @@ export function runsPage(db: RunsDb, q: RunsQuery, now = Date.now()): RunsPage {
     runs: keyed.slice(q.offset, q.offset + q.limit).map((x) => x.r),
     repos: db.reposSince(now - 30 * DAY),
   }
+}
+
+// ---- the live runs card: this machine's live runs (local leases and Boat runs, later ssh runs) in one list
+
+/** where a run runs: `local` (a lease here), `boat` (boxes), or a later kind (ssh: a host). The page shows a kind it
+ *  does not know by its name and host. */
+export type LiveWhere = { kind: string; host?: string; boxes?: string[]; cpus?: number }
+export type LiveState = 'starting' | 'waiting' | 'running' | 'fallback'
+export type LiveShard = { name: string; box: string; state: Exclude<LiveState, 'fallback'>; etaSec?: number }
+export type LiveRow = {
+  id: string; repo: string; worktree: string; branch: string | null; suite: string; where: LiveWhere; state: LiveState
+  /** seconds since it started; null: the daemon did not say (an older daemon) */
+  sinceSec: number | null
+  shards?: LiveShard[]
+  detail: string
+  /** what a click opens: the run's log (Boat runs), the run's row in runs.db (local runs), or nothing */
+  open: { kind: 'log' | 'run'; run: string } | null
+}
+export type LiveSummary = {
+  total: number
+  /** live runs per where.kind */
+  byKind: Record<string, number>
+  /** boxes the live Boat runs use */
+  boxes: number
+  leasedCpus: number | null; nproc: number | null; load1: number | null
+}
+
+/** the parts of the daemon's status this reads; every field may be missing (an older daemon, Boat not set up) */
+type StatusShard = { name: string; box: string; started?: boolean; waiting?: { etaSec: number; limitSec: number } }
+type StatusRun = { id: string; repo: string; suite: string; done?: boolean; startedAt?: number; root?: string; branch?: string; where?: LiveWhere; shards?: StatusShard[] }
+type StatusLease = { id: string; repo: string; root: string; suite: string; cpus: number; locks?: string[]; since: number; runId?: string; branch?: string; fallbackOf?: string; where?: LiveWhere }
+export type LiveStatus = { box?: { nproc?: number; load1?: number; leasedCpus?: number } | null; leases?: StatusLease[] | null; boat?: { runs?: StatusRun[] | null } | null } | null
+
+const shortTree = (root: string | undefined) => (root ?? '').split('/').filter(Boolean).slice(-1)[0] ?? ''
+const since = (t: number | undefined, now: number) => (typeof t === 'number' ? Math.max(0, Math.round((now - t) / 1000)) : null)
+
+function shardState(s: StatusShard): LiveShard {
+  if (s.started) return { name: s.name, box: s.box, state: 'running' }
+  if (s.waiting) return { name: s.name, box: s.box, state: 'waiting', etaSec: s.waiting.etaSec }
+  return { name: s.name, box: s.box, state: 'starting' }
+}
+
+/** a run's state from its shards: running once one runs; else waiting while one waits for a busy box; else starting */
+function boatRow(r: StatusRun, now: number): LiveRow {
+  const shards = (r.shards ?? []).map(shardState)
+  const running = shards.filter((s) => s.state === 'running').length
+  const waiting = shards.filter((s) => s.state === 'waiting')
+  const starting = shards.length - running - waiting.length
+  const state: LiveState = running ? 'running' : waiting.length ? 'waiting' : 'starting'
+  const where = r.where ?? { kind: 'boat', boxes: [...new Set(shards.map((s) => s.box))] }
+  const parts: string[] = []
+  if (shards.length > 1) parts.push(`${running} of ${shards.length} shards running`)
+  if (waiting.length) parts.push(`${waiting.length} waiting for a busy box (about ${Math.max(...waiting.map((s) => s.etaSec ?? 0))}s)`)
+  if (starting) parts.push(shards.length > 1 ? `${starting} starting` : where.kind === 'boat' ? 'its box starts' : '')
+  return {
+    id: r.id, repo: r.repo, worktree: shortTree(r.root), branch: r.branch ?? null, suite: r.suite, where, state, sinceSec: since(r.startedAt, now),
+    shards, detail: parts.filter(Boolean).join(', '), open: { kind: 'log', run: r.id },
+  }
+}
+
+function leaseRow(l: StatusLease, now: number): LiveRow {
+  const where = { ...(l.where ?? { kind: 'local' }), cpus: l.cpus }
+  const parts = [`${l.cpus} CPU${l.cpus === 1 ? '' : 's'}`]
+  if (l.locks?.length) parts.push(`locks ${l.locks.join(', ')}`)
+  if (l.fallbackOf) parts.push(`Boat run ${l.fallbackOf} did not start: its result is LOCAL-PASS or LOCAL-FAIL`)
+  return {
+    id: l.runId ?? l.id, repo: l.repo, worktree: shortTree(l.root), branch: l.branch ?? null, suite: l.suite, where, state: l.fallbackOf ? 'fallback' : 'running',
+    sinceSec: since(l.since, now), detail: parts.join('; '), open: l.runId ? { kind: 'run', run: l.runId } : null,
+  }
+}
+
+/** this machine's live runs, newest first, and a summary. Finished runs are not here: the runs table has them. */
+export function liveRuns(st: LiveStatus, now = Date.now()): { runs: LiveRow[]; summary: LiveSummary } {
+  const runs = [...(st?.leases ?? []).map((l) => leaseRow(l, now)), ...(st?.boat?.runs ?? []).filter((r) => !r.done).map((r) => boatRow(r, now))]
+  // newest first: the shortest time since its start; no start time goes last
+  runs.sort((a, b) => (a.sinceSec ?? Infinity) - (b.sinceSec ?? Infinity) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  // boat and local first, then other kinds by name
+  const rank = (k: string) => (k === 'boat' ? '0' : k === 'local' ? '1' : `2${k}`)
+  const byKind: Record<string, number> = {}
+  for (const k of [...new Set(runs.map((r) => r.where.kind))].sort((a, b) => (rank(a) < rank(b) ? -1 : 1))) byKind[k] = runs.filter((r) => r.where.kind === k).length
+  const boxes = new Set(runs.filter((r) => r.where.kind === 'boat').flatMap((r) => r.where.boxes ?? []))
+  const b = st?.box
+  return { runs, summary: { total: runs.length, byKind, boxes: boxes.size, leasedCpus: b?.leasedCpus ?? null, nproc: b?.nproc ?? null, load1: b?.load1 ?? null } }
 }

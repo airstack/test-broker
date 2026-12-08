@@ -2,7 +2,7 @@ import '../tmp-root.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { RunsDb, type UsageShard } from '../../src/tb/runs-db.ts'
-import { parseRunsQuery, runResult, runsPage, type RunsQuery } from '../../src/tb/web-runs.ts'
+import { liveRuns, parseRunsQuery, runResult, runsPage, type LiveStatus, type RunsQuery } from '../../src/tb/web-runs.ts'
 
 const NOW = Date.parse('2026-12-06T12:00:00Z')
 const DAY = 86_400_000
@@ -73,4 +73,51 @@ test('web runs: query defaults and errors', () => {
   assert.match(parseRunsQuery(new URLSearchParams('from=2025-01-01&to=2026-01-02'), NOW) as string, /366/, '367 days')
   assert.equal(typeof parseRunsQuery(new URLSearchParams('from=2025-01-01&to=2026-01-01'), NOW), 'object', '366 days')
   assert.match(parseRunsQuery(new URLSearchParams('from=2026-02-31'), NOW) as string, /YYYY-MM-DD/)
+})
+
+test('live runs: leases and Boat runs in one list, newest first; state from the shards; finished runs left out', () => {
+  const st: LiveStatus = {
+    box: { nproc: 12, load1: 9.1, leasedCpus: 4 },
+    leases: [
+      { id: 'L-1', repo: 'o/a', root: '/w/a/.claude/worktrees/agent-1', suite: 'unit', cpus: 4, locks: ['db'], since: NOW - 30_000, runId: 'L-1-abc', branch: 'feat', where: { kind: 'local', host: 'devops1' } },
+      { id: 'L-2', repo: 'o/a', root: '/w/a', suite: 'e2e', cpus: 1, locks: [], since: NOW - 5_000, runId: 'L-2-abd', fallbackOf: 'tb-009-x', where: { kind: 'local', host: 'devops1' } },
+    ],
+    boat: {
+      runs: [
+        { id: 'tb-001', repo: 'o/b', suite: 'test', done: false, startedAt: NOW - 60_000, root: '/w/b', where: { kind: 'boat', boxes: ['bx1', 'bx2'] }, shards: [{ name: 's1', box: 'bx1', started: true }, { name: 's2', box: 'bx2', started: false }, { name: 's3', box: 'bx2', started: false, waiting: { etaSec: 40, limitSec: 300 } }] },
+        { id: 'tb-002', repo: 'o/b', suite: 'test', done: false, startedAt: NOW - 1_000, root: '/w/b', where: { kind: 'boat', boxes: ['bx3'] }, shards: [{ name: 's1', box: 'bx3', started: false, waiting: { etaSec: 20, limitSec: 300 } }] },
+        { id: 'tb-003', repo: 'o/b', suite: 'test', done: false, startedAt: NOW - 2_000, root: '/w/b', where: { kind: 'boat', boxes: ['bx3'] }, shards: [{ name: 's1', box: 'bx3', started: false }] },
+        { id: 'tb-000', repo: 'o/b', suite: 'test', done: true, startedAt: NOW - 90_000, root: '/w/b', shards: [] },
+      ],
+    },
+  }
+  const { runs, summary } = liveRuns(st, NOW)
+  assert.deepEqual(runs.map((r) => [r.id, r.state, r.sinceSec]), [['tb-002', 'waiting', 1], ['tb-003', 'starting', 2], ['L-2-abd', 'fallback', 5], ['L-1-abc', 'running', 30], ['tb-001', 'running', 60]])
+  const l1 = runs.find((r) => r.id === 'L-1-abc')!
+  assert.equal(l1.worktree, 'agent-1')
+  assert.equal(l1.branch, 'feat')
+  assert.deepEqual(l1.where, { kind: 'local', host: 'devops1', cpus: 4 })
+  assert.deepEqual(l1.open, { kind: 'run', run: 'L-1-abc' })
+  assert.match(runs.find((r) => r.id === 'L-2-abd')!.detail, /Boat run tb-009-x did not start/)
+  assert.equal(runs.find((r) => r.id === 'tb-003')!.detail, 'its box starts')
+  const b1 = runs.find((r) => r.id === 'tb-001')!
+  assert.deepEqual(b1.open, { kind: 'log', run: 'tb-001' })
+  assert.deepEqual(b1.shards!.map((s) => s.state), ['running', 'starting', 'waiting'])
+  assert.equal(b1.detail, '1 of 3 shards running, 1 waiting for a busy box (about 40s), 1 starting')
+  assert.deepEqual(summary, { total: 5, byKind: { boat: 3, local: 2 }, boxes: 3, leasedCpus: 4, nproc: 12, load1: 9.1 })
+})
+
+test('live runs: an older daemon (no new fields), no Boat, no status; a kind the view does not know', () => {
+  assert.deepEqual(liveRuns(null, NOW), { runs: [], summary: { total: 0, byKind: {}, boxes: 0, leasedCpus: null, nproc: null, load1: null } })
+  const old = liveRuns({ box: { nproc: 4 }, leases: [{ id: 'L-3', repo: 'o/a', root: '/w/a', suite: 'unit', cpus: 2, since: NOW - 3_000 }], boat: null }, NOW)
+  assert.deepEqual(old.runs.map((r) => [r.id, r.where.kind, r.state, r.open]), [['L-3', 'local', 'running', null]])
+  const o2 = liveRuns({ boat: { runs: [{ id: 'tb-1', repo: 'o/a', suite: 'u', shards: [{ name: 's', box: 'b', started: true }] }] } }, NOW)
+  assert.deepEqual([o2.runs[0].sinceSec, o2.runs[0].worktree, o2.runs[0].where], [null, '', { kind: 'boat', boxes: ['b'] }])
+  const ssh = liveRuns({ boat: { runs: [{ id: 'tb-2', repo: 'o/a', suite: 'u', startedAt: NOW, where: { kind: 'ssh', host: 'vps1' }, shards: [{ name: 's', box: 'vps1', started: false }] }] } }, NOW)
+  assert.deepEqual([ssh.runs[0].where, ssh.runs[0].state, ssh.runs[0].detail], [{ kind: 'ssh', host: 'vps1' }, 'starting', ''])
+  assert.deepEqual(ssh.summary.byKind, { ssh: 1 })
+  // boat and local first in the counts, then other kinds
+  const mix = liveRuns({ leases: [{ id: 'L-1', repo: 'o/a', root: '/w', suite: 'u', cpus: 1, since: NOW }], boat: { runs: [{ id: 'tb-3', repo: 'o/a', suite: 'u', startedAt: NOW, where: { kind: 'ssh', host: 'h' } }, { id: 'tb-4', repo: 'o/a', suite: 'u', startedAt: NOW }] } }, NOW)
+  assert.deepEqual(Object.keys(mix.summary.byKind), ['boat', 'local', 'ssh'])
+  assert.equal(ssh.summary.boxes, 0)
 })
