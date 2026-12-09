@@ -541,18 +541,37 @@ On the VPS, as root, once:
    ```
    tb ALL=(root) NOPASSWD: /usr/bin/apt-get update *, /usr/bin/apt-get install *, /usr/bin/mount -t tmpfs *, /usr/bin/umount *
    ```
-   Never a general `NOPASSWD: ALL`: a test run must not be root on the host.
+   Never a general `NOPASSWD: ALL`: a test run must not be root on the host. On a 16 GB host, leave out the `mount`
+   rule: the `.wrangler` tmpfs uses RAM, the scarce resource there, and the disk is fast enough with eatmydata (step 8).
 6. Disk: the clones, slot checkouts and caches live in `/home/tb/cib`. Give it 50 GB or more; below `minFreeGb` the
    host takes no shard.
 7. RAM: tmpfs counts as RAM. airship puts each slot's `.wrangler` on a tmpfs of up to 6 GB, and its `TMPDIR` on
    `/dev/shm`. Two slots of a 5 GB shard plus a full 6 GB tmpfs each need about 22 GB: more than a 16 GB host. Start the
    trial with `slots: 1`, or make the script's tmpfs smaller on the host, and set `memGb` from the measured peak (the
-   `resources:` line of each shard). Add a swap file (for example 8 GB, `vm.swappiness=10`) as a safety net: with no
-   swap, a host that runs out of RAM stalls and the OOM killer ends shards.
+   `resources:` line of each shard). On the Godlike host (16 GB, `slots: 2`), 54 of 478 shards saw the box at 13 GB or
+   more, and it wrote about 3 GB to swap. With no swap, a host that runs out of RAM stalls and the OOM killer ends
+   shards. Set up 2 levels of swap:
+   - zram first (swap in compressed RAM; Node heaps compress 2-3 times): `apt-get install zram-tools`. Its defaults
+     (`/etc/default/zramswap`: `PERCENT=50`, `ALGO=lz4`, `PRIORITY=100`) are right. Check that the `zramswap` service
+     is enabled.
+   - A swap file as the fallback, used only when zram is full (priority -1):
+     ```
+     fallocate -l 8G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+     echo '/swapfile none swap sw 0 0' >> /etc/fstab
+     ```
+   - Kernel settings for zram: swap to zram readily (keep the file cache of sources and `node_modules`), and read
+     swap back one page at a time:
+     ```
+     printf 'vm.swappiness=100\nvm.page-cluster=0\n' > /etc/sysctl.d/99-zram.conf && sysctl --system
+     ```
+   Check: `swapon --show` gives `/dev/zram0` at priority 100 and `/swapfile` at -1.
 8. Disk flush: check how long an fsync takes (`dd if=/dev/zero of=f bs=4k count=500 oflag=dsync`). A VPS can take
    several ms each (the Godlike box: about 5.7 ms; 500 took 2.4 s), and a dev stack's SQLite (airship's e2e, on disk
    when its tmpfs cannot be mounted) then crawls. Set the host's `fsync: false` and put `eatmydata` on the PATH
-   (`apt-get install eatmydata`, or `brew install libeatmydata`): the airship e2e set then ran in 579 s there.
+   (`apt-get install eatmydata`, or `brew install libeatmydata`): the airship e2e set then ran in 579 s there. Each
+   shard's output then says `cib-wrap: fsync off (eatmydata)`. workerd links libc dynamically, so eatmydata covers
+   its `fsync` too. Also mount `/` with `noatime` (no write for each file read): add it to the `/` options in
+   `/etc/fstab` (for example `discard,noatime,commit=30,errors=remount-ro`), then `mount -o remount,noatime /`.
 
 On the dev box:
 
