@@ -74,7 +74,7 @@ export class StealTracker {
     return h
   }
 
-  /** forget a box's samples (an ssh host back from an automatic drain is measured again) */
+  /** forget a box: an ssh host back from an automatic drain, or replaced by another machine under its name */
   forget(box: string) {
     this.last.delete(box)
     this.slow.delete(box)

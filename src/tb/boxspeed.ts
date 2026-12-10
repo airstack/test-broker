@@ -138,7 +138,7 @@ export class TimeoutFails {
     const k = this.count(box, now, c)
     return k.n >= c.timeoutFails && k.roots >= 2
   }
-  /** forget a box's failures (an ssh host back from an automatic drain starts again) */
+  /** forget a box: an ssh host back from an automatic drain, or replaced by another machine under its name */
   forget(box: string) {
     this.m.delete(box)
   }
@@ -207,6 +207,7 @@ export class BoxFlags {
     this.save()
     return p
   }
+  /** the box's speed counts only shards and probes from this time on; null: all in the window */
   scoreFrom(box: string): number | null {
     return this.doc.boxes[box]?.scoreFrom ?? null
   }

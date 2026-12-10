@@ -71,11 +71,13 @@ test-broker (`src/tb/`):
 | `cmd/run.ts` | the Run tests group: `run` (ask, then run here, follow the remote run, or exit 75; signals; the result file `test-broker-result/1`, one outcome per exit path), `ask`, `hint` |
 | `cmd/runs.ts` | the Runs group: `status` (text and `--json`), `logs`, `cancel`, `usage` |
 | `cmd/box.ts` | the Boxes group: `box list`, `box show`, `box pause`, `box resume`, `box reset <box>` / `--all`, `box probe`, and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
+| `cmd/server.ts` | the Server group: `server run` (imports `main.ts` only then), `start`/`stop`/`restart` (`systemctl --user`, the no-unit and no-bus answers, `--yes`), `status` (the `hello` op), `reload`, `logs` (the file) |
 | `cmd/common.ts` | shared by the commands: `Conn` (the socket), the lenient `parseFlags`, the server-down answers, `request` |
 | `boxstate.ts` | one state model for a box (`boxView`: the state shown and every reason it is out, with until when) and `usable` / `recheckUsable` / `probeUsable`, which every placement, probe and recheck asks |
 | `version.ts` | the installed release (`VERSION`) |
-| `main.ts` | test-brokerd: the machine config, the broker, the socket |
-| `server.ts` | the unix socket: newline-delimited JSON; a connection holds its lease until it closes |
+| `main.ts` | test-brokerd: the machine config, the broker, the socket, SIGHUP; `runServer()` (run when it is the program, as `bin/test-brokerd` runs it, or by `server run`) |
+| `server.ts` | the unix socket: newline-delimited JSON; a connection holds its lease until it closes; `hello` and `reload` through `ServerCtl` |
+| `reload.ts` | `server reload` and SIGHUP: `planReload` (the change lines, the restart-only keys kept) and the swap inside the Boat side's queue |
 | `broker.ts` | answers asks, keeps the leases, hands Boat runs to the Boat side |
 | `admit.ts` | the local half of an ask: locks, then load |
 | `boat-side.ts` | the Boat half: reserve boxes, run shards, the queue, faults and re-runs |
@@ -87,7 +89,7 @@ test-broker (`src/tb/`):
 | `eta.ts` | how long a shard takes (the queue's waits, the start cost) |
 | `warm.ts` | the warm pool's target |
 | `boxspeed.ts`, `probe.ts` | box speed scores, idle-box probes, box flags (drains, pauses, `scoreFrom`) |
-| `ssh-hosts.ts` | ssh hosts (#42): their rows in the pool (`ssh-<name>`, never started, stopped or deleted), their room, trial picks, and the Boat interface that sends `ssh:` ids over ssh |
+| `ssh-hosts.ts` | ssh hosts (#42): their rows in the pool (`ssh-<name>`, never started, stopped or deleted), their room, trial picks, the Boat interface that sends `ssh:` ids over ssh, and a reload's hosts (`reconfigure`: added, removing, replaced once free) |
 | `outage.ts` | the Boat outage pause |
 | `housekeep.ts` | the state dir's disk use (compress, delete, seeds) |
 | `logsum.ts` | a shard's output in short |
@@ -149,6 +151,23 @@ ci-broker client (`src/ci/client/`):
 | `annotations.ts` | parses vitest and Playwright failures; escapes workflow command values |
 | `commands.ts` | `status`, `jobs`, `show`, `logs`, `cancel`, `resources`, `check`, `gc`, `drain`, `doctor` |
 
+## The config in use, and reload
+
+The server reads the machine config at start; `server reload` (and SIGHUP) swaps a new one in (`reload.ts`). For
+that to be safe, every component reads the config through one field, and the swap sets all of them in one
+synchronous step inside `BoatRuns`' `serial()` queue (`exclusive()`), so no placement sees half of it:
+
+| component | its field |
+|---|---|
+| `Broker` | `cfg` (a getter over one private field; `setConfig`). An ask reads it once at its start (`const mc = this.cfg`) |
+| `BoatRuns` | `d.cfg` (`reconfigure`). `OutagePause` reads it through a closure; `poolConfig(this.d.cfg)` is worked out at each use |
+| `BoatPool` | `d.cfg` and `d.resource.maxBoxes`, from `poolConfig(next)` |
+| `SshHosts` | `cfg` (`reconfigure(next.ssh, packing)`); `BoatRuns` reads ssh settings only through it |
+| a run | `run.cfg`: the config when it started; its deadlines, waits, limits and infra codes come from there |
+
+A new component that keeps config: give it one field, set it in `BoatRuns.reconfigure` (or `reload()`), and add a
+test in `test/tb/reload.test.ts`. A key that cannot change while the server runs goes in `RESTART_KEYS` there.
+
 ## Adding a test-broker command
 
 1. Write its handler in the group's file, `src/tb/cmd/<group>.ts` (`(ctx: Ctx) => number | Promise<number>`). With
@@ -171,7 +190,8 @@ ci-broker client (`src/ci/client/`):
 These paths do not count: `src/tb/cli.ts`, `src/tb/cmd/`, `src/core/clikit.ts` (the client only), the web view, the
 install and release scripts, tests and docs. A file the server imports (`boxstate.ts`, `version.ts`, anything else
 in `src/tb/` or `src/core/`) restarts it. Keep the client's modules out of the server's imports, or add them to the
-list.
+list. `cmd/server.ts` imports `main.ts` only inside `server run` (a dynamic import), so the other commands
+never load the server.
 
 ## The scheduler loop (ci-broker)
 

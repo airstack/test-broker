@@ -94,16 +94,18 @@ export type LeaseView = LeaseRec & { where: RunWhere }
 export const shortHost = (): string => hostname().split('.')[0]
 
 export class Broker {
-  readonly cfg: MachineConfig
+  /** the machine config in use: the one field the broker reads it through. A reload swaps it (setConfig); an ask reads
+   *  it once, at its start, and keeps that value across its awaits */
+  private config: MachineConfig
   readonly history: History
   private leases = new Map<string, LeaseRec>()
   private n = 0
-  private d: Required<Omit<BrokerDeps, 'boat'>> & { boat: BoatSide | null }
+  private d: Required<Omit<BrokerDeps, 'boat' | 'cfg'>> & { boat: BoatSide | null }
 
   constructor(d: BrokerDeps) {
-    this.cfg = d.cfg
+    this.config = d.cfg
     this.d = {
-      cfg: d.cfg, stateDir: d.stateDir, now: d.now ?? Date.now, box: d.box ?? realBox, repoOf: d.repoOf ?? realRepoOf,
+      stateDir: d.stateDir, now: d.now ?? Date.now, box: d.box ?? realBox, repoOf: d.repoOf ?? realRepoOf,
       loadConfig: d.loadConfig ?? loadRepoConfig, boat: d.boat ?? null, log: d.log ?? ((m) => console.error(m)), usage: d.usage ?? null,
     }
     this.history = new History(`${d.stateDir}/history.json`)
@@ -111,6 +113,14 @@ export class Broker {
 
   setBoat(b: BoatSide | null) {
     this.d.boat = b
+  }
+
+  get cfg(): MachineConfig {
+    return this.config
+  }
+  /** a reload's new config (reload.ts): asks that started keep the one they read */
+  setConfig(c: MachineConfig) {
+    this.config = c
   }
 
   activeLeases(): Lease[] {
@@ -123,11 +133,11 @@ export class Broker {
     return [...this.leases.values()].map((l) => ({ ...l, where: { kind: 'local', host } }))
   }
 
-  boxView(box = this.d.box()): BoxView {
+  boxView(box = this.d.box(), mc = this.cfg): BoxView {
     const ls = this.activeLeases()
     return {
       nproc: box.nproc, load1: Math.round(box.load1 * 100) / 100, leasedCpus: leasedCpus(ls),
-      freeCpus: freeCpus(box, ls, this.cfg.budgetFactor), memAvailGb: Math.round(box.memAvailGb * 10) / 10,
+      freeCpus: freeCpus(box, ls, mc.budgetFactor), memAvailGb: Math.round(box.memAvailGb * 10) / 10,
     }
   }
 
@@ -150,6 +160,8 @@ export class Broker {
   }
 
   private async askInner(req: AskReq, owner: string, dryRun: boolean): Promise<Answer> {
+    // the config once, at the start: a reload during the ask does not change it half way
+    const mc = this.cfg
     let repo: string
     let cfg: RepoConfig
     try {
@@ -168,10 +180,10 @@ export class Broker {
     const tree = () => (treeP ??= worktreeTree(req.root))
     let verdict: SteerVerdict | null = null
     // a peek judges too (nothing is recorded), so the caller sees what a run would be told
-    if (this.d.usage && this.cfg.steer.mode !== 'off') {
+    if (this.d.usage && mc.steer.mode !== 'off') {
       try {
         const head = (await gitInfo(req.root)).head
-        verdict = await judge(this.d.usage, this.cfg.steer, { repo, root: req.root, suite, shape, argsKey: ak, head, now: this.d.now(), confirm: req.flags.confirm ?? null }, tree)
+        verdict = await judge(this.d.usage, mc.steer, { repo, root: req.root, suite, shape, argsKey: ak, head, now: this.d.now(), confirm: req.flags.confirm ?? null }, tree)
       } catch (e) {
         this.d.log(`steer: ${(e as Error).message}`)
       }
@@ -198,7 +210,7 @@ export class Broker {
       let heavy = suite.heavy ?? verdict?.heavy ?? null
       if (heavy == null && this.d.usage) {
         try {
-          heavy = heavyClass(this.d.usage, this.cfg.steer, { repo, suite, shape }).heavy
+          heavy = heavyClass(this.d.usage, mc.steer, { repo, suite, shape }).heavy
         } catch (e) {
           this.d.log(`steer: ${(e as Error).message}`)
         }
@@ -206,7 +218,7 @@ export class Broker {
       if (heavy) {
         const boatWhy = `Boat run ${req.flags.fallbackOf} not started, and \`${suite.name}\` is a heavy suite: it does not fall back to this machine (TEST_BROKER_LOCAL_FALLBACK=1 allows it)`
         this.d.log(`ask ${repo} ${suite.name}: busy (Boat run ${req.flags.fallbackOf} not started; heavy: no local fallback)`)
-        return { decision: 'busy', busy: { reasons: [], retryAfterSec: 60, boatWhy, noFallback: true }, box: this.boxView() }
+        return { decision: 'busy', busy: { reasons: [], retryAfterSec: 60, boatWhy, noFallback: true }, box: this.boxView(undefined, mc) }
       }
     }
     let boatWhy: string | undefined
@@ -235,7 +247,7 @@ export class Broker {
             const v = verdict
             this.record(() => this.d.usage!.setSteer(t.run, v.heavy, strip(v)))
           }
-          return { decision: 'boat', boat: { run: t.run, shards: t.shards, follow: `test-broker logs ${t.run} -f` }, box: this.boxView() }
+          return { decision: 'boat', boat: { run: t.run, shards: t.shards, follow: `test-broker logs ${t.run} -f` }, box: this.boxView(undefined, mc) }
         }
         boatWhy = t.why
       } catch (e) {
@@ -245,13 +257,13 @@ export class Broker {
     const peekInfo = (): PeekInfo => ({ boat: boatPeek, steer: (verdict?.reasons ?? []).map((r) => ({ check: r.check, mode: r.mode, message: r.message })) })
     // a heavy local run records its tree as of now, before its command starts: one worked out later could hold edits made
     // while it ran, and a later run of those edits would be told they passed. Light runs: in the background
-    const treeNow = !dryRun && verdict?.heavy && this.cfg.steer.mode !== 'off' ? await tree() : null
+    const treeNow = !dryRun && verdict?.heavy && mc.steer.mode !== 'off' ? await tree() : null
     // from here on: synchronous, so two asks can't both take the last CPUs or the same lock
     const box = this.d.box()
-    const a = admitLocal({ suite, leases: this.activeLeases(), box, budgetFactor: this.cfg.budgetFactor, flags: req.flags, now: this.d.now(), eta: this.eta })
+    const a = admitLocal({ suite, leases: this.activeLeases(), box, budgetFactor: mc.budgetFactor, flags: req.flags, now: this.d.now(), eta: this.eta })
     if (a.decision === 'busy') {
       this.d.log(`ask ${repo} ${suite.name}: busy (${a.reasons.map((r) => r.kind).join(', ')})`)
-      return { decision: 'busy', busy: { reasons: a.reasons, retryAfterSec: a.retryAfterSec, ...(boatWhy ? { boatWhy } : {}) }, box: this.boxView(box), ...(dryRun ? { peek: peekInfo() } : {}) }
+      return { decision: 'busy', busy: { reasons: a.reasons, retryAfterSec: a.retryAfterSec, ...(boatWhy ? { boatWhy } : {}) }, box: this.boxView(box, mc), ...(dryRun ? { peek: peekInfo() } : {}) }
     }
     let id = 'peek'
     let runId: string | undefined
@@ -274,10 +286,10 @@ export class Broker {
         })
         // the tree it tests, so a later run of the same code can be told (Boat runs get it from their snapshot)
         if (treeNow) this.d.usage!.setGit(rid, { tree: treeNow })
-        else if (this.cfg.steer.mode !== 'off') void tree().then((t) => t && this.record(() => this.d.usage!.setGit(rid, { tree: t })))
+        else if (mc.steer.mode !== 'off') void tree().then((t) => t && this.record(() => this.d.usage!.setGit(rid, { tree: t })))
       })
     }
-    return { decision: 'local', local: { lease: id, cpus: a.cpus, locks: a.locks, ...(runId ? { runId } : {}) }, box: this.boxView(box), ...(boatWhy ? { boatWhy } : {}), ...(dryRun ? { peek: peekInfo() } : {}) }
+    return { decision: 'local', local: { lease: id, cpus: a.cpus, locks: a.locks, ...(runId ? { runId } : {}) }, box: this.boxView(box, mc), ...(boatWhy ? { boatWhy } : {}), ...(dryRun ? { peek: peekInfo() } : {}) }
   }
 
   /**

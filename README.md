@@ -135,6 +135,13 @@ Boxes
   box reset <box> | --all     clear a quarantine and its fail counts
   box probe <box>             run a speed and health check now
 
+Server
+  server run                  run the server in the foreground
+  server start|stop|restart   control the background service
+  server status               is it up, its version, uptime, socket
+  server reload               apply config changes without stopping runs
+  server logs [-f]            the server log
+
 Options: --json  --no-color  -h, --help  -V, --version
 ```
 

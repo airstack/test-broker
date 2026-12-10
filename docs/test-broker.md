@@ -92,7 +92,7 @@ that matches more than one box lists them (exit 1).
 
 `box list` shows a state per box: `idle`, `busy`, `starting`, `stopped`, `paused` (by you: `box pause`, or the old
 `box drain`), `quarantined`, `down` (an ssh host that does not answer), `retired` (an automatic drain: retire, hang,
-install). The note says until when: `paused 1h 40m left: OS updates`, `recheck in 4 min`. `--json` adds a `view` to
+install), `removing` (an ssh host a reload took out of the config, kept until no shard of ours is on it). The note says until when: `paused 1h 40m left: OS updates`, `recheck in 4 min`. `--json` adds a `view` to
 each box: `{ shown, db, out: [{ kind, by, why, until }] }`, every reason it is out (`until`: ms since the epoch, the
 end of a pause or an ssh host's next recheck; null: until undone).
 
@@ -114,6 +114,66 @@ The old names work until a later release, with their old output, after one note 
 list`), `reset` (now `box reset --all`), `box drain` (now `box pause`; it keeps its old behavior: a Boat box is
 deleted once free, an ssh host is kept) and `box undrain` (now `box resume`; it removes any drain, also an automatic
 one).
+
+**Server**
+
+```
+test-broker server run                  # the server in the foreground, in this process (Ctrl-C stops it)
+test-broker server start                # systemctl --user start test-brokerd.service, then wait for it to answer
+test-broker server stop [--yes]         # stop it: cancels its remote runs, drops its leases
+test-broker server restart [--yes]      # stop, then start (a new release, or a restart-only key)
+test-broker server status [--json]      # up?, version, uptime, pid, socket, config file, state dir; leases, runs, boxes
+test-broker server reload [--json]      # read the machine config again and apply it; no run stops
+test-broker server logs [-f] [-n N]     # the last N lines (default 50) of test-brokerd.log; -f follows it
+```
+
+- `server run` runs `src/tb/main.ts` in the CLI's own process: the same code the unit runs (`bin/test-brokerd` calls
+  `main.ts` directly). Use it where there is no systemd user service, or to watch the server. A second server on the
+  same socket exits 1 and leaves the first alone.
+- `server start`, `stop` and `restart` need the unit `scripts/install.sh` writes
+  (`~/.config/systemd/user/test-brokerd.service`); without it they say so and exit 1. `systemctl --user` needs your
+  user's service manager: with no login session (a cron job, an ssh command with no session) it fails with "Failed
+  to connect to bus"; then they say so and exit 1. `loginctl enable-linger $USER` keeps the manager up with no
+  session.
+- `stop` and `restart` cancel every remote run and drop every lease here. With any of them active they print `<n>
+  run(s) will be cancelled` and ask; when stdin is not a terminal (a script, an agent) they need `--yes`, else exit 1.
+- `server status` warns when the server runs another version than the client (`test-broker server restart` runs the
+  installed one). `ssh hosts: needs-boat` (JSON `"ssh": "needs-boat"`): ssh hosts are listed, but the Boat side is
+  off, and the hosts run inside it in this release (#72).
+- `server logs` reads the file in the state dir: it works with the server down.
+
+### Reload
+
+`test-broker server reload` (or SIGHUP to test-brokerd; the CLI never sends it, an older server dies on it) reads
+`~/.config/test-broker/config.json` again and applies what changed. A restart would cancel every run; a reload stops
+none.
+
+1. A config that does not parse (or a value out of range) changes nothing: exit 1 with the error.
+2. Keys that need a restart are listed (`restartNeeded`, a warning) and left as they are; the rest still applies:
+   `boat.hostId`, `boatBin`, `boat.packing`, `boat.maxBoxes` between 0 and more (the Boat side on or off),
+   `ssh.sshBin`, `ssh.scpBin`, and any `ssh` key when the Boat side did not start (#72).
+3. Every other key applies at once, everywhere together: the server swaps the config while no placement is half way.
+   A run that started keeps the values it started with (its start deadline, waits, limits, infra codes); an ask
+   reads the config once at its start.
+4. ssh hosts:
+   - **added**: a row (idle) and a connection. Its slots are cleaned before its first shard, as at a start.
+   - **removed**: `removing` in `box list`: no new shards; a claim waiting for it gives up at once (its shard is
+     placed elsewhere); its config and connection serve the shards of ours still on it. Once none is (the sweep
+     looks every minute), its row goes. Listed again before that, with the same `host` and `user`: the removal is
+     cancelled.
+   - **`host` or `user` changed**: as removed plus added under the same name. The old connection serves the running
+     shards; the new host is connected, cleaned and used only once the old one is free. Its speed starts again: the
+     old machine's steal, timeouts, scores and probes do not count (`scoreFrom` in `box-flags.json`).
+   - **other fields** (`cpus`, `memGb`, `slots`, `fsync`, `pin`, `provider`): the next placement uses them. A host
+     that shrank below the units in use takes no new shard until its use fits.
+   - `ssh.mode` `off` → `on` or `trial`: every listed host is added; → `off`: every host is removed.
+   - The cleanup that kills what is left in a host's slots never runs on a host with a shard of ours, nor while
+     another row on the same machine and login (`host` and `user`) is busy or removing: a host renamed by a reload is
+     cleaned under its new name only once the old row is free.
+5. The log has one line per change and a summary: `reload: ssh host devops3 added (devops3, 8 CPUs, 14 GB, 2
+   slot(s))`, `reload: boat.maxBoxes 12 → 16`, `reload: done (2 change(s); restart needed for: boat.packing)`.
+
+`--json`: `{ "ok", "changes": [], "restartNeeded": [], "errors": [] }`.
 
 A command that needs the server exits 69 when it does not answer, and 70 when the server is older than the client
 (new commands; the old ones exit 2, as before).
@@ -548,7 +608,7 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   Boat reason as `Boat run <id> not started`, not `--no-boat` (that reason is only the caller's flag).
   State: `~/.local/state/test-broker/`. Socket: `$XDG_RUNTIME_DIR/test-broker.sock`.
 - Install or update: `scripts/install.sh` from a clean checkout (no root; a user systemd unit). Logs:
-  `journalctl --user -u test-brokerd`.
+  `test-broker server logs` (the file in the state dir), or `journalctl --user -u test-brokerd`.
 - Code: `src/tb/`, on top of the shared `src/core/` (the Boat CLI wrapper, the box pool, the remote wrapper,
   snapshots and receipts). It never imports `src/ci/`.
 
@@ -582,7 +642,7 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and out again is not rechecked any more: `test-broker box reset <host>` (or `--all`) only. 0: no limit. |
 | `sshBin`, `scpBin` | the `ssh` and `scp` commands (default `ssh`, `scp`). |
 | `hosts[].name` | 1-31 lowercase letters, digits or `-`. The host's box is `ssh-<name>`. |
-| `hosts[].host` | an ssh alias (`~/.ssh/config`) or a host name, such as a Tailscale name. |
+| `hosts[].host` | an ssh alias (`~/.ssh/config`) or a host name, such as a Tailscale name. One machine and login (`host` and `user`) may be listed once only. |
 | `hosts[].user` | the login. Default: the alias's, else the local user. |
 | `hosts[].cpus`, `hosts[].memGb` | what shards may use there. Units are 2 CPUs each, as on Boat (8 CPUs = 4 units). Leave some RAM for the system (16 GB host: `memGb` 14). |
 | `hosts[].slots` | the most shards at once. Default: as many as fit with `boat.packing` on, else 1. |
@@ -591,7 +651,8 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `hosts[].pin` | `false`: a shard is not pinned to its slot's CPUs (no `taskset`, no `CIB_CPUSET`) and may use every CPU of the host; units still count for placement. For shards that wait more than they compute. Default `true`. |
 
 A repo opts out with `.test-broker.json` `remote.ssh: false`; a suite with its own `remote.ssh: false`. Both then run on
-Boat only. The daemon reads the config at start: restart it after a change (`systemctl --user restart test-brokerd`).
+Boat only. After a change, `test-broker server reload` applies it with no restart (see "Reload" above; `ssh.sshBin`
+and `ssh.scpBin` need a restart).
 
 ### What happens
 
@@ -754,12 +815,13 @@ On the dev box:
 
 ### Rollout
 
-1. Add the host with `mode: "trial"` (`trialShare` 0.2, `slots: 1`) and restart test-brokerd. The log says `box ssh-godlike: ssh
+1. Add the host with `mode: "trial"` (`trialShare` 0.2, `slots: 1`) and run `test-broker server reload`. The log says `box ssh-godlike: ssh
    host …`. `test-broker box list` lists it.
 2. Probe it: `test-broker box probe ssh-godlike`. Look at the probe score against the Boat boxes of its size.
 3. Let trial runs go for a day. Compare the shard times: `test-broker box list` (run score: 1.0 = as fast as its peers)
    and `test-broker usage --runs --json` (shards with the ssh `provider` against the same shards on Boat).
 4. The pilot rule: keep the host only if it is at least as fast as a Boat large box per CPU (run and probe scores 1.0
    or less).
-5. Then set `mode: "on"` and restart: ssh slots first for every run, Boat for the rest.
-6. To stop at any time: `mode: "off"` and restart. The host's row goes; Boat runs everything as before.
+5. Then set `mode: "on"` and `test-broker server reload`: ssh slots first for every run, Boat for the rest.
+6. To stop at any time: `mode: "off"` and `test-broker server reload`. The host takes no new shard; its row goes once
+   no shard of ours is on it. Boat runs everything as before.
