@@ -54,6 +54,7 @@ Core (`src/core/`):
 | `frames.ts` | turns `boat exec` JSON frames back into output and an exit code |
 | `boatpool.ts` | a broker's own Boat pool: `setState`, `place`, budget, reconcile, idle stop, quarantine; reads `PoolCfg` |
 | `boxes-db.ts` | the boxes table: `BoxTable` (on any open SQLite file), `BoxesDb` (a file with just that table), `BoxStore` |
+| `clikit.ts` | the CLI kit: a command table, the pre-scan for the command path, standard parsing (`util.parseArgs`, our own checks, "Did you mean"), raw commands, grouped help for 100 columns, color per stream, `--json` errors |
 | `boat-commands.ts` | the shell commands run on a box: run a shard through the wrapper, kill a slot, the seed probe, artifacts |
 | `mirror.ts` | one bare mirror per repo (URL passed on every fetch, hooks/fsmonitor off); by-sha fetch; bundles; `cloneForRun`; gated gc; `isMerged`; per-repo mutex; `repoDir` |
 | `snapshot.ts` | the working tree as a commit (temp index), head candidates, the bundle stream |
@@ -66,7 +67,13 @@ test-broker (`src/tb/`):
 
 | file | does |
 |---|---|
-| `cli.ts` | the `test-broker` client: `run` (ask, then run here, follow the Boat run, or exit 75), `ask`, `status`, `usage`, … |
+| `cli.ts` | the `test-broker` client's entry point: the command table (from `cmd/*.ts`), handed to the kit; re-exports what other modules and tests import |
+| `cmd/run.ts` | the Run tests group: `run` (ask, then run here, follow the remote run, or exit 75), `ask`, `hint` |
+| `cmd/runs.ts` | the Runs group: `status` (text and `--json`), `logs`, `cancel`, `usage` |
+| `cmd/box.ts` | the Boxes group: `box list`, `box reset --all`, `box probe`, and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
+| `cmd/common.ts` | shared by the commands: `Conn` (the socket), the lenient `parseFlags`, the server-down answers, `request` |
+| `boxstate.ts` | one state model for a box (`boxView`: the state shown and every reason it is out) and `usable` / `recheckUsable`, which every placement, probe and recheck asks |
+| `version.ts` | the installed release (`VERSION`) |
 | `main.ts` | test-brokerd: the machine config, the broker, the socket |
 | `server.ts` | the unix socket: newline-delimited JSON; a connection holds its lease until it closes |
 | `broker.ts` | answers asks, keeps the leases, hands Boat runs to the Boat side |
@@ -141,6 +148,30 @@ ci-broker client (`src/ci/client/`):
 | `github.ts` | `--github` mode: stop-commands, groups, annotations, step summary, artifacts dir |
 | `annotations.ts` | parses vitest and Playwright failures; escapes workflow command values |
 | `commands.ts` | `status`, `jobs`, `show`, `logs`, `cancel`, `resources`, `check`, `gc`, `drain`, `doctor` |
+
+## Adding a test-broker command
+
+1. Write its handler in the group's file, `src/tb/cmd/<group>.ts` (`(ctx: Ctx) => number | Promise<number>`). With
+   standard parsing (the default) the kit has parsed `ctx.values` (flags by name), `ctx.args` and `ctx.rest`.
+   Throw `CliError(message, code)` or `UsageError(message)` (exit 2); the kit prints it (and `{"error"}` with
+   `--json`). Use `request(op)` from `cmd/common.ts`: it exits 69 when the server is down and 70 when it is older.
+2. Add its entry to `COMMANDS` in `src/tb/cli.ts`: `path`, `group`, `summary` (one short line for the list),
+   `usage` (its label in the list), `description`, `args`, `flags`, `examples`, `exits`. Table order is help order.
+3. A new socket op gets a new name: an older server answers `unknown op <op>` (exit 70). Never add a field to an
+   old op that changes what it does.
+4. Never style `run`'s output, `usage`, the old names or anything under `--json`.
+5. Add it to the CLI section of `docs/test-broker.md`, and a test.
+
+`parse: 'raw'` hands the handler argv as is (after the path): `run` and the lenient commands (`ask`, `status`,
+`logs`, `cancel`) use it to keep their old parsing.
+
+## Installing without a restart
+
+`scripts/install.sh` restarts test-brokerd (and cancels its remote runs) only when a file the server runs changed.
+These paths do not count: `src/tb/cli.ts`, `src/tb/cmd/`, `src/core/clikit.ts` (the client only), the web view, the
+install and release scripts, tests and docs. A file the server imports (`boxstate.ts`, `version.ts`, anything else
+in `src/tb/` or `src/core/`) restarts it. Keep the client's modules out of the server's imports, or add them to the
+list.
 
 ## The scheduler loop (ci-broker)
 

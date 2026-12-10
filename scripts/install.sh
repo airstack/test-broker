@@ -35,7 +35,7 @@ prev=$(cat "$base/current/RELEASE" 2>/dev/null || true)
 restart_daemon=1
 if [ -n "$prev" ] && [ "$prev" != "$sha" ] && git -C "$src" cat-file -e "$prev^{commit}" 2>/dev/null \
   && systemctl --user is-active --quiet test-brokerd.service \
-  && [ -z "$(git -C "$src" diff --name-only "$prev" "$sha" -- . ':!src/tb/web.ts' ':!src/tb/web' ':!src/tb/cli.ts' \
+  && [ -z "$(git -C "$src" diff --name-only "$prev" "$sha" -- . ':!src/tb/web.ts' ':!src/tb/web' ':!src/tb/cli.ts' ':!src/tb/cmd' ':!src/core/clikit.ts' \
        ':!bin/test-broker-web' ':!scripts/test-broker-web.service' ':!scripts/install.sh' ':!scripts/release.sh' ':!test' ':!docs' ':!*.md')" ]; then
   restart_daemon=0
 fi

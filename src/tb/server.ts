@@ -4,6 +4,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, rmSync, s
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { dirname } from 'node:path'
 import type { Broker } from './broker.ts'
+import { brokerVersion } from './version.ts'
 
 /** Boat runs as the server sees them (Release 2 fills this in). */
 export interface Runs {
@@ -49,6 +50,8 @@ export class BrokerServer {
   private broker: Broker
   private runs: Runs | null
   private log: (m: string) => void
+  /** when this server started (status: its uptime) */
+  readonly startedAt = Date.now()
   constructor(broker: Broker, runs: Runs | null, log: (m: string) => void = (m) => console.error(m)) {
     this.broker = broker
     this.runs = runs
@@ -140,7 +143,7 @@ export class BrokerServer {
         this.broker.done(String(r.lease), Number(r.code))
         return send({ t: 'ok' })
       case 'status':
-        return send({ t: 'status', box: this.broker.boxView(), leases: this.broker.leaseViews(), boat: this.runs?.status() ?? null })
+        return send({ t: 'status', box: this.broker.boxView(), leases: this.broker.leaseViews(), boat: this.runs?.status() ?? null, server: { version: brokerVersion(), pid: process.pid, startedAt: this.startedAt } })
       case 'logs': {
         if (!this.runs) return send({ t: 'error', error: 'Boat is not set up on this machine' })
         // follow() replays what the run printed so far synchronously, then live events
