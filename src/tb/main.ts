@@ -61,7 +61,6 @@ export async function runServer(o: { hangupStops?: boolean } = {}): Promise<void
     }
   // the ssh hosts only now: a second daemon started by mistake exits at listen() before it touches them (#42)
   boat?.afterListen()
-  serverLog(`test-brokerd listening on ${sock} (budget ${cfg.budgetFactor} × nproc; boat ${boat ? 'on' : 'off'}${hangupStops ? '; in a terminal: SIGHUP stops it, test-broker server reload reloads' : ''})`)
   const stop = async (sig: string) => {
     serverLog(`${sig}: stopping`)
     await boat?.stop()
@@ -77,6 +76,9 @@ export async function runServer(o: { hangupStops?: boolean } = {}): Promise<void
     serverLog('SIGHUP: reloading the machine config')
     void doReload('SIGHUP').catch((e) => serverLog(`reload (SIGHUP): ${(e as Error).message}`))
   })
+  // the "listening" line last: a caller that waits for it (a test, a script) may signal at once, so every handler is in
+  // place before it is said
+  serverLog(`test-brokerd listening on ${sock} (budget ${cfg.budgetFactor} × nproc; boat ${boat ? 'on' : 'off'}${hangupStops ? '; in a terminal: SIGHUP stops it, test-broker server reload reloads' : ''})`)
 }
 
 /** this file is the program (bin/test-brokerd runs it), not a module `server run` imports */
