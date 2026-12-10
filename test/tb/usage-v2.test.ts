@@ -162,7 +162,7 @@ test('usage v2: providers carry the account label, billing, funds and meters', (
   assert.deepEqual([day.used, day.left, day.providerLimit, day.policy, day.state, day.source], [80, 120, 200, { target: null, cap: null, overCap: null, reserve: 20, enforced: true }, null, 'provider'])
   // this machine's starts today: b1, b2, b3 (3) over the configured cap of 2; the cap is reported, not enforced yet (#61)
   const mine = m(boat, 'starts', 'machine', 'day')
-  assert.deepEqual([mine.used, mine.left, mine.state, mine.source, mine.policy], [3, 0, 'overCap', 'config', { target: 1, cap: 2, overCap: 'refuse', reserve: null, enforced: false }])
+  assert.deepEqual([mine.used, mine.left, mine.state, mine.source, mine.policy], [3, 0, 'overCap', 'computed', { target: 1, cap: 2, overCap: 'refuse', reserve: null, enforced: false }])
   // the plan: used = total - left; the last 24 h from Boat
   const period = m(boat, 'billedUnits', 'account', 'period')
   assert.deepEqual([period.used, period.left, period.providerLimit], [455.56, 100, 555.56])
@@ -222,6 +222,28 @@ test('machine config: providers, account labels, billing and limits', () => {
   bad({ providers: { boat: { limits: [{ metric: 'starts', window: 'day', cap: 5 }, { metric: 'starts', window: 'day', cap: 6 }] } } }, /starts per day is set twice/)
   bad({ providers: { boat: { billing: { price: { amount: 1, currency: 'usd', per: 'unit' } } } } }, /ISO 4217/)
   bad({ ssh: { hosts: [{ name: 'h', host: 'h', cpus: 2, memGb: 1, provider: 'boat' }] } }, /provider: .*not boat/)
+  bad({ ssh: { hosts: [{ name: 'boat', host: 'h', cpus: 2, memGb: 1 }] } }, /host boat would be on the provider "boat"/)
+  bad({ ssh: { hosts: [{ name: 'h', host: 'h', cpus: 2, memGb: 1 }] }, providers: { h: { billing: { unit: 'hour', billsIdle: true } } } }, /billsIdle: true with a unit is not supported/)
+  assert.equal(parseMachineConfig({ ssh: { hosts: [{ name: 'boat', host: 'h', cpus: 2, memGb: 1, provider: 'vps' }] } }).ssh.hosts[0].provider, 'vps')
   // an ssh host's own name is its provider when it names none
   assert.equal(parseMachineConfig({ ssh: { hosts: [{ name: 'h2', host: 'h2', cpus: 2, memGb: 1 }] }, providers: { h2: { account: 'x' } } }).providers.h2.account, 'x')
+})
+
+test('usage v2: a billing period that ends on a month\'s 31st starts on the last day of the month before', () => {
+  const db = new RunsDb(':memory:')
+  db.plan({ t: Date.UTC(2027, 2, 10), hoursLeft: 10, periodEnd: Date.UTC(2027, 2, 31, 19), last24hHours: null, startsUsed: null, active: null })
+  const u = usageReport(db, { days: 1, now: Date.UTC(2027, 2, 10, 1), cfg: config(), brokerVersion: null })
+  assert.deepEqual(u.providers[0].billing.period, { start: '2027-02-28T19:00:00.000Z', end: '2027-03-31T19:00:00.000Z' })
+  assert.equal(u.providers.find((p) => p.id === 'vps1')!.billing.period, null, 'an ssh provider states no period')
+  // a start window Boat left out is no row
+  assert.equal(u.providers[0].meters.filter((m) => m.metric === 'starts' && m.scope === 'account').length, 0)
+})
+
+test('usage v2: two repos busy back to back on one host each keep their own hours', () => {
+  const db = new RunsDb(':memory:')
+  db.boxEvent({ t: T0 + H, box: 'ssh-h1', size: 'ssh', state: 'busy', repo: 'o/a' })
+  db.boxEvent({ t: T0 + 2 * H, box: 'ssh-h1', size: 'ssh', state: 'busy', repo: 'o/b' })
+  db.boxEvent({ t: T0 + 3 * H, box: 'ssh-h1', size: 'ssh', state: 'idle', repo: 'o/b' })
+  const u = usageReport(db, { days: 1, now: T0 + 4 * H, cfg: config(), brokerVersion: null })
+  assert.deepEqual(u.days[0].repos.map((r) => [r.repo, r.providers[0].busyHours]), [['o/a', 1], ['o/b', 1]])
 })

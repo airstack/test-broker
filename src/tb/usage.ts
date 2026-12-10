@@ -327,7 +327,7 @@ function eventStats(cfg: MachineConfig, events: BoxEventRow[], from: number, to:
   for (const e of events) byBox.set(e.box, [...(byBox.get(e.box) ?? []), e])
   for (const raw of byBox.values()) {
     // a restart records every box's state again: the same state twice in a row is one stretch
-    const evs = raw.sort((x, y) => x.t - y.t || x.id - y.id).filter((e, i, a) => i === 0 || a[i - 1].state !== e.state)
+    const evs = raw.sort((x, y) => x.t - y.t || x.id - y.id).filter((e, i, a) => i === 0 || a[i - 1].state !== e.state || a[i - 1].repo !== e.repo)
     for (let i = 0; i < evs.length; i++) {
       const e = evs[i]
       const prov = eventProvider(cfg, e)
@@ -390,10 +390,11 @@ const nextMonth = (t: number) => {
   const d = new Date(monthStart(t))
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)
 }
+/** the same time one month before, the day clamped to that month's last (Mar 31 → Feb 28) */
 const monthBefore = (t: number) => {
   const d = new Date(t)
-  d.setUTCMonth(d.getUTCMonth() - 1)
-  return d.getTime()
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 0)).getUTCDate()
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, Math.min(d.getUTCDate(), last), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
 }
 
 /** the budget steer check's effective mode: the check's own (or its default), at most steer.mode */
@@ -432,7 +433,8 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
 
   // the providers: Boat, the configured ssh providers, and any other seen in the window
   const boatPeriod = plan?.periodEnd ? { start: iso(monthBefore(plan.periodEnd))!, end: iso(plan.periodEnd)! } : null
-  const calPeriod = { start: iso(monthStart(now))!, end: iso(nextMonth(now))! }
+  // ssh providers: no billing period is known (null); a 'period' limit there reads null
+  const calPeriod = null
   const provs = new Map<string, ProvInfo>()
   const hosts = new Map<string, Set<string>>()
   const addProv = (id: string, kind: string) => {
@@ -485,11 +487,11 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
     return null
   }
   /** a machine meter for this machine's use in a window, with a configured limit's policy (or `policy`) */
-  const machineMeter = (p: ProvInfo, metric: string, size: string, policy: MeterPolicy | null, source = 'computed'): Meter => {
+  const machineMeter = (p: ProvInfo, metric: string, size: string, policy: MeterPolicy | null): Meter => {
     const w = windowOf(p, size)
     return mkMeter({
       metric, unit: unitOf(p, metric), scope: 'machine', window: { size, rolling: false, start: w ? iso(w[0]) : null, end: w ? iso(w[1]) : null },
-      used: w ? usedOf(p, metric, w[0], Math.min(w[1], now)) : null, policy, source: policy && !policy.enforced ? 'config' : source, at,
+      used: w ? usedOf(p, metric, w[0], Math.min(w[1], now)) : null, policy, source: 'computed', at,
     })
   }
 
@@ -512,7 +514,9 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
         const st = plan.starts
         const reserve: MeterPolicy = { target: null, cap: null, overCap: null, reserve: cfg.boat.startsReserve, enforced: true }
         for (const size of ['minute', 'hour', 'day'] as const) {
-          const w = st?.[size]
+          const w0 = st?.[size]
+          // a window Boat left out (all null) is not a row
+          const w = w0 && (w0.used != null || w0.remaining != null || w0.limit != null) ? w0 : null
           if (!w && !(size === 'day' && plan.startsUsed != null)) continue
           meters.push(mkMeter({
             metric: 'starts', unit: 'start', scope: 'account', window: { size, rolling: null, start: null, end: null },
@@ -540,7 +544,7 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
       const bc = take('billedUnits', 'day')
       const bp: MeterPolicy | null =
         bc ? { ...configPolicy(bc), target: bc.target ?? r2n(target) } : target != null ? { target: r2(target), cap: null, overCap: null, reserve: null, enforced: budgetMode(cfg) === 'advise' } : null
-      meters.push(machineMeter(p, 'billedUnits', 'day', bp, 'computed'))
+      meters.push(machineMeter(p, 'billedUnits', 'day', bp))
     }
     const bh = take('busyHours', 'day')
     meters.push(machineMeter(p, 'busyHours', 'day', bh ? configPolicy(bh) : null))

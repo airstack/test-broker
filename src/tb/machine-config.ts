@@ -277,6 +277,8 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
     }
   }
   if (d.ssh !== undefined) c.ssh = parseSsh(d.ssh, `${where}.ssh`)
+  const bad = c.ssh.hosts.find((h) => sshProviderId(h) === 'boat')
+  if (bad) throw new MachineConfigError(`${where}.ssh.hosts: host ${bad.name} would be on the provider "boat": give it another provider`)
   if (d.providers !== undefined) c.providers = parseProviders(d.providers, `${where}.providers`, new Set(['boat', ...c.ssh.hosts.map(sshProviderId)]))
   return c
 }
@@ -300,7 +302,11 @@ function parseProviders(v: unknown, where: string, known: Set<string>): Record<s
       if (k === 'account') {
         if (typeof y !== 'string' || !ACCOUNT_RE.test(y)) throw new MachineConfigError(`${w}.account: must be a label of 1-64 letters, digits, ., _ or - (no email or login)`)
         p.account = y
-      } else if (k === 'billing') p.billing = parseBilling(y, `${w}.billing`)
+      } else if (k === 'billing') {
+        p.billing = parseBilling(y, `${w}.billing`)
+        // an ssh host is always up: billing its idle time needs wall-clock hours the report does not count yet
+        if (id !== 'boat' && p.billing.billsIdle && p.billing.unit) throw new MachineConfigError(`${w}.billing.billsIdle: true with a unit is not supported for an ssh provider yet (only busy hours are billed)`)
+      }
       else if (k === 'limits') {
         if (!Array.isArray(y) || y.length > 32) throw new MachineConfigError(`${w}.limits: must be a list of at most 32 limits`)
         p.limits = y.map((l, i) => parseLimit(l, `${w}.limits[${i}]`))
