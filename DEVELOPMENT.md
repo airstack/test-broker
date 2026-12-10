@@ -70,12 +70,12 @@ test-broker (`src/tb/`):
 | `cli.ts` | the `test-broker` client's entry point: the command table (from `cmd/*.ts`), handed to the kit; re-exports what other modules and tests import |
 | `cmd/run.ts` | the Run tests group: `run` (ask, then run here, follow the remote run, or exit 75; signals; the result file `test-broker-result/1`, one outcome per exit path), `ask`, `hint` |
 | `cmd/runs.ts` | the Runs group: `status` (text and `--json`), `logs`, `cancel`, `usage` |
-| `cmd/box.ts` | the Boxes group: `box list`, `box show`, `box pause`, `box resume`, `box reset <box>` / `--all`, `box probe`, `box add ssh` and `box remove` (the machine config changed through `cmd/setup.ts`), and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
+| `cmd/box.ts` | the Boxes group: `box list`, `box show`, `box pause`, `box resume`, `box reset <box>` (`--drain`: the `resetDrain` op) / `--all`, `box probe`, `box add ssh` and `box remove` (the machine config changed through `cmd/setup.ts`), and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
 | `cmd/setup.ts` | the Setup group: `config path`, `config show`, `config check`, `doctor` (its checks: `boatSide` from the server's `hello` or the `boat` CLI, #72; `sshHostCheck` through `SshHost`). The safe write of the machine config (`readConfigFile`, `writeConfigFile`: the symlink's target, a backup with the newest 5 kept, a temp file and a rename, nothing written when it changed meanwhile) and `applyConfigChange` (parse, `--dry-run`, write, reload when the server reads that file) |
 | `cmd/server.ts` | the Server group: `server run` (imports `main.ts` only then), `start`/`stop`/`restart` (`systemctl --user`, the no-unit and no-bus answers, `--yes`), `status` (the `hello` op), `reload`, `logs` (the file) |
 | `cmd/common.ts` | shared by the commands: `Conn` (the socket), the lenient `parseFlags`, the server-down answers, `request` |
 | `boxstate.ts` | one state model for a box (`boxView`: the state shown and every reason it is out, with until when) and `usable` / `recheckUsable` / `probeUsable`, which every placement, probe and recheck asks |
-| `version.ts` | the installed release (`VERSION`) |
+| `version.ts` | the installed release (`VERSION`), its server code's hash (`SERVER_TREE`), `versionMatch` |
 | `main.ts` | test-brokerd: the machine config, the broker, the socket, SIGHUP; `runServer()` (run when it is the program, as `bin/test-brokerd` runs it, or by `server run`) |
 | `server.ts` | the unix socket: newline-delimited JSON; a connection holds its lease until it closes; `hello` and `reload` through `ServerCtl` |
 | `reload.ts` | `server reload` and SIGHUP: `planReload` (the change lines, the restart-only keys kept) and the swap inside the Boat side's queue |
@@ -187,11 +187,17 @@ test in `test/tb/reload.test.ts`. A key that cannot change while the server runs
 
 ## Installing without a restart
 
-`scripts/install.sh` restarts test-brokerd (and cancels its remote runs) only when a file the server runs changed.
-These paths do not count: `src/tb/cli.ts`, `src/tb/cmd/`, `src/core/clikit.ts` (the client only), the web view, the
-install and release scripts, tests and docs. A file the server imports (`boxstate.ts`, `version.ts`, anything else
-in `src/tb/` or `src/core/`) restarts it. Keep the client's modules out of the server's imports, or add them to the
-list. `cmd/server.ts` imports `main.ts` only inside `server run` (a dynamic import), so the other commands
+`scripts/install.sh` restarts test-brokerd (and cancels its remote runs) only when a file the server runs changed:
+when the hash `scripts/server-tree.sh` prints for the new commit differs from the running release's. That script
+holds the one list of paths that do not count: `src/tb/cli.ts`, `src/tb/cmd/`, `src/core/clikit.ts`,
+`bin/test-broker` (the client only), the web view, the install, release and server-tree scripts, tests and docs. A
+file the server imports (`boxstate.ts`, `version.ts`, anything else in `src/tb/` or `src/core/`) restarts it. Keep
+the client's modules out of the server's imports, or add them to the list.
+
+`install.sh` writes that hash next to `VERSION` as `SERVER_TREE` (and, when it skips the restart, into the running
+release's dir too). The server reports its release's `version` and `serverTree` in `hello` and `status`;
+`versionMatch` (`version.ts`) compares them with the client's, so `server status` and `doctor` ask for a restart only
+when the server code differs, not after a client-only release. `cmd/server.ts` imports `main.ts` only inside `server run` (a dynamic import), so the other commands
 never load the server.
 
 ## The scheduler loop (ci-broker)
