@@ -143,6 +143,7 @@ test-broker config path [--json]          # where each file is: the machine conf
 test-broker config show [--repo] [--json] # the machine config with every default filled in; --repo: this repo's
 test-broker config check [--repo] [--json] # parse the machine config and this repo's .test-broker.json
 test-broker doctor [--json]               # check the server, Boat, each ssh host and this repo
+test-broker completion bash|zsh|fish      # print a shell completion script
 ```
 
 These work with the server down.
@@ -160,6 +161,10 @@ These work with the server down.
   2. `config`: the machine config parses. `config path` (a warn): the server reads another file.
   3. `server`: the server answers (a fail when it does not); a warn when it runs another version than this client,
      or an older one with no `hello`.
+  3b. `service`: the user unit `~/.config/systemd/user/test-brokerd.service`. Not there: a warn (the server does not
+     start by itself; `test-broker server install`). Its `ExecStart` names a file that is not there (a removed
+     install): a fail. `systemctl --user is-enabled` says anything but `enabled`: a warn. Enabled: ok, with a note
+     when lingering is off (the service stops when you log out). With no unit, systemctl is not asked.
   4. `boat`: the Boat side is on and the `boat` CLI is signed in. Boat off (`boat.maxBoxes` 0, no `boat` CLI, or the
      server says it runs with Boat off) is a warn, and a **fail** when `ssh.mode` is not `off`: ssh hosts need the
      Boat side in this release (#72). Signed out is a warn (`boat login`). With the server up, its `hello` says
@@ -191,6 +196,19 @@ These work with the server down.
   to `off`, and said. The last host on a provider id that has a `providers.<id>` entry is refused (exit 1): remove
   or move that entry first (its billing is never dropped silently). A Boat box is refused (exit 1): the pool manages Boat boxes; `box pause` keeps one out. The
   host takes no new shard and goes once no shard of ours is on it (see "Reload").
+- `completion <shell>` prints a completion script for `bash`, `zsh` or `fish`, made from the command table: the
+  commands and subcommands (not the old names), each command's flags, the values of `completion`'s argument, box
+  names for the `box` commands and suite names for `run` and `ask`. A value of a `<path>` flag (`--result-file`) and
+  the command after `run … --` complete as files. Box names come from the server (the `boxes` op) only when it
+  answers within 0.5 s; suite names from the `.test-broker.json` of the worktree you are in. Both come through the
+  hidden `test-broker __complete box|suite`, which prints one value per line and never fails (no values instead).
+  Install:
+  ```bash
+  test-broker completion bash > ~/.local/share/bash-completion/completions/test-broker   # or: source <(test-broker completion bash) in ~/.bashrc
+  test-broker completion zsh > "${fpath[1]}/_test-broker"                                # a dir on $fpath; or: source <(test-broker completion zsh) after compinit
+  test-broker completion fish > ~/.config/fish/completions/test-broker.fish
+  ```
+  Make the script again after an upgrade (a new command or flag).
 
 **Server**
 
@@ -202,7 +220,24 @@ test-broker server restart [--yes]      # stop, then start (a new release, or a 
 test-broker server status [--json]      # up?, version, uptime, pid, socket, config file, state dir; leases, runs, boxes
 test-broker server reload [--json]      # read the machine config again and apply it; no run stops
 test-broker server logs [-f] [-n N]     # the last N lines (default 50) of test-brokerd.log; -f follows it
+test-broker server install [--web] [--dry-run] [--json]   # write the user unit(s), daemon-reload, enable --now
+test-broker server uninstall [--yes] [--dry-run] [--json] # disable --now, remove the unit(s), daemon-reload
 ```
+
+- `server install` writes `~/.config/systemd/user/test-brokerd.service` (and with `--web` `test-broker-web.service`,
+  plus the web view's token `~/.config/test-broker/web-token` when there is none) from the templates in `scripts/`,
+  with the same text `scripts/install.sh` writes. `ExecStart` is the `bin/test-brokerd` of the code the command
+  runs from; in the install layout (`~/.local/share/test-broker/releases/<sha>`) that is `current/bin/test-brokerd`,
+  so an upgrade (which moves `current`) needs no new unit. The unit's `PATH`: the dirs of `node`, `boat` and `gh` as
+  found on your `PATH` now, then `/usr/local/bin:/usr/bin:/bin`. Then `systemctl --user daemon-reload` and `enable
+  --now` for each unit, and it waits up to 15 s for the server to answer. A test-brokerd unit that changed while the
+  server ran is not applied until `server restart` (a restart cancels remote runs; it says so); a changed web unit
+  restarts the web view. It prints a note when lingering is off for your user (`/var/lib/systemd/linger/<user>` is
+  not there): the service then stops when you log out and does not start at boot; `loginctl enable-linger $USER`
+  fixes that. `--dry-run` prints the unit(s) and the commands and changes nothing.
+- `server uninstall` runs `systemctl --user disable --now` for each unit that is there, removes the unit files and
+  runs `daemon-reload`. Like `stop`, it warns about the runs it cancels and needs `--yes` when stdin is not a
+  terminal. It keeps the code, the config and the state, and says where they are.
 
 - `server run` runs `src/tb/main.ts` in the CLI's own process: the same code the unit runs (`bin/test-brokerd` calls
   `main.ts` directly). Use it where there is no systemd user service, or to watch the server. A second server on the
@@ -211,7 +246,7 @@ test-broker server logs [-f] [-n N]     # the last N lines (default 50) of test-
   closed, so it stops the server, as Ctrl-C does; without a terminal (the unit) SIGHUP reloads the config. Use
   `test-broker server reload` to reload it either way. To keep a server running after you log out, use the service
   (`server start`), not `server run` in the background.
-- `server start`, `stop` and `restart` need the unit `scripts/install.sh` writes
+- `server start`, `stop` and `restart` need the unit `server install` (or `scripts/install.sh`) writes
   (`~/.config/systemd/user/test-brokerd.service`); without it they say so and exit 1. `systemctl --user` needs your
   user's service manager: with no login session (a cron job, an ssh command with no session) it fails with "Failed
   to connect to bus"; then they say so and exit 1. `loginctl enable-linger $USER` keeps the manager up with no
@@ -700,7 +735,10 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   600 s. When a Boat run does not start in time, `test-broker run` runs the command here; runs.db records that run's
   Boat reason as `Boat run <id> not started`, not `--no-boat` (that reason is only the caller's flag).
   State: `~/.local/state/test-broker/`. Socket: `$XDG_RUNTIME_DIR/test-broker.sock`.
-- Install or update: `scripts/install.sh` from a clean checkout (no root; a user systemd unit). Logs:
+- Install or update: `scripts/install.sh` from an unpacked release tarball (`test-broker-vX.Y.Z.tar.gz` on the
+  GitHub release; no git clone) or from a clean checkout (no root; a user systemd unit). In a tarball install the
+  daemon restarts only when a file it runs differs from the release it runs now (compared file by file); in a
+  checkout, by `git diff`. `test-broker server install` writes only the units. Logs:
   `test-broker server logs` (the file in the state dir), or `journalctl --user -u test-brokerd`.
 - Code: `src/tb/`, on top of the shared `src/core/` (the Boat CLI wrapper, the box pool, the remote wrapper,
   snapshots and receipts). It never imports `src/ci/`.
