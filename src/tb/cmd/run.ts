@@ -349,8 +349,21 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
   }
 }
 
+/** `ask`'s argv for parseFlags: `--here` before the suite name is `--no-boat`, as for run (after it, a suite arg, so
+ *  parseFlags' usage error) */
+export function askArgv(argv: string[]): string[] {
+  const out = [...argv]
+  for (let i = 0; i < out.length; i++) {
+    const a = out[i]
+    if (a === '--' || !a.startsWith('-')) break
+    if (a === '--here') out[i] = '--no-boat'
+    else if (a === '--cpus') i++
+  }
+  return out
+}
+
 export async function cmdAsk(ctx: Ctx): Promise<number> {
-  const { flags, rest } = parseFlags(ctx.argv)
+  const { flags, rest } = parseFlags(askArgv(ctx.argv))
   if (rest.length !== 1) throw new UsageError('usage: test-broker ask <suite> [flags]')
   const c = await Conn.open()
   if (!c) return oldNotRunning()

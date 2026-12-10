@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { makeOrigin, tmp } from '../harness.ts'
 import * as cli from '../../src/tb/cli.ts'
 import { parseFlags } from '../../src/tb/cmd/common.ts'
-import { runPrescan } from '../../src/tb/cmd/run.ts'
+import { askArgv, runPrescan } from '../../src/tb/cmd/run.ts'
 import { noteText } from '../../src/tb/cmd/box.ts'
 import { adviceText } from '../../src/tb/steer.ts'
 import { BrokerServer, type Runs } from '../../src/tb/server.ts'
@@ -219,6 +219,39 @@ test('ask --json: the answer object, unchanged, as the first stdout line; ask an
   }
 })
 
+test('ask --here (#78): before the suite name it is --no-boat, as for run; after it, a suite arg (ask takes one suite: exit 2); the help shows --here, not --no-boat', async () => {
+  assert.deepEqual(askArgv(['--here', 'unit']), ['--no-boat', 'unit'])
+  assert.deepEqual(askArgv(['--cpus', '2', '--here', 'unit', '--json']), ['--cpus', '2', '--no-boat', 'unit', '--json'])
+  assert.deepEqual(askArgv(['unit', '--here']), ['unit', '--here'])
+  const answer = { decision: 'local', local: { lease: 'peek', cpus: 2, locks: [] }, box }
+  const s = await fakeServer((r, send) => r.op === 'ask' && send({ t: 'answer', answer }))
+  try {
+    const r = await cliRun(['ask', '--here', 'unit', '--json'], { sock: s.sock })
+    assert.deepEqual([r.code, r.out], [0, `${JSON.stringify(answer)}\n`])
+    assert.equal((s.reqs.at(-1)!.flags as { noBoat?: boolean }).noBoat, true)
+    const old = await cliRun(['ask', 'unit', '--no-boat'], { sock: s.sock })
+    assert.equal(old.code, 0)
+    assert.equal((s.reqs.at(-1)!.flags as { noBoat?: boolean }).noBoat, true, '--no-boat still works')
+    const after = await cliRun(['ask', 'unit', '--here'], { sock: s.sock })
+    assert.deepEqual([after.code, after.err], [2, 'test-broker: usage: test-broker ask <suite> [flags]\n'])
+  } finally {
+    await s.close()
+  }
+  const h = await cliRun(['help', 'ask'], { sock: '/nonexistent', env: { FORCE_COLOR: '', NO_COLOR: '1' } })
+  assert.equal(h.code, 0)
+  assert.match(h.out, /^Usage: test-broker ask \[options\] <suite>$/m)
+  assert.match(h.out, /^ {6}--here +what a run on this machine only would get/m)
+  assert.doesNotMatch(h.out, /--no-boat/)
+})
+
+test('run\'s help lists -f/--follow (#78), and still hides --no-boat', async () => {
+  const h = await cliRun(['help', 'run'], { sock: '/nonexistent', env: { FORCE_COLOR: '', NO_COLOR: '1' } })
+  assert.equal(h.code, 0)
+  assert.match(h.out, /^ {2}-f, --follow +accepted for old callers/m)
+  assert.match(h.out, /-f\/--follow work before or after the suite name/)
+  assert.doesNotMatch(h.out, /--no-boat/)
+})
+
 // ---- the old names, against the code before v1
 
 const BOXES = {
@@ -336,6 +369,7 @@ test('box list: a state column first; --json is the old object plus a view per b
 test('box reset --all: today\'s reset op; box reset <box>: the new resetBox op; both or neither: exit 2', async () => {
   const s = await fakeServer((r, send) => {
     if (r.op === 'reset') send({ t: 'reset', boxes: 2 })
+    else if (r.op === 'resetDrain') send({ t: 'resetDrain', box: 'ssh-devops2', cleared: ['fail counts', 'retire drain'], drain: { at: 1, by: 'retire', reason: 'slow' } })
     else if (r.op === 'resetBox') send(r.box === 'nope' ? { t: 'error', error: 'no box nope in the pool (test-broker boxes lists them)' } : r.box === 'clean' ? { t: 'resetBox', box: 'ssh-clean', cleared: [] } : { t: 'resetBox', box: 'ssh-devops2', cleared: ['quarantine', 'fail counts', 'down mark'] })
   })
   const env = { FORCE_COLOR: '', NO_COLOR: '1' }
@@ -360,8 +394,31 @@ test('box reset --all: today\'s reset op; box reset <box>: the new resetBox op; 
       assert.equal(x.code, 2, args.join(' '))
     }
     assert.equal(s.reqs.length, n, 'nothing sent for a bad call')
+    // --drain (#78): the new op resetDrain, never a field on resetBox; it needs one box
+    const dr = await cliRun(['box', 'reset', 'devops2', '--drain'], { sock: s.sock, env })
+    assert.deepEqual([dr.code, dr.out], [0, 'ssh-devops2: cleared its fail counts, retire drain\n'])
+    assert.deepEqual(s.reqs.at(-1), { op: 'resetDrain', box: 'devops2' })
+    const dj = await cliRun(['box', 'reset', '--drain', 'devops2', '--json'], { sock: s.sock })
+    assert.deepEqual(JSON.parse(dj.out), { box: 'ssh-devops2', cleared: ['fail counts', 'retire drain'], drain: { at: 1, by: 'retire', reason: 'slow' } })
+    const m = s.reqs.length
+    for (const args of [['box', 'reset', '--all', '--drain'], ['box', 'reset', '--drain']]) {
+      const x = await cliRun(args, { sock: s.sock, env })
+      assert.equal(x.code, 2, args.join(' '))
+      assert.match(x.err, /--drain needs a box|give a box or --all/)
+    }
+    assert.equal(s.reqs.length, m, 'nothing sent for a bad call')
   } finally {
     await s.close()
+  }
+  // an older server does not know resetDrain: exit 70, nothing changed; --all with no box quarantined says what it did
+  const old = await fakeServer((r, send) => (r.op === 'reset' ? send({ t: 'reset', boxes: 0 }) : send({ t: 'error', error: `unknown op ${r.op}` })))
+  try {
+    const o = await cliRun(['box', 'reset', 'devops2', '--drain'], { sock: old.sock, env: { FORCE_COLOR: '', NO_COLOR: '1' } })
+    assert.deepEqual([o.code, o.err], [70, 'test-broker: the server is older than this client (unknown op resetDrain); restart it: test-broker server restart\n'])
+    const z = await cliRun(['box', 'reset', '--all'], { sock: old.sock, env: { FORCE_COLOR: '', NO_COLOR: '1' } })
+    assert.deepEqual([z.code, z.out], [0, 'note: no box is quarantined; fail counts and recheck counts cleared\n'])
+  } finally {
+    await old.close()
   }
 })
 
@@ -453,6 +510,7 @@ test('the new ops on the server: pause, resume, resetBox, box reach the Boat sid
     pauseBox: (box: string, until: number | null, reason: string | null) => (calls.push(['pause', box, until, reason]), box === 'nope' ? { error: 'no box nope' } : { box: `ssh-${box}`, until, view: { shown: 'paused' } }),
     resumeBox: (box: string) => (calls.push(['resume', box]), { box: `ssh-${box}`, was: null }),
     resetBox: (box: string) => (calls.push(['resetBox', box]), { box: `ssh-${box}`, cleared: [] }),
+    resetDrain: (box: string) => (calls.push(['resetDrain', box]), { box: `ssh-${box}`, cleared: ['hang drain'], drain: { at: 1, by: 'hang', reason: 'hung' } }),
     boxDetail: (box: string) => (calls.push(['box', box]), { box: `ssh-${box}`, events: [] }),
   } as unknown as Runs
   const mk = async (r: Runs | null) => {
@@ -482,15 +540,17 @@ test('the new ops on the server: pause, resume, resetBox, box reach the Boat sid
     assert.deepEqual(await ask({ op: 'pause', box: 'd2', untilMs: 'soon' }), { t: 'error', error: 'pause: untilMs must be a time in ms' })
     assert.deepEqual(await ask({ op: 'resume', box: 'd2' }), { t: 'resume', box: 'ssh-d2', was: null })
     assert.deepEqual(await ask({ op: 'resetBox', box: 'd2' }), { t: 'resetBox', box: 'ssh-d2', cleared: [] })
+    assert.deepEqual(await ask({ op: 'resetDrain', box: 'd2' }), { t: 'resetDrain', box: 'ssh-d2', cleared: ['hang drain'], drain: { at: 1, by: 'hang', reason: 'hung' } })
+    assert.deepEqual(await ask({ op: 'resetDrain' }), { t: 'error', error: 'resetDrain needs a box' })
     assert.deepEqual(await ask({ op: 'box', box: 'd2' }), { t: 'box', box: 'ssh-d2', events: [] })
     assert.deepEqual(await ask({ op: 'box' }), { t: 'error', error: 'box needs a box' })
-    assert.deepEqual(calls, [['pause', 'd2', 5000, 'r'], ['pause', 'd2', null, null], ['pause', 'nope', null, null], ['resume', 'd2'], ['resetBox', 'd2'], ['box', 'd2']])
+    assert.deepEqual(calls, [['pause', 'd2', 5000, 'r'], ['pause', 'd2', null, null], ['pause', 'nope', null, null], ['resume', 'd2'], ['resetBox', 'd2'], ['resetDrain', 'd2'], ['box', 'd2']])
   } finally {
     await server.close()
   }
   const none = await mk(null)
   try {
-    for (const op of ['pause', 'resume', 'resetBox', 'box']) assert.deepEqual(await none.ask({ op, box: 'x' }), { t: 'error', error: 'Boat is not set up on this machine' })
+    for (const op of ['pause', 'resume', 'resetBox', 'resetDrain', 'box']) assert.deepEqual(await none.ask({ op, box: 'x' }), { t: 'error', error: 'Boat is not set up on this machine' })
   } finally {
     await none.server.close()
   }

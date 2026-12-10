@@ -184,17 +184,19 @@ export async function cmdBoxList(ctx: Ctx): Promise<number> {
   return 0
 }
 
-/** `box reset --all`: every quarantined box back (today's reset). One box (`box reset <box>`) comes later. */
+/** `box reset <box>` (one box: cmdBoxResetOne; with --drain, also its automatic drain), `box reset --all` (every
+ *  quarantined box back, every box's fail counts and the ssh hosts' recheck counts cleared: today's reset op) */
 export async function cmdBoxReset(ctx: Ctx): Promise<number> {
   if (ctx.args.length && ctx.values.all) throw new UsageError('give a box or --all, not both')
-  if (ctx.args.length) return cmdBoxResetOne(ctx, ctx.args[0])
+  if (ctx.values.drain && !ctx.args.length) throw new UsageError('--drain needs a box: box reset <box> --drain')
+  if (ctx.args.length) return cmdBoxResetOne(ctx, ctx.args[0], !!ctx.values.drain)
   if (!ctx.values.all) throw new UsageError('say which: <box>, or --all (every quarantined box)')
   const m = await request({ op: 'reset' })
   if (m.t === 'error') throw new CliError(m.error)
   if (m.t !== 'reset') throw new CliError('an unexpected reply from the server')
   if (ctx.json) ctx.out(`${JSON.stringify({ boxes: m.boxes })}\n`)
   else if (m.boxes) ctx.out(`${m.boxes} quarantined box(es) back as stopped\n`)
-  else ctx.out(`${ctx.style('out', 'yellow', 'note:')} nothing to reset: no box is quarantined\n`)
+  else ctx.out(`${ctx.style('out', 'yellow', 'note:')} no box is quarantined; fail counts and recheck counts cleared\n`)
   return 0
 }
 
@@ -264,9 +266,10 @@ export async function cmdBoxResume(ctx: Ctx): Promise<number> {
   return 0
 }
 
-/** `box reset <box>` (§6.3): its quarantine, fail counts, hold; an ssh host's down mark and recheck counts */
-async function cmdBoxResetOne(ctx: Ctx, box: string): Promise<number> {
-  const x = await ask({ op: 'resetBox', box })
+/** `box reset <box>` (§6.3): its quarantine, fail counts, hold; an ssh host's down mark and recheck counts. --drain
+ *  (#78; the new op resetDrain, so an older server says it does not know it): also its automatic drain */
+async function cmdBoxResetOne(ctx: Ctx, box: string, drain: boolean): Promise<number> {
+  const x = await ask({ op: drain ? 'resetDrain' : 'resetBox', box })
   if (ctx.json) return (ctx.out(`${JSON.stringify(x)}\n`), 0)
   const cleared = x.cleared as string[]
   if (!cleared.length) ctx.out(`${ctx.style('out', 'yellow', 'note:')} nothing to reset on ${x.box}\n`)
