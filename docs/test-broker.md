@@ -15,13 +15,56 @@ never styled.
 **Run tests**
 
 ```
-test-broker run [--cpus N] [--no-boat] [--force-load] [--json] <suite> [suite args…] -- <direct command…>
+test-broker run [--here] [--result-file <path>] [--cpus N] [--force-load] [--json] <suite> [suite args…] -- <direct command…>
 test-broker ask <suite> [--json]        # a peek: what a run would get, here and on Boat; no lease, claim or start
 test-broker hint --worktree <path> [--ttl 60m] [--gone]   # optional: an agent works here, tests are likely soon
 ```
 
-`run`'s flags work before or after the suite name; after it, any other argument is a suite arg. `-h` and `--no-color`
-work before the suite name only. Its output and exit codes do not change in v1 (scripts read them).
+`run`'s `--cpus`, `--force-load` and `--json` work before or after the suite name; after it, any other argument is a
+suite arg. `--here`, `--result-file`, `-h` and `--no-color` work before the suite name only (after it they are suite
+args). Its output and exit codes do not change in v1 (scripts read them).
+
+Here or remote: a suite with remote shards (`remote` in `.test-broker.json`) runs on remote boxes (Boat sandboxes or
+ssh hosts) when one can take it, else here. `--here` keeps it on this machine. `--no-boat` is the old name of
+`--here`; it still works and is hidden in the help.
+
+Signals: while the command runs here, SIGINT, SIGTERM and SIGHUP go to it, and `run` exits with its code. While `run`
+waits for an answer or follows a remote run, a signal closes the connection (the server cancels the remote run), and
+`run` exits 128 + the signal number (SIGINT 130, SIGTERM 143, SIGHUP 129).
+
+**The result file.** `--result-file <path>` (or `TEST_BROKER_RESULT_FILE=<path>`; the flag wins) makes `run` write one
+JSON object there when it ends, by any path. A relative path is against the current directory. It writes a temp file
+in the same directory, then renames it, so a reader never sees half a file; the mode is 0600. The command does not
+get `TEST_BROKER_RESULT_FILE` (a nested `test-broker run` does not write over it). A write that fails prints one
+warning and does not change the exit code. A bad `--result-file` value (exit 2) writes to the variable's path, if set.
+Read the outcome from this file, not from the output text:
+
+```json
+{ "schema": "test-broker-result/1", "outcome": "pass", "exitCode": 0, "suite": "test-changed",
+  "run": "tb-724-x1y2z", "remoteRun": null, "where": "remote", "retrySec": null, "earlierPass": null,
+  "leaseLost": false, "reason": null, "brokerVersion": "v0.11.0" }
+```
+
+| outcome | when | exitCode | where |
+|---|---|---|---|
+| `pass` | here or remote, ended 0 | 0 | `here` / `remote` |
+| `fail` | here or remote, ended non-zero (127: the command could not start) | its code | `here` / `remote` |
+| `local-pass` / `local-fail` | the remote run did not start, and the run here gave the result (`RESULT: LOCAL-…`); also when the second ask then failed, timed out or closed and the command ran directly | its code | `here` |
+| `busy` | exit 75, busy (after a remote run that did not start, `remoteRun` names it) | 75 | null |
+| `no-result` | exit 75: a heavy suite whose remote run did not start (`run` names it) | 75 | `remote` |
+| `refused` | exit 76: advised against | 76 | null |
+| `direct` | no lease: not in a git worktree, the server down, no answer in time, a server error (first ask) | its code | `here` |
+| `error` | exit 2 from test-broker: bad arguments, the server lost while following, a remote run that ended in a test-broker error | 2 | null / `remote` |
+| `interrupted` | a signal while waiting or following | 128 + n | null / `remote` |
+
+Fields: `run` is the run's id as `usage --runs` lists it (the remote run, or the runs.db id of a run here; null when
+no run was recorded). `remoteRun`: the remote run that did not start (`local-*`, and `busy` after it). `retrySec`:
+`busy` and `no-result`. `earlierPass`: `refused` only, when the same-tree check (in advise mode) names an earlier
+pass of this exact code: `{ suite, at, run }` (`at`: its end, ISO UTC). `leaseLost`: the server went away during a
+run here. `reason`: one line for `direct`, `error`, `refused` (the first check that advised against it) and
+`no-result`. `brokerVersion`: the client's release (null when unknown). Later versions only add fields and
+outcomes; every field is always present (null when it does not apply); read `exitCode` for an outcome you do not
+know.
 
 **Runs**
 
@@ -57,15 +100,19 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   `fallbackOf` (the Boat run that did not start, for a fallback run) and `where` (`{ "kind": "local", "host" }`).
   Each Boat run has `startedAt`, `root` (the worktree), `branch` and `where` (`{ "kind": "boat", "boxes" }`). Other
   kinds of `where` can come later (ssh). The web view's Live runs card shows them.
-- A repo opts in with `.test-broker.json` at its root (suites: `local` cpus/minCpus/memGb/locks, `boat` shards) and,
-  for Boat, a remote script in the repo (`boat.remoteScript`).
+- A repo opts in with `.test-broker.json` at its root (suites: `local` cpus/minCpus/memGb/locks, `remote` shards) and,
+  for Boat, a remote script in the repo (`remote.remoteScript`).
+- `remote` in `.test-broker.json` is the new name of `boat` (v0.11), at the top level and in each suite: the same
+  shape and keys. `boat` is the old name; it is still read until a later release. One object with both is an error
+  (`set remote or boat, not both; boat is the old name`); an error names the key the file used. A script that reads
+  `.test-broker.json` itself must read both names.
 - Box dependencies: test-broker installs nothing for the code under test. A pool box starts from Boat's plain image
   (it has Docker; sudo needs no password), and the repo's remote script installs what its tests need (apt packages,
   a browser, `just`, `uv`) in a bootstrap step. Boxes are reused, stopped, resumed, and shared by the repos of a pool,
   so the bootstrap must be idempotent, run one slot at a time (a `flock` on `~/cib/bootstrap.lock`), and decide
   from a check of each tool whether to run. **To add a dependency, add both its install and its check**: with the
   install only, the boxes that already ran the bootstrap never get it. A failed install exits with a code in the
-  repo's `boat.infraExitCodes` (the box failed); a failure that a branch can cause (a bad version pin) exits with a
+  repo's `remote.infraExitCodes` (the box failed); a failure that a branch can cause (a bad version pin) exits with a
   code that is not in that list. Examples: airship's `.test-broker/remote.sh` (`pw_install`: Playwright's Chromium,
   apt only when its OS libraries are missing) and llm-wiki-plugins' (`need_bootstrap`). A pinned tool that the
   repo's own setup installs (llm-wiki-plugins' nono, through `just setup-ci`) needs no bootstrap change: the setup
@@ -73,26 +120,26 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   (`boat snapshot`, `boat new --from`): to change what a box has, change the repo's remote script, never an image. A
   repo's own saved image does not reach a pool box. Issue 5 tracks a future pool image; until it lands, the remote
   script is the only way.
-- Pools: `boat.pool` (default `"shared"`) names the group of boxes a repo shares with the other repos of that pool on
+- Pools: `remote.pool` (default `"shared"`) names the group of boxes a repo shares with the other repos of that pool on
   this dev box. Its Boat environment is `tbx-<hostId>-<pool>`: made on first use to inject nothing (no GitHub token,
   secrets, agent or Boat credentials), and checked before every run; a pool that injects anything is refused. Boxes
   are `tbx-<hostId>-<pool>-<size>-<rand6>`; a daemon touches only its own host's. `boat.hostId` (machine config)
-  defaults to the short hostname: set it by hand when two dev boxes share one. The old key `boat.environment` is read and
+  defaults to the short hostname: set it by hand when two dev boxes share one. The old key `remote.environment` is read and
   ignored: such a repo runs in the `shared` pool.
-- Extra repos: `boat.extraRepos: [{ "name", "repo", "ref" }]` names another repo the remote script needs (for example a pinned
+- Extra repos: `remote.extraRepos: [{ "name", "repo", "ref" }]` names another repo the remote script needs (for example a pinned
   helper service). `ref` is a commit sha, or `<file>#<dotted.key>`: a JSON file in the commit under test and the
   key holding the sha (`services/helper-service/package.json#helperSource.commit`). test-brokerd fetches that commit
   on this dev box (gh's login, through a credential helper), bundles its history once
   (`~/.local/state/test-broker/extra/`), and sends it only to a box that lacks it: `~/cib/extra/<name>.bundle`
   (`refs/cib/extra`), passed to the script as `CIB_EXTRA_<NAME>` (`CIB_EXTRA_HELPER_SERVICE`). Only a private repo is
   sent; its owner need not be in `boat.owners` (the approved repo's own config names it).
-- Env vars: a Boat run does not get the caller's environment (it may hold secrets). `boat.passEnv` lists the env var
+- Env vars: a Boat run does not get the caller's environment (it may hold secrets). `remote.passEnv` lists the env var
   names whose values the caller's run passes to the remote script, for example `["HUB_MODE"]` when the test config
   reads `HUB_MODE` to pick a mode. Only listed names that are set go (an empty value goes too; an unset one does not).
   The receipt names them: `env: HUB_MODE="sharded" unset: OTHER`. Do not list a secret: its value is in the receipt.
   Names the broker or the box sets (`CIB_*`, `TEST_BROKER_*`, `PATH`, `HOME`, `LD_*`, `GIT_*`, `BASH_*` and others)
   are refused. A run here (local) has the whole environment, as before.
-- Artifacts: `boat.artifacts` lists checkout-relative paths (e.g. `["e2e/test-results", "ci-broker-logs"]`). When a
+- Artifacts: `remote.artifacts` lists checkout-relative paths (e.g. `["e2e/test-results", "ci-broker-logs"]`). When a
   Boat shard fails or is killed (not cancelled), they are brought back to
   `~/.local/state/test-broker/runs/<run>.artifacts/<shard>/`, and the receipt prints that path. Over
   `boat.artifactsMaxMb` (200, compressed) they stay on the box.
@@ -192,8 +239,8 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   time it ran; with no history it is never waited for. One claim per box. When a holder leaves, the claim takes the
   units before the box can go back to the pool. A claim not served by its limit (the time left + max(15 s, 50%), at
   most `maxWaitSec`) gives up, and the shard is placed again with no wait. The start deadline of a shard that waited
-  counts from when it got its box. `maxWaitSec`: `.test-broker.json` `boat.maxWaitSec` (default 60), a suite's
-  `boat.maxWaitSec`, capped by the machine config `boat.maxWaitSec` (default 180); 0 turns it off. The stream shows
+  counts from when it got its box. `maxWaitSec`: `.test-broker.json` `remote.maxWaitSec` (default 60), a suite's
+  `remote.maxWaitSec`, capped by the machine config `boat.maxWaitSec` (default 180); 0 turns it off. The stream shows
   `waiting for box`; `status` shows each waiting shard; runs.db keeps `waitSecs` and `argsKey` per shard.
 - `ask` on Boat: per shard `shared` / `reused` (now), `wait` (about N s for that box), `resume` / `create` (about the
   start cost), or `none` (it would run here), with its usual time (p75); the pool (busy, idle, starting, stopped,
@@ -228,7 +275,7 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   fits both: e2e at `units: 2, memGb: 11` leaves its large box's other 4 CPUs to a shard of `memGb` 5 or less.
   The box size must hold both (11 GB needs a large box). RAM is not capped on the box: set `memGb` from a measured
   peak.
-- Infra exit codes: `.test-broker.json` `boat.infraExitCodes` (else the machine config's `boat.infraExitCodes`, a map
+- Infra exit codes: `.test-broker.json` `remote.infraExitCodes` (else the machine config's `boat.infraExitCodes`, a map
   of `owner/name` to codes) lists the remote script's exit codes that mean the box failed, not the code under test
   (for example 89 bootstrap, 90 no repo, 91 fetch, 92 checkout, 96 disk; not a code that a branch can cause, such as a failed install). Such an
   exit charges the box and does not clear its failures: after `infraFailLimit` (3) in a row it is quarantined and a
@@ -513,7 +560,7 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `hosts[].provider` | the bill the host is on, for the usage report (`providers.<id>` in the machine config). Default: its name. Several hosts on one bill share one provider. |
 | `hosts[].pin` | `false`: a shard is not pinned to its slot's CPUs (no `taskset`, no `CIB_CPUSET`) and may use every CPU of the host; units still count for placement. For shards that wait more than they compute. Default `true`. |
 
-A repo opts out with `.test-broker.json` `boat.ssh: false`; a suite with its own `boat.ssh: false`. Both then run on
+A repo opts out with `.test-broker.json` `remote.ssh: false`; a suite with its own `remote.ssh: false`. Both then run on
 Boat only. The daemon reads the config at start: restart it after a change (`systemctl --user restart test-brokerd`).
 
 ### What happens
@@ -529,7 +576,7 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
   slots apart (ports, scratch dirs, containers): the same rule as `boat.packing`. fsync stays on unless the host has
   `fsync: false` (Boat always turns it off: its disks flush slowly).
 - **Code.** The same path as Boat: the seed bundle (the base, or the part the host's clone lacks), the run's snapshot
-  bundle, and each extra repo's bundle (`boat.extraRepos`). A host needs **no GitHub login**, and test-broker never
+  bundle, and each extra repo's bundle (`remote.extraRepos`). A host needs **no GitHub login**, and test-broker never
   clones from GitHub there. A remote script that fetches from `origin` fails on a host as it fails on a Boat box.
 - **Start.** The daemon touches the hosts only after it owns its socket: a second test-brokerd started by mistake
   exits at `listen()` before it can kill the live daemon's shards or change its host rows. Then it brings the rows in
@@ -605,7 +652,7 @@ On the VPS, as root, once:
    `AllowUsers tb` (plus your admin user), and firewall port 22 to `tailscale0` (`ufw allow in on tailscale0 to any
    port 22`, `ufw deny 22`). Restart sshd.
 4. Install Node 24 system-wide (NodeSource apt, so it is on the PATH of `bash -lc`), pnpm (`corepack enable`, or
-   `npm i -g pnpm`), `git`, `curl` and `taskset` (util-linux). No GitHub token or login on the host (`boat.passEnv`
+   `npm i -g pnpm`), `git`, `curl` and `taskset` (util-linux). No GitHub token or login on the host (`remote.passEnv`
    refuses `GITHUB_TOKEN` and `GH_TOKEN`). Docker only if a suite needs it (then `usermod -aG docker tb`, and the
    remote script removes its containers). Or, with no root at run time, Homebrew owned by the run user (`brew install
    node pnpm just`): then put `eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv bash)"` at the **top** of the

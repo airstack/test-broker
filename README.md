@@ -78,7 +78,7 @@ rm -rf ~/.local/state/test-broker        # optional: run history and logs
    - `cpus`: what the suite wants. `minCpus`: the least it can run with. `memGb`: the RAM it needs.
    - `locks`: names that only one run may hold at a time (for example a fixed port).
 
-   A fuller example with Boat shards is in [examples/.test-broker.json](examples/.test-broker.json).
+   A fuller example with remote shards (`remote`) is in [examples/.test-broker.json](examples/.test-broker.json).
 2. Run tests through the broker. Put the real command after `--`:
    ```bash
    test-broker run unit -- npm test
@@ -98,6 +98,16 @@ rm -rf ~/.local/state/test-broker        # optional: run history and logs
 | the command's code | the command ran (here or on Boat) and ended with this code |
 | 75 | busy: nothing ran; the message says why |
 | 76 | steered off: a heavy run that the repo's policy advises against now (Boat budget). Set `TEST_BROKER_CONFIRM="<why>"` to run it anyway |
+
+A script or agent should not parse the output. Ask for a result file instead:
+
+```bash
+test-broker run --result-file /tmp/unit.json unit -- npm test
+```
+
+It is one JSON object (`test-broker-result/1`) with the `outcome` (`pass`, `fail`, `busy`, `refused`, …), the
+`exitCode` and the run's id. See [the result file](docs/test-broker.md#cli). `TEST_BROKER_RESULT_FILE=<path>` does
+the same. `--here` runs the suite on this machine only, never on remote boxes.
 
 If a Boat run cannot start (for example during a Boat outage), `run` asks again without Boat and runs the suite
 here. If the daemon is down, `run` runs the command directly, with a warning. If the daemon does not answer in 60 seconds,
@@ -142,7 +152,8 @@ Boat is off by default. To turn it on:
    ```json
    { "boat": { "owners": ["your-github-name"], "maxBoxes": 4 } }
    ```
-3. In the repo, add a `boat` block to `.test-broker.json` and a remote script that runs one shard on a box. See
+3. In the repo, add a `remote` block to `.test-broker.json` (at the top level, and in each suite that runs on
+   boxes) and a remote script that runs one shard on a box. `boat` is the old name of `remote`; it still works. See
    [examples/.test-broker.json](examples/.test-broker.json) and the remote script contract in
    [DEVELOPMENT.md](DEVELOPMENT.md#the-remote-script-contract).
 4. Run `scripts/install.sh` again (it puts `boat` and `gh` on the service's `PATH`), then try
