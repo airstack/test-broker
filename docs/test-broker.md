@@ -162,11 +162,14 @@ none.
      looks every minute), its row goes. Listed again before that, with the same `host` and `user`: the removal is
      cancelled.
    - **`host` or `user` changed**: as removed plus added under the same name. The old connection serves the running
-     shards; the new host is connected, cleaned and used only once the old one is free.
+     shards; the new host is connected, cleaned and used only once the old one is free. Its speed starts again: the
+     old machine's steal, timeouts, scores and probes do not count (`scoreFrom` in `box-flags.json`).
    - **other fields** (`cpus`, `memGb`, `slots`, `fsync`, `pin`, `provider`): the next placement uses them. A host
      that shrank below the units in use takes no new shard until its use fits.
    - `ssh.mode` `off` → `on` or `trial`: every listed host is added; → `off`: every host is removed.
-   - The cleanup that kills what is left in a host's slots never runs on a host with a shard of ours.
+   - The cleanup that kills what is left in a host's slots never runs on a host with a shard of ours, nor while
+     another row on the same machine and login (`host` and `user`) is busy or removing: a host renamed by a reload is
+     cleaned under its new name only once the old row is free.
 5. The log has one line per change and a summary: `reload: ssh host devops3 added (devops3, 8 CPUs, 14 GB, 2
    slot(s))`, `reload: boat.maxBoxes 12 → 16`, `reload: done (2 change(s); restart needed for: boat.packing)`.
 
@@ -639,7 +642,7 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and out again is not rechecked any more: `test-broker box reset <host>` (or `--all`) only. 0: no limit. |
 | `sshBin`, `scpBin` | the `ssh` and `scp` commands (default `ssh`, `scp`). |
 | `hosts[].name` | 1-31 lowercase letters, digits or `-`. The host's box is `ssh-<name>`. |
-| `hosts[].host` | an ssh alias (`~/.ssh/config`) or a host name, such as a Tailscale name. |
+| `hosts[].host` | an ssh alias (`~/.ssh/config`) or a host name, such as a Tailscale name. One machine and login (`host` and `user`) may be listed once only. |
 | `hosts[].user` | the login. Default: the alias's, else the local user. |
 | `hosts[].cpus`, `hosts[].memGb` | what shards may use there. Units are 2 CPUs each, as on Boat (8 CPUs = 4 units). Leave some RAM for the system (16 GB host: `memGb` 14). |
 | `hosts[].slots` | the most shards at once. Default: as many as fit with `boat.packing` on, else 1. |

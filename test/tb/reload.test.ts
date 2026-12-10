@@ -171,6 +171,7 @@ if [ -n "$CIB_BUNDLE" ]; then git -C "$c" fetch -q "$CIB_BUNDLE" "+refs/cib/snap
 echo "running $2 \${3:-}"
 case "$2" in
   hold) while [ ! -e "$HOME/release-$3" ]; do sleep 0.05; done ;;
+  holdexit) while [ ! -e "$HOME/release-$3" ]; do sleep 0.05; done; exit "$4" ;;
 esac
 exit 0
 `
@@ -216,10 +217,10 @@ async function setup(o: { hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'
     })()
     return { id: a.run, out, done }
   }
-  /** a run whose shard holds its host until release(name) */
-  const hold = async (name: string) => {
-    const r = await start([{ name: 'a', units: 1, args: ['hold', name] }])
-    await until(() => r.out().includes(`running hold ${name}`), `shard ${name} to run`, 60_000)
+  /** a run whose shard holds its host until release(name), then exits `code` */
+  const hold = async (name: string, code?: number) => {
+    const r = await start([{ name: 'a', units: 1, args: code == null ? ['hold', name] : ['holdexit', name, String(code)] }])
+    await until(() => r.out().includes(`running hold${code == null ? '' : 'exit'} ${name}`), `shard ${name} to run`, 60_000)
     return r
   }
   const release = (host: string, name: string) => writeFileSync(join(ssh.home(host), `release-${name}`), '')
@@ -480,4 +481,73 @@ test('boxView: removing is out by you, after a pause and before quarantined and 
   // no removing in the context (an older server's box, the client's view): as before
   const { removing: _r, ...old } = ctx({})
   assert.equal(usable({ ...row, state: 'idle' }, old), true)
+})
+
+test('a run that started uses its own infraExitCodes: a code the reload made an infra code still fails the run, the host not charged', async () => {
+  const t = await setup()
+  const r = await t.hold('a', 93)
+  await t.reloadWith((c) => (c.boat.infraExitCodes = { 'me/app': [93] }))
+  t.release('h1', 'a')
+  const d = await r.done
+  assert.notEqual(d.code, 0)
+  assert.match(d.receipt, /FAIL a .*ssh:h1 slot 0 .*exit 93/)
+  assert.doesNotMatch(d.receipt, /box fault|ran again/)
+  assert.equal(t.runs.pool.d.db.box('ssh-h1')!.infraFails, 0, 'not an infra code for this run: the host is not charged')
+  assert.deepEqual((t.runs as unknown as { d: { cfg: MachineConfig } }).d.cfg.boat.infraExitCodes, { 'me/app': [93] })
+})
+
+test('a host renamed by a reload (the same host and user): no slot cleanup on the machine while the old row\'s shard runs; the new row is cleaned once the old one is free', async () => {
+  const t = await setup()
+  const r = await t.hold('a')
+  const k0 = t.killAlls('h1')
+  const res = await t.reloadWith((c) => (c.ssh.hosts = [{ name: 'h2', host: 'h1', cpus: 4, memGb: 8 }]))
+  assert.deepEqual(res.changes, ['ssh host h2 added (h1, 4 CPUs, 8 GB, 1 slot(s))', 'ssh host h1 removed (it goes once no shard of ours is on it)'])
+  // (not runs.idle(): it waits for the held run too)
+  await t.runs.sshCleanup()
+  await t.runs.sshDownCheck()
+  assert.equal(t.killAlls('h1'), k0, 'no kill-all on the shared machine while the old row has a shard there')
+  // the new row takes no shard before its cleanup
+  const b = await t.start()
+  assert.match((await b.done).out, /on=boat/)
+  t.release('h1', 'a')
+  const d = await r.done
+  assert.equal(d.code, 0, d.out + d.receipt)
+  await t.runs.idle()
+  assert.deepEqual(t.runs.sshFinish(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(t.killAlls('h1'), k0 + 1, 'cleaned once the old row is gone')
+  const c = await t.start()
+  const out = await c.done
+  assert.match(out.out, /on=h1 /)
+  assert.match(out.receipt, /ssh:h2 slot 0/)
+})
+
+test('machine config: one machine and login listed twice is an error naming both; another user on it is not', async () => {
+  const { parseMachineConfig } = await import('../../src/tb/machine-config.ts')
+  const h = (name: string, host: string, user?: string) => ({ name, host, cpus: 4, memGb: 8, ...(user ? { user } : {}) })
+  assert.throws(() => parseMachineConfig({ ssh: { mode: 'on', hosts: [h('a', 'x'), h('b', 'x')] } }), (e: Error) => e instanceof MachineConfigError && /hosts\[1\]: b and a are the same host and user \(x\)/.test(e.message))
+  assert.throws(() => parseMachineConfig({ ssh: { mode: 'on', hosts: [h('a', 'x', 'tb'), h('b', 'x', 'tb')] } }), /b and a are the same host and user \(tb@x\)/)
+  assert.equal(parseMachineConfig({ ssh: { mode: 'on', hosts: [h('a', 'x', 'tb'), h('b', 'x')] } }).ssh.hosts.length, 2)
+})
+
+test('a host replaced by another machine starts with no speed of the old one: steal, timeouts, scores and probes cleared; runs.db samples before the swap do not count', async () => {
+  const t = await setup()
+  const sc = t.mc.boat.speed
+  const now = Date.now()
+  t.runs.steal.record('ssh-h1', { pct: 90, ticks: 10_000, t: now, src: 'probe' }, sc)
+  for (const root of ['/a', '/b', '/c']) t.runs.timeouts.record('ssh-h1', root, now, sc)
+  const ins = t.runs as unknown as { scores: Map<string, unknown>; probeScores: Map<string, unknown>; sinceScoreFrom: (r: unknown[]) => { shards: { box: string }[] }[] }
+  ins.scores.set('ssh-h1', { score: 3, samples: 9, last: now })
+  ins.probeScores.set('ssh-h1', { score: 3, probes: 3, last: now })
+  assert.ok(t.runs.steal.latest('ssh-h1', now, sc))
+  await t.reloadWith((c) => (c.ssh.hosts[0].host = 'h1b'))
+  await t.runs.idle()
+  assert.ok(t.runs.flags.scoreFrom('ssh-h1')! >= now)
+  assert.equal(t.runs.steal.latest('ssh-h1', now, sc), null)
+  assert.equal(t.runs.timeouts.count('ssh-h1', now, sc).n, 0)
+  assert.equal(ins.scores.has('ssh-h1'), false)
+  assert.equal(ins.probeScores.has('ssh-h1'), false)
+  // runs.db: a shard on ssh-h1 from before the swap is dropped; other boxes' shards are kept
+  const old = [{ startedAt: now - 60_000, shards: [{ box: 'ssh-h1' }, { box: 'tbx-h1-shared-default-aaaaaa' }] }, { startedAt: Date.now() + 1, shards: [{ box: 'ssh-h1' }] }]
+  assert.deepEqual(ins.sinceScoreFrom(old).map((r) => r.shards.map((s) => s.box)), [['tbx-h1-shared-default-aaaaaa'], ['ssh-h1']])
 })

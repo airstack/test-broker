@@ -397,6 +397,9 @@ function parseSsh(v: unknown, where: string): SshConfig {
     } else if (k === 'hosts') {
       if (!Array.isArray(x) || x.length > 32) throw new MachineConfigError(`${where}.hosts: must be a list of at most 32 hosts`)
       const names = new Set<string>()
+      /** user@host → the host's name: one machine and login listed twice would let one host's slot cleanup kill the
+       *  other's shards */
+      const logins = new Map<string, string>()
       c.hosts = x.map((h, i) => {
         const w = `${where}.hosts[${i}]`
         if (!h || typeof h !== 'object' || Array.isArray(h)) throw new MachineConfigError(`${w}: must be an object with name, host, cpus, memGb`)
@@ -412,6 +415,10 @@ function parseSsh(v: unknown, where: string): SshConfig {
         const memGb = num(o.memGb, `${w}.memGb`, 1, 4096)
         const out: SshHostConfig = { name: o.name, host: o.host, cpus, memGb }
         if (o.user !== undefined) out.user = o.user as string
+        const login = `${out.user ? `${out.user}@` : ''}${out.host}`
+        const twin = logins.get(login)
+        if (twin) throw new MachineConfigError(`${w}: ${o.name} and ${twin} are the same host and user (${login}): list a machine once`)
+        logins.set(login, o.name)
         if (o.provider !== undefined) {
           if (typeof o.provider !== 'string' || !SSH_NAME_RE.test(o.provider) || o.provider === 'boat') throw new MachineConfigError(`${w}.provider: must be 1-31 lowercase letters, digits or -, not boat`)
           out.provider = o.provider

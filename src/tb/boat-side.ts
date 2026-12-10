@@ -13,7 +13,7 @@ import type { BoxRow } from '../core/boxes-db.ts'
 import { allSlotsInstallResetCommand, artifactsCommand, killCommand, remoteCommand, seedProbeCommand, slotInstallResetCommand, type SlotShare } from '../core/boat-commands.ts'
 import { repoDir } from '../core/mirror.ts'
 import { summarize, type ShardResult } from '../core/summary.ts'
-import type { RunsDb, UsageShard } from './runs-db.ts'
+import type { RunsDb, UsageRun, UsageShard } from './runs-db.ts'
 import { parseResources, shardPlanHours } from './usage.ts'
 import { gitInfo } from './broker.ts'
 import { WRAP_SCRIPT_PATH } from './paths.ts'
@@ -2479,6 +2479,7 @@ export class BoatRuns implements BoatSide, Runs {
    * Score every box from runs.db, start or stop each box's slow clock, and (speed.mode retire) drain a box slow for
    * retireAfterMin, at most maxRetirePerDay a day. Then delete the drained boxes that are free.
    */
+
   refreshSpeed() {
     const c = this.d.cfg.boat.speed
     const now = this.d.now()
@@ -3032,6 +3033,23 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   /**
+   * Another host row on the same machine and login (by `host` and `user`, not the name: a host renamed by a reload is
+   * the old row removing and a new row added) that is on its way out or has anything of ours on it. A slot cleanup
+   * (kill-all) on this row would kill that row's shards: none runs while this is true.
+   */
+  private sshTwinBusy(box: string): boolean {
+    const h = this.ssh.host(box)
+    if (!h) return false
+    const me = login(h)
+    for (const b of this.pool.boxes()) {
+      if (b.name === box || !isSshRow(b)) continue
+      const o = this.ssh.host(b.name)
+      if (o && login(o) === me && (this.sshBusy(b.name) || this.ssh.removingWhy(b.name))) return true
+    }
+    return false
+  }
+
+  /**
    * The hosts on their way out (a reload, ssh-hosts.ts) that are free now: one removed loses its row, its connection,
    * its down and recheck state; one whose host or user changed gets a new row under its name and its new connection,
    * cleaned (sshCleanup) before its first shard. A host with anything of ours on it waits: the sweep calls this every
@@ -3053,14 +3071,27 @@ export class BoatRuns implements BoatSide, Runs {
       // a new host under the name starts with no drain or slow mark of the old one
       this.flags.undrain(box)
       this.flags.setSlow(box, null)
+      // nor its speed: steal, timeouts, scores, probes and the box's own faults are the old machine's
+      this.steal.forget(box)
+      this.timeouts.forget(box)
+      this.scores.delete(box)
+      this.probeScores.delete(box)
+      this.diskSlowBoxes.delete(box)
+      this.hangs.delete(box)
+      this.notReadyUntil.delete(box)
+      this.notReadySeen.delete(box)
+      for (const m of [this.installFaults, this.lost]) for (const k of [...m.keys()]) if (k.startsWith(`${box}#`)) m.delete(k)
       if (how === 'replaced') {
         replaced = true
+        // runs.db keeps the old machine's shards and probes under this name: the speed counts only newer ones
+        this.flags.setScoreFrom(box, this.d.now())
         this.d.log(`box ${box}: ssh host ${old ? login(old) : name} is free: replaced by the new one (cleaned before its first shard)`)
         this.ssh.addRow(this.pool, name, this.d.now())
       } else this.d.log(`box ${box}: removed (no shard of ours on it; taken out of the config by a reload)`)
       done.push(box)
     }
-    if (replaced) this.track(this.sshCleanup())
+    // a host replaced, or one waiting for its twin (a renamed host) to be free: cleaned now
+    if (replaced || done.length) this.track(this.sshCleanup())
     return done
   }
 
@@ -3069,8 +3100,9 @@ export class BoatRuns implements BoatSide, Runs {
    *  tries it again. */
   async sshCleanup() {
     await Promise.all(
-      // never on a host with a shard of ours, nor one on its way out (it goes)
-      this.pool.boxes().filter((b) => isSshRow(b) && b.boatId && !this.sshClean.has(b.name) && !this.sshCleaning.has(b.name) && !this.occ.has(b.name) && !this.ssh.removingWhy(b.name)).map(async (b) => {
+      // never on a host with a shard of ours, nor one on its way out (it goes), nor a machine another row still uses
+      // (a host renamed by a reload: the old row's shards run there)
+      this.pool.boxes().filter((b) => isSshRow(b) && b.boatId && !this.sshClean.has(b.name) && !this.sshCleaning.has(b.name) && !this.occ.has(b.name) && !this.ssh.removingWhy(b.name) && !this.sshTwinBusy(b.name)).map(async (b) => {
         this.sshCleaning.add(b.name)
         try {
           const r = await this.d.boat.exec(b.boatId!, sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
@@ -3123,7 +3155,7 @@ export class BoatRuns implements BoatSide, Runs {
         }
         this.sshDownChecking.add(name)
         try {
-          const r = await this.d.boat.exec(b.boatId, this.occ.has(name) ? 'true' : sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
+          const r = await this.d.boat.exec(b.boatId, this.occ.has(name) || this.sshTwinBusy(name) ? 'true' : sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
           if (r.code !== 0 || this.sshDown.get(name) !== d) return
           this.sshDown.delete(name)
           this.d.log(`box ${name}: ssh host answers again after ${Math.round((this.d.now() - d.since) / 60_000)} min; it takes shards again`)
@@ -3154,7 +3186,7 @@ export class BoatRuns implements BoatSide, Runs {
 
   /** an ssh host's recheck schedule (made on first sight), or null (nothing to recheck, rechecks off) */
   private recheckPlan(b: BoxRow): RecheckPlan | null {
-    const c = this.d.cfg.ssh
+    const c = this.ssh.cfg
     const k = c.recheckFirstMin > 0 ? this.recheckKey(b) : null
     if (!k) return null
     let r = this.sshRecheck.get(b.name)
@@ -3176,7 +3208,7 @@ export class BoatRuns implements BoatSide, Runs {
    * is not rechecked again until `test-broker box reset`.
    */
   sshRecheckDue(): string[] {
-    const c = this.d.cfg.ssh
+    const c = this.ssh.cfg
     const now = this.d.now()
     const out: string[] = []
     for (const b of this.pool.boxes()) {
@@ -3234,6 +3266,7 @@ export class BoatRuns implements BoatSide, Runs {
       if (!b || !k || k.key !== r.key) return
       if (!why && k.drain?.by === 'retire') why = this.recheckSlow(name, p)
       if (!why && this.occ.has(name)) why = 'a shard of ours is on the host'
+      if (!why && this.sshTwinBusy(name)) why = 'another host row on the same machine and login is in use or on its way out'
       if (!why && b.boatId) {
         const x = await this.d.boat.exec(b.boatId, sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
         if (x.code !== 0) why = `the slot cleanup failed (${x.code == null ? 'no exit status' : `exit ${x.code}`})`
@@ -3267,7 +3300,7 @@ export class BoatRuns implements BoatSide, Runs {
         }
         return
       }
-      r.stepMin = Math.min(r.stepMin * 2, this.d.cfg.ssh.recheckMaxMin)
+      r.stepMin = Math.min(r.stepMin * 2, this.ssh.cfg.recheckMaxMin)
       r.at = now + r.stepMin * 60_000
       const still = [k.q != null ? 'quarantined' : '', k.drain ? `drained (${k.drain.by})` : ''].filter(Boolean).join(' and ')
       this.d.log(`box ${name}: still ${still}: the recheck failed (${(why ?? 'paused, drained or in use').slice(0, 300)}); next one in ${r.stepMin} min`)
