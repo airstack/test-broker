@@ -32,6 +32,14 @@ export interface Runs {
   resetBox?(box: string): object | { error: string }
   boxDetail?(box: string): object | { error: string }
 }
+/** what the server says about itself and does to itself (main.ts): `hello` and `reload` (new ops, spec §7.3) */
+export interface ServerCtl {
+  /** the server's facts for `server status` (no `t`) */
+  hello(): Record<string, unknown>
+  /** read the machine config again and apply it (reload.ts) */
+  reload(): Promise<{ ok: boolean; changes: string[]; restartNeeded: string[]; errors: string[] }>
+}
+
 export type RunEvent = { t: 'log'; shard: string; data: string } | { t: 'state'; shard?: string; state: string; message?: string } | { t: 'done'; code: number; receipt: string; notStarted?: boolean }
 
 export type Req =
@@ -51,6 +59,8 @@ export type Req =
   | { op: 'resume'; box: string }
   | { op: 'resetBox'; box: string }
   | { op: 'box'; box: string }
+  | { op: 'hello' }
+  | { op: 'reload' }
 
 const MAX_LINE = 1 << 20
 
@@ -61,12 +71,14 @@ export class BrokerServer {
   private broker: Broker
   private runs: Runs | null
   private log: (m: string) => void
+  private ctl: ServerCtl | null
   /** when this server started (status: its uptime) */
   readonly startedAt = Date.now()
-  constructor(broker: Broker, runs: Runs | null, log: (m: string) => void = (m) => console.error(m)) {
+  constructor(broker: Broker, runs: Runs | null, log: (m: string) => void = (m) => console.error(m), ctl: ServerCtl | null = null) {
     this.broker = broker
     this.runs = runs
     this.log = log
+    this.ctl = ctl
   }
 
   /** Listen at `path` (0600). A socket file nobody answers on is removed first; one that answers means another daemon. */
@@ -220,6 +232,12 @@ export class BrokerServer {
           x = rs.pauseBox!(r.box, until, typeof r.reason === 'string' ? r.reason : null)
         } else x = one!.call(rs, r.box)
         return send('error' in x ? { t: 'error', error: x.error } : { t: r.op, ...x })
+      }
+      case 'hello':
+        return send({ t: 'hello', version: brokerVersion(), pid: process.pid, startedAt: this.startedAt, ...(this.ctl?.hello() ?? {}) })
+      case 'reload': {
+        if (!this.ctl) return send({ t: 'error', error: 'reload is not set up on this server' })
+        return send({ t: 'reload', ...(await this.ctl.reload()) })
       }
       default:
         return send({ t: 'error', error: `unknown op ${(r as { op?: unknown }).op}` })

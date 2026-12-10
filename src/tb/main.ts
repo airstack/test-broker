@@ -1,13 +1,18 @@
-// test-brokerd: the machine config, the broker, the socket. Runs as the dev user (a user systemd unit).
-import { mkdirSync } from 'node:fs'
-import { Broker } from './broker.ts'
-import { loadMachineConfig, socketPath, stateDir } from './machine-config.ts'
-import { BrokerServer, serverLog, setServerLogFile } from './server.ts'
-import { startBoat } from './boat-side.ts'
+// test-brokerd: the machine config, the broker, the socket. Runs as the dev user (a user systemd unit, through
+// bin/test-brokerd), or in the foreground with `test-broker server run` (the same code, in that process).
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Broker } from './broker.ts'
+import { configDir, loadMachineConfig, socketPath, stateDir } from './machine-config.ts'
+import { BrokerServer, serverLog, setServerLogFile, type ServerCtl } from './server.ts'
+import { startBoat } from './boat-side.ts'
+import { reload } from './reload.ts'
 import { RunsDb } from './runs-db.ts'
 
-async function main() {
+/** Start the server: listen on the socket, then run until SIGTERM or SIGINT (which exit the process). SIGHUP reloads
+ *  the machine config (spec §7.2). Resolves once it listens. */
+export async function runServer(): Promise<void> {
   const cfg = loadMachineConfig()
   const dir = stateDir()
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -22,8 +27,22 @@ async function main() {
   const broker = new Broker({ cfg, stateDir: dir, log: serverLog, usage })
   const boat = await startBoat(cfg, dir, serverLog, usage)
   broker.setBoat(boat?.side ?? null)
-  const server = new BrokerServer(broker, boat?.runs ?? null, serverLog)
   const sock = socketPath()
+  const configPath = join(configDir(), 'config.json')
+  const doReload = (via?: string) => reload({ broker, boat: boat?.boatRuns ?? null, load: loadMachineConfig, log: serverLog, ...(via ? { via } : {}) })
+  const ctl: ServerCtl = {
+    hello: () => {
+      const c = broker.cfg
+      const sshListed = c.ssh.mode !== 'off' && c.ssh.hosts.length > 0
+      return {
+        socket: sock, configPath, stateDir: dir, boat: boat ? 'on' : 'off',
+        // the ssh hosts run inside the Boat side (#72): listed with the Boat side off, they wait for it
+        ssh: boat ? (boat.boatRuns.ssh.on ? 'on' : 'off') : sshListed ? 'needs-boat' : 'off',
+      }
+    },
+    reload: () => doReload(),
+  }
+  const server = new BrokerServer(broker, boat?.runs ?? null, serverLog, ctl)
   await server.listen(sock)
   // runs left open by the last daemon (a restart cut them): closed, so steering does not count them. Only once
   // the socket is ours: a second daemon started by mistake exits at listen() before it touches the live daemon's runs
@@ -45,9 +64,24 @@ async function main() {
   }
   process.on('SIGTERM', () => void stop('SIGTERM'))
   process.on('SIGINT', () => void stop('SIGINT'))
+  // new in Release A (an older server dies on SIGHUP, so the CLI never sends it): the same as `server reload`
+  process.on('SIGHUP', () => {
+    serverLog('SIGHUP: reloading the machine config')
+    void doReload('SIGHUP').catch((e) => serverLog(`reload (SIGHUP): ${(e as Error).message}`))
+  })
 }
 
-main().catch((e) => {
-  serverLog(`test-brokerd: ${(e as Error).stack ?? e}`)
-  process.exit(1)
-})
+/** this file is the program (bin/test-brokerd runs it), not a module `server run` imports */
+function isMain(): boolean {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
+  }
+}
+
+if (isMain())
+  runServer().catch((e) => {
+    serverLog(`test-brokerd: ${(e as Error).stack ?? e}`)
+    process.exit(1)
+  })
