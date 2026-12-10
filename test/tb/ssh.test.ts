@@ -745,6 +745,28 @@ test('box reset <box>: its quarantine and fail counts; an ssh host\'s down mark 
   assert.match(JSON.stringify(t.runs.resetBox('zz')), /no box zz/)
 })
 
+test('box reset <box> --drain (resetDrain, #78): an ssh host\'s automatic drain goes with its quarantine and down mark; its recheck plan goes; a pause stays', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  quarantine(t)
+  t.runs.sshMarkDown('ssh-h1', 'no route')
+  t.runs.flags.setDrain('ssh-h1', { at: clk.t, by: 'hang', reason: 'hung twice' })
+  t.runs.pauseBox('h1', null, 'mine')
+  clk.t += MIN
+  assert.ok(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.view.out.some((o) => o.kind === 'retired'))
+  const r = t.runs.resetDrain('h1')
+  assert.deepEqual(r, { box: 'ssh-h1', cleared: ['quarantine', 'fail counts', 'down mark', 'hang drain'], drain: { at: clk.t - MIN, by: 'hang', reason: 'hung twice' } })
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  assert.equal(t.runs.flags.drain('ssh-h1'), null)
+  assert.equal(t.runs.flags.scoreFrom('ssh-h1'), clk.t)
+  assert.ok(t.runs.flags.pause('ssh-h1'), 'a pause stays: box resume ends it')
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.view.out.map((o) => o.kind), ['paused'])
+  t.runs.resumeBox('h1')
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.view.shown, 'idle')
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.recheck, null, 'nothing left to recheck')
+  assert.match(t.logs.join('\n'), /box ssh-h1: reset by the operator \(quarantine, fail counts, down mark, hang drain cleared\) \(the drain was: hung twice\)/)
+})
+
 test('box show: the view, the row, speed, fails, the pause, the recheck plan and the last 20 events newest first', async () => {
   const clk = { t: Date.now() }
   const usage = new RunsDb(':memory:')

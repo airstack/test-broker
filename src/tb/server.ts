@@ -30,6 +30,8 @@ export interface Runs {
   pauseBox?(box: string, until: number | null, reason: string | null): object | { error: string }
   resumeBox?(box: string): object | { error: string }
   resetBox?(box: string): object | { error: string }
+  /** #78: `box reset <box> --drain`: resetBox, and the box's automatic drain (retire, hang, install) */
+  resetDrain?(box: string): object | { error: string }
   boxDetail?(box: string): object | { error: string }
 }
 /** what the server says about itself and does to itself (main.ts): `hello` and `reload` (new ops, spec §7.3) */
@@ -58,6 +60,8 @@ export type Req =
   | { op: 'pause'; box: string; untilMs?: number | null; reason?: string }
   | { op: 'resume'; box: string }
   | { op: 'resetBox'; box: string }
+  // #78: a new op, not a field on resetBox (an older server would ignore the field and leave the drain)
+  | { op: 'resetDrain'; box: string }
   | { op: 'box'; box: string }
   | { op: 'hello' }
   | { op: 'reload' }
@@ -220,9 +224,10 @@ export class BrokerServer {
       case 'pause':
       case 'resume':
       case 'resetBox':
+      case 'resetDrain':
       case 'box': {
         const rs = this.runs
-        const one = r.op === 'resume' ? rs?.resumeBox : r.op === 'resetBox' ? rs?.resetBox : r.op === 'box' ? rs?.boxDetail : undefined
+        const one = r.op === 'resume' ? rs?.resumeBox : r.op === 'resetBox' ? rs?.resetBox : r.op === 'resetDrain' ? rs?.resetDrain : r.op === 'box' ? rs?.boxDetail : undefined
         if (!rs || (r.op === 'pause' ? !rs.pauseBox : !one)) return send({ t: 'error', error: 'Boat is not set up on this machine' })
         if (typeof r.box !== 'string' || !r.box) return send({ t: 'error', error: `${r.op} needs a box` })
         let x: object | { error: string }

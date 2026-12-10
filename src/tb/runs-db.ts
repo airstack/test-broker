@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS box_events (
   reason TEXT
 );
 CREATE INDEX IF NOT EXISTS box_events_t ON box_events (t);
+-- one box's events (box show's boxHistory, #78), and each box's last one (boxEventsSince). An index only: an older
+-- reader sees the same tables, so user_version stays
+CREATE INDEX IF NOT EXISTS box_events_box ON box_events (box, t);
 CREATE TABLE IF NOT EXISTS box_probes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   t INTEGER NOT NULL,
@@ -67,6 +70,7 @@ CREATE TABLE IF NOT EXISTS box_probes (
   faults TEXT
 );
 CREATE INDEX IF NOT EXISTS box_probes_t ON box_probes (t);
+CREATE INDEX IF NOT EXISTS box_probes_box ON box_probes (box, t);
 CREATE TABLE IF NOT EXISTS plan (
   t INTEGER PRIMARY KEY,
   hours_left REAL NOT NULL,

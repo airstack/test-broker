@@ -2561,7 +2561,7 @@ export class BoatRuns implements BoatSide, Runs {
     if (hit) return hit
     const m = all.filter((b) => b.name.endsWith(`-${q}`))
     if (m.length === 1) return m[0]
-    return { error: m.length ? `${q} matches ${m.length} boxes: ${m.map((b) => b.name).join(', ')}` : `no box ${q} in the pool (test-broker boxes lists them)` }
+    return { error: m.length ? `${q} matches ${m.length} boxes: ${m.map((b) => b.name).join(', ')}` : `no box ${q} in the pool (test-broker box list lists them)` }
   }
 
   /** the operator drains a box: no new shards; it is deleted once free (now, when it is free already). An ssh host is
@@ -2645,6 +2645,41 @@ export class BoatRuns implements BoatSide, Runs {
   resetBox(q: string): { box: string; cleared: string[] } | { error: string } {
     const b = this.findBox(q)
     if ('error' in b) return b
+    const cleared = this.resetOne(b)
+    if (cleared.length) this.d.log(`box ${b.name}: reset by the operator (${cleared.join(', ')} cleared)`)
+    return { box: b.name, cleared }
+  }
+
+  /**
+   * `box reset <box> --drain` (the op `resetDrain`, #78): what `box reset <box>` clears, and the box's automatic drain
+   * (retire, hang, install), as a recheck that passes ends it (§6.4): the slow mark goes, and its speed counts only
+   * shards and probes from now on (old samples would retire it again at once). A Boat box is then kept, not deleted.
+   * An operator drain (the old `box drain`) shows as a pause and stays: `box resume` ends it. drain: the automatic
+   * drain it removed, or null.
+   */
+  resetDrain(q: string): { box: string; cleared: string[]; drain: Drain | null } | { error: string } {
+    const b = this.findBox(q)
+    if ('error' in b) return b
+    const cleared = this.resetOne(b)
+    const d = this.flags.drain(b.name)
+    const drain = d && d.by !== 'operator' ? d : null
+    if (drain) {
+      const now = this.d.now()
+      this.flags.undrain(b.name)
+      this.flags.setScoreFrom(b.name, now)
+      this.timeouts.forget(b.name)
+      this.steal.forget(b.name)
+      this.diskSlowBoxes.delete(b.name)
+      this.sshRecheck.delete(b.name)
+      cleared.push(`${drain.by} drain`)
+    }
+    if (cleared.length) this.d.log(`box ${b.name}: reset by the operator (${cleared.join(', ')} cleared)${drain ? ` (the drain was: ${drain.reason})` : ''}`)
+    if (drain) this.refreshSpeed()
+    return { box: b.name, cleared, drain }
+  }
+
+  /** what `box reset <box>` clears on one box; returns what it cleared */
+  private resetOne(b: BoxRow): string[] {
     const cleared = this.pool.resetBox(b.name)
     if (isSshRow(b)) {
       if (this.sshDown.delete(b.name)) cleared.push('down mark')
@@ -2654,8 +2689,7 @@ export class BoatRuns implements BoatSide, Runs {
       this.sshReturns.delete(b.name)
       if (r?.stopped) this.sshRecheck.delete(b.name)
     }
-    if (cleared.length) this.d.log(`box ${b.name}: reset by the operator (${cleared.join(', ')} cleared)`)
-    return { box: b.name, cleared }
+    return cleared
   }
 
   /** `box show`: one box in detail, with its last 20 events from runs.db (state changes and probes, newest first) */
@@ -3068,8 +3102,12 @@ export class BoatRuns implements BoatSide, Runs {
       if (row) dropRow(this.pool, row)
       for (const m of [this.sshDown, this.sshDownTimes, this.sshRecheck, this.sshReturns, this.probedAt, this.startedAt]) m.delete(box)
       this.sshClean.delete(box)
-      // a new host under the name starts with no drain or slow mark of the old one
-      this.flags.undrain(box)
+      // the old machine's marks go: an automatic drain (retire, hang, install) and the slow mark. The operator's marks
+      // (a pause, an operator drain of the old `box drain`) are about the name: a replaced host keeps them (`box
+      // resume` ends both), a removed one loses them (#78)
+      const d = this.flags.drain(box)
+      if (how !== 'replaced' || (d && d.by !== 'operator')) this.flags.undrain(box)
+      if (how !== 'replaced') this.flags.unpause(box)
       this.flags.setSlow(box, null)
       // nor its speed: steal, timeouts, scores, probes and the box's own faults are the old machine's
       this.steal.forget(box)
@@ -3085,7 +3123,8 @@ export class BoatRuns implements BoatSide, Runs {
         replaced = true
         // runs.db keeps the old machine's shards and probes under this name: the speed counts only newer ones
         this.flags.setScoreFrom(box, this.d.now())
-        this.d.log(`box ${box}: ssh host ${old ? login(old) : name} is free: replaced by the new one (cleaned before its first shard)`)
+        const kept = this.flags.pause(box) || this.flags.drain(box)?.by === 'operator'
+        this.d.log(`box ${box}: ssh host ${old ? login(old) : name} is free: replaced by the new one (cleaned before its first shard)${kept ? '; still paused: test-broker box resume puts it in rotation' : ''}`)
         this.ssh.addRow(this.pool, name, this.d.now())
       } else this.d.log(`box ${box}: removed (no shard of ours on it; taken out of the config by a reload)`)
       done.push(box)

@@ -1639,6 +1639,38 @@ test('drain: undrain before the box is free keeps it; boxesView shows the drain'
   assert.equal(t.runs.pool.boxes().length, 1)
 })
 
+test('box reset <box> --drain (resetDrain, #78): a busy Boat box\'s automatic drain goes (kept once free, its speed counted afresh); an operator drain stays; undrain keeps its old behavior', async () => {
+  const t = speedSetup()
+  largeBox(t, 'stopped')
+  largeBox(t, 'stopped')
+  await t.runs.pool.reconcile()
+  const [b, c] = t.runs.pool.boxes().map((x) => x.name)
+  t.runs.pool.setState(b, 'busy')
+  t.runs.flags.setDrain(b, { at: 1, by: 'retire', reason: 'slow for 120 min' })
+  t.runs.flags.setSlow(b, 1)
+  const r = t.runs.resetDrain(b.slice(-6))
+  assert.deepEqual(r, { box: b, cleared: ['retire drain'], drain: { at: 1, by: 'retire', reason: 'slow for 120 min' } })
+  assert.equal(t.runs.flags.drain(b), null)
+  assert.equal(t.runs.flags.slowSince(b), null)
+  assert.ok(t.runs.flags.scoreFrom(b) != null, 'its speed counts only what it does from now on')
+  assert.match(t.logs.join('\n'), new RegExp(`box ${b}: reset by the operator \\(retire drain cleared\\) \\(the drain was: slow for 120 min\\)`))
+  t.runs.pool.setState(b, 'idle')
+  t.runs.dropDrained()
+  assert.ok(t.runs.pool.boxes().some((x) => x.name === b), 'kept, not deleted')
+  // nothing to clear: empty, drain null; resetBox leaves an automatic drain
+  assert.deepEqual(t.runs.resetDrain(b), { box: b, cleared: [], drain: null })
+  t.runs.pool.setState(c, 'busy')
+  t.runs.flags.setDrain(c, { at: 2, by: 'install', reason: 'install failed', repo: 'me/app' })
+  assert.deepEqual(t.runs.resetBox(c), { box: c, cleared: [] })
+  assert.equal(t.runs.flags.drain(c)?.by, 'install')
+  // an operator drain (the old box drain) is not an automatic one: it stays; the old undrain still removes it
+  t.runs.flags.setDrain(c, { at: 3, by: 'operator', reason: 'mine' })
+  assert.deepEqual(t.runs.resetDrain(c), { box: c, cleared: [], drain: null })
+  assert.equal(t.runs.flags.drain(c)?.by, 'operator')
+  assert.equal((t.runs.undrainBox(c) as { was: { by: string } }).was.by, 'operator')
+  assert.match(JSON.stringify(t.runs.resetDrain('zzzzzz')), /no box zzzzzz in the pool \(test-broker box list lists them\)/)
+})
+
 test('retire: a box slow for retireAfterMin that ran again since (scored from runs.db) is drained and deleted once free; at most maxRetirePerDay', async () => {
   let now = Date.UTC(2026, 10, 27, 12, 0, 0)
   const usage = new RunsDb(':memory:')
