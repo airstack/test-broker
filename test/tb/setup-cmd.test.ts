@@ -180,10 +180,13 @@ test('doctor: each check; a down host is a fail; warns for few CPUs; the ssh opt
     assert.equal(r.code, 1, r.err)
     const C = JSON.parse(r.out) as Chk[]
     const by = Object.fromEntries(C.map((c) => [c.check, c]))
-    assert.deepEqual(C.map((c) => c.check), ['node', 'config', 'server', 'boat', 'ssh h1', 'ssh h2', 'ssh h3', 'repo'])
+    assert.deepEqual(C.map((c) => c.check), ['node', 'config', 'server', 'service', 'boat', 'ssh h1', 'ssh h2', 'ssh h3', 'repo'])
     assert.equal(by.node.status, 'ok')
     assert.equal(by.config.status, 'ok')
     assert.equal(by.server.status, 'ok')
+    // no unit in this machine's XDG_CONFIG_HOME: a warn (systemctl is not asked); the rest in install-cmd.test.ts
+    assert.equal(by.service.status, 'warn')
+    assert.match(by.service.detail, /^no service unit \(.*\/config\/systemd\/user\/test-brokerd\.service\)/)
     assert.equal(by.boat.status, 'ok')
     assert.match(by.boat.detail, /signed in; 7 start\(s\) left today/)
     assert.equal(by['ssh h1'].status, 'ok', by['ssh h1'].detail)
@@ -206,7 +209,7 @@ test('doctor: each check; a down host is a fail; warns for few CPUs; the ssh opt
     assert.match(r.out, /^ok    node: node v/m)
     assert.match(r.out, /^fail  ssh h2: h2: the connection failed.*\n      fix: make 'ssh -o BatchMode=yes/m)
     assert.match(r.out, /^warn  ssh h3: /m)
-    assert.match(r.out, /\n1 fail, 1 warn, 6 ok\n$/)
+    assert.match(r.out, /\n1 fail, 2 warn, 6 ok\n$/)
     // the host back up: no fail, exit 0 (a warn is allowed)
     m.ssh.down('h2', false)
     r = await m.cli(['doctor', '--json'])

@@ -10,6 +10,7 @@ import { GROUPS } from './cmd/common.ts'
 import { cmdAsk, cmdHint, cmdRun, EXIT_ADVISED, EXIT_BUSY } from './cmd/run.ts'
 import { cmdSimple, cmdUsage, USAGE_HELP } from './cmd/runs.ts'
 import { cmdServerCtl, cmdServerLogs, cmdServerReload, cmdServerRun, cmdServerStatus } from './cmd/server.ts'
+import { cmdServerInstall, cmdServerUninstall } from './cmd/install.ts'
 
 // what other modules and the tests import from here (spec §3.2)
 export { askExit, EXIT_ADVISED, EXIT_BUSY, fallbackCpus, parseTtl, peekText } from './cmd/run.ts'
@@ -256,7 +257,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['doctor'], group: 'Setup',
     summary: 'check the server, Boat, each ssh host and this repo',
-    description: `One line per check (ok, warn, fail), with a fix for each warn and fail: Node ${MIN_NODE} or later; the machine config parses (and is the file the server reads); the server answers (and runs this version); Boat (the boat CLI on the PATH and signed in; Boat off is a warn, and a fail when ssh hosts are on: they need the Boat side in this release, #72); each ssh host (ssh within ${SSH_CONNECT_SEC}s, then node, git, CPUs, free disk, a writable ~/cib); in a git worktree, its .test-broker.json and remote script.`,
+    description: `One line per check (ok, warn, fail), with a fix for each warn and fail: Node ${MIN_NODE} or later; the machine config parses (and is the file the server reads); the server answers (and runs this version); Boat (the boat CLI on the PATH and signed in; Boat off is a warn, and a fail when ssh hosts are on: they need the Boat side in this release, #72); each ssh host (ssh within ${SSH_CONNECT_SEC}s, then node, git, CPUs, free disk, a writable ~/cib); in a git worktree, its .test-broker.json and remote script. Also the service: its unit is installed (a warn when not), runs a file that is there, and is enabled.`,
     flags: [{ ...json, summary: 'a JSON list: [{ check, status, detail, fix }]' }],
     exits: [{ code: 0, what: 'no check failed (warns allowed)' }, { code: 1, what: 'a check failed' }],
     handler: cmdDoctor,
@@ -318,6 +319,34 @@ export const COMMANDS: Command[] = [
     ],
     exits: [{ code: 0, what: 'done' }, { code: 1, what: 'no server log yet' }, { code: 2, what: 'bad arguments' }],
     handler: cmdServerLogs,
+  },
+  {
+    path: ['server', 'install'], group: 'Server', usage: 'server install [--web]',
+    summary: 'install the service: the systemd user unit, started at login',
+    description: 'Writes ~/.config/systemd/user/test-brokerd.service (and with --web test-broker-web.service, the read-only web view, and its token) from the templates in scripts/, running this install\'s bin/test-brokerd (in the layout of scripts/install.sh: the current link, so an upgrade needs no new unit). Then systemctl --user daemon-reload and enable --now: the server starts now and at each login. A unit that changed while the server ran is applied at the next restart (a restart cancels remote runs). Says when lingering is off (then the service stops when you log out: loginctl enable-linger $USER). No root.',
+    flags: [
+      { name: 'web', type: 'boolean', summary: 'also the web view\'s unit (test-broker-web.service)' },
+      { name: 'dry-run', type: 'boolean', summary: 'print the unit(s) and the commands; write and run nothing' },
+      json,
+    ],
+    examples: [
+      { cmd: 'test-broker server install', what: 'install and start the service' },
+      { cmd: 'test-broker server install --web --dry-run', what: 'show both units first' },
+    ],
+    exits: [{ code: 0, what: 'installed (see the notes)' }, { code: 1, what: 'it failed: an incomplete install, no user bus, systemctl failed' }],
+    handler: cmdServerInstall,
+  },
+  {
+    path: ['server', 'uninstall'], group: 'Server',
+    summary: 'stop the service and remove its unit(s)',
+    description: 'Stops and disables test-brokerd.service (and test-broker-web.service when it is there), removes the unit files and runs daemon-reload. A stop cancels every remote run and drops every lease here: with runs active it warns and asks; when stdin is not a terminal it needs --yes. The code, the config and the state (run history) stay; it says where.',
+    flags: [
+      { name: 'yes', short: 'y', type: 'boolean', summary: 'uninstall even with runs active (they are cancelled)' },
+      { name: 'dry-run', type: 'boolean', summary: 'print what it would do; change nothing' },
+      json,
+    ],
+    exits: [{ code: 0, what: 'removed (or nothing to remove)' }, { code: 1, what: 'it failed, or runs are active and there is no --yes' }],
+    handler: cmdServerUninstall,
   },
   // the old names (spec §4.6): hidden, the old output exactly, one note on stderr first
   { path: ['boxes'], group: 'Boxes', hidden: true, aliasOf: 'box list', parse: 'raw', summary: 'the old name of box list', synopsis: 'boxes [--json]', handler: cmdBoxes },

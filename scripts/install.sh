@@ -1,19 +1,33 @@
 #!/usr/bin/env bash
-# Install test-broker for the current user from this checkout's HEAD, then (re)start its user unit. No root.
-#   ~/.local/share/test-broker/releases/<sha>/   the code (git archive of HEAD); VERSION: its release tag;
-#                                                SERVER_TREE: the hash of its server-side code (scripts/server-tree.sh)
+# Install test-broker for the current user, then (re)start its user units. No root. From either:
+#   - a git checkout: its HEAD (git archive); it refuses uncommitted changes; or
+#   - an unpacked release tarball (test-broker-vX.Y.Z.tar.gz on the GitHub release, made by scripts/pack.sh): no git
+#     needed; its VERSION and RELEASE files name it.
+#   ~/.local/share/test-broker/releases/<sha>/   the code; VERSION: its release tag; RELEASE: its commit
 #   ~/.local/share/test-broker/current           -> the release in use
 #   ~/.local/bin/test-broker                     -> current/bin/test-broker
 #   ~/.config/systemd/user/test-brokerd.service  runs current/bin/test-brokerd
 #   ~/.config/systemd/user/test-broker-web.service  runs current/bin/test-broker-web (read-only web view)
 #   ~/.config/test-broker/web-token               the web view's token (made once)
+# The units come from scripts/*.service with the same text `test-broker server install` writes.
 # A restart drops every lease (running local commands go on, unleased) and cancels running Boat runs.
 set -euo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
-[ -z "$(git -C "$src" status --porcelain --untracked-files=no)" ] || { echo "install: $src has uncommitted changes" >&2; exit 1; }
-sha=$(git -C "$src" rev-parse HEAD)
-# the version: the release tag at HEAD (scripts/release.sh), else where HEAD is after the last tag (v0.2.0-3-gabc1234)
-version=$(git -C "$src" describe --tags --match 'v*' 2>/dev/null || echo "${sha:0:7} (no release tag)")
+if [ -e "$src/.git" ]; then
+  from=git
+  [ -z "$(git -C "$src" status --porcelain --untracked-files=no)" ] || { echo "install: $src has uncommitted changes" >&2; exit 1; }
+  sha=$(git -C "$src" rev-parse HEAD)
+  # the version: the release tag at HEAD (scripts/release.sh), else where HEAD is after the last tag (v0.2.0-3-gabc1234)
+  version=$(git -C "$src" describe --tags --match 'v*' 2>/dev/null || echo "${sha:0:7} (no release tag)")
+elif [ -s "$src/RELEASE" ] && [ -s "$src/VERSION" ]; then
+  from=tarball
+  sha=$(cat "$src/RELEASE")
+  version=$(cat "$src/VERSION")
+  [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "install: $src/RELEASE is not a commit sha" >&2; exit 1; }
+else
+  echo "install: $src is neither a git checkout nor an unpacked release tarball (no RELEASE and VERSION files)" >&2
+  exit 1
+fi
 node=$(command -v node) || { echo "install: node is not on PATH" >&2; exit 1; }
 boat=$(command -v boat || true)
 # the Boat repo gate asks GitHub through gh (its own login): without gh on the unit's PATH no repo goes to Boat
@@ -24,35 +38,30 @@ dest=$base/releases/$sha
 if [ ! -d "$dest" ]; then
   tmp=$base/releases/.tmp-$sha
   rm -rf "$tmp" && mkdir -p "$tmp"
-  git -C "$src" archive HEAD | tar -x -C "$tmp"
+  if [ "$from" = git ]; then git -C "$src" archive HEAD | tar -x -C "$tmp"; else cp -a "$src/." "$tmp/"; fi
   echo "$sha" > "$tmp/RELEASE"
   mv "$tmp" "$dest"
 fi
 touch "$dest"
 # every install: the sha may have got its tag since its folder was made (install, then release.sh, then install)
 echo "$version" > "$dest/VERSION.tmp" && mv -f "$dest/VERSION.tmp" "$dest/VERSION"
-# the server-side code's hash (the client-only files left out: scripts/server-tree.sh has the list). The server
-# reports its own release's in `hello` and `status`; the client compares it with its own, so a client-only release
-# (no restart below) is not a version to restart for
-tree=$("$src/scripts/server-tree.sh" "$src" "$sha")
-echo "$tree" > "$dest/SERVER_TREE.tmp" && mv -f "$dest/SERVER_TREE.tmp" "$dest/SERVER_TREE"
-# the release the running daemon was started from (a skipped restart, a crash restart or a reboot can leave it on
-# another release than `current`; it reads files from it at run time)
-run_dir=
-pid=$(systemctl --user show -p MainPID --value test-brokerd.service 2>/dev/null || echo 0)
-if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/cmdline" ]; then
-  run_dir=$(tr '\0' '\n' < "/proc/$pid/cmdline" | grep -o "$base/releases/[^/]*" | head -1 || true)
-fi
-# the daemon restarts (and cancels its Boat runs) only when the server-side code changed since the release it runs now
-prev=$(cat "${run_dir:-$base/current}/RELEASE" 2>/dev/null || true)
+# The daemon restarts (and cancels its Boat runs) only when a file it runs changed since the release it runs now.
+# These do not count: the client, the web view, the scripts, tests, examples and docs. Keep the two lists alike: the
+# pathspecs (a checkout: git diff) and client_only (a tarball: the two release dirs compared file by file).
+client_only='^\./(src/tb/web\.ts|src/tb/web/|src/tb/cli\.ts|src/tb/cmd/|src/core/clikit\.ts|src/core/completion\.ts|bin/test-broker-web|scripts/(test-broker-web\.service|install\.sh|release\.sh|pack\.sh)$|test/|docs/|examples/|VERSION$|RELEASE$)|\.md$'
+daemon_files_differ() {
+  { (cd "$1" && find . -type f); (cd "$2" && find . -type f); } | sort -u | { grep -vE "$client_only" || true; } | while IFS= read -r f; do
+    cmp -s "$1/$f" "$2/$f" || { echo "$f"; break; }
+  done
+}
+prev=$(cat "$base/current/RELEASE" 2>/dev/null || true)
 restart_daemon=1
-if [ -n "$prev" ] && [ "$prev" != "$sha" ] && git -C "$src" cat-file -e "$prev^{commit}" 2>/dev/null \
-  && systemctl --user is-active --quiet test-brokerd.service \
-  && [ "$("$src/scripts/server-tree.sh" "$src" "$prev")" = "$tree" ]; then
-  restart_daemon=0
-  # the running daemon's release says the same hash (one installed before SERVER_TREE was written has none)
-  if [ -n "$run_dir" ] && [ -d "$run_dir" ]; then
-    echo "$tree" > "$run_dir/SERVER_TREE.tmp" && mv -f "$run_dir/SERVER_TREE.tmp" "$run_dir/SERVER_TREE"
+if [ -n "$prev" ] && [ "$prev" != "$sha" ] && systemctl --user is-active --quiet test-brokerd.service; then
+  if [ "$from" = git ] && git -C "$src" cat-file -e "$prev^{commit}" 2>/dev/null; then
+    [ -n "$(git -C "$src" diff --name-only "$prev" "$sha" -- . ':!src/tb/web.ts' ':!src/tb/web' ':!src/tb/cli.ts' ':!src/tb/cmd' ':!src/core/clikit.ts' ':!src/core/completion.ts' \
+         ':!bin/test-broker-web' ':!scripts/test-broker-web.service' ':!scripts/install.sh' ':!scripts/release.sh' ':!scripts/pack.sh' ':!test' ':!docs' ':!examples' ':!*.md')" ] || restart_daemon=0
+  elif [ "$from" = tarball ] && [ -d "$base/releases/$prev" ]; then
+    [ -n "$(daemon_files_differ "$base/releases/$prev" "$dest")" ] || restart_daemon=0
   fi
 fi
 ln -sfn "$dest" "$base/current"
@@ -83,6 +92,7 @@ systemctl --user daemon-reload
 systemctl --user enable test-broker-web.service >/dev/null
 systemctl --user restart test-broker-web.service
 echo "test-broker $version (${sha:0:7}) installed; daemon: $(systemctl --user is-active test-brokerd.service); web: $(systemctl --user is-active test-broker-web.service)"
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "install: ~/.local/bin is not on your PATH: add it (for example in ~/.profile) to run test-broker" ;; esac
 # old releases: keep the newest 3, the one `current` names, and the one the running daemon was started from (a
 # skipped restart, a crash restart or a reboot can leave it on another release; it reads files from it at run time)
 keep=" $(readlink -f "$base/current") "

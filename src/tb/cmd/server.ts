@@ -13,10 +13,11 @@ import { statusText, type StatusView } from './runs.ts'
 import { ago, CliError, Conn, EXIT_FAILED, request, UsageError, within } from './common.ts'
 
 export const UNIT = 'test-brokerd.service'
+export const WEB_UNIT = 'test-broker-web.service'
 
-/** the user unit install.sh writes */
-export function unitPath(env = process.env): string {
-  return join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', UNIT)
+/** the user unit `server install` (or scripts/install.sh) writes */
+export function unitPath(env = process.env, unit = UNIT): string {
+  return join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'systemd', 'user', unit)
 }
 
 export const serverLogPath = (env = process.env) => join(stateDir(env), 'test-brokerd.log')
@@ -44,7 +45,7 @@ const answerMs = () => Number(process.env.TEST_BROKER_ANSWER_MS) || 15_000
 
 /** active work a stop cancels: leases here and remote runs not done; null: no server on the socket; unknown: it took
  *  the connection but did not say (no answer in time, or an answer that is not a status) */
-async function activeWork(): Promise<{ n: number; what: string[] } | { unknown: true } | null> {
+export async function activeWork(): Promise<{ n: number; what: string[] } | { unknown: true } | null> {
   const c = await Conn.open()
   if (!c) return null
   c.send({ op: 'status' })
@@ -57,30 +58,35 @@ async function activeWork(): Promise<{ n: number; what: string[] } | { unknown: 
 }
 
 /** y or yes on a terminal */
-async function confirm(q: string): Promise<boolean> {
+export async function confirm(q: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stderr })
   const a = await new Promise<string>((r) => rl.question(q, r))
   rl.close()
   return /^y(es)?$/i.test(a.trim())
 }
 
-/** `systemctl --user <verb> test-brokerd.service`; its failures as CliErrors (no user bus: what to do) */
-export function systemctl(verb: string): Promise<void> {
+/** `systemctl --user <verb> [<unit>]` (default test-brokerd.service; null: none, as for daemon-reload) */
+export function systemctl(verb: string, unit: string | null = UNIT): Promise<void> {
+  return systemctlArgs([verb, ...(unit ? [unit] : [])])
+}
+
+/** `systemctl --user <args…>`; its failures as CliErrors (no user bus: what to do) */
+export function systemctlArgs(args: string[]): Promise<void> {
   return new Promise((resolve, reject) =>
-    execFile('systemctl', ['--user', verb, UNIT], { timeout: 120_000 }, (e, _out, err) => {
+    execFile('systemctl', ['--user', ...args], { timeout: 120_000 }, (e, _out, err) => {
       if (!e) return resolve()
       const text = String(err || e.message).trim()
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') return reject(new CliError(`systemctl is not on the PATH: run the server in the foreground with 'test-broker server run'`, EXIT_FAILED))
       if (/Failed to connect to (the )?bus/i.test(text))
         return reject(new CliError(`systemctl --user cannot reach your user's service manager (${text.split('\n')[0]}). It needs a login session, or lingering for your user: loginctl enable-linger $USER. Or run the server in the foreground: test-broker server run`, EXIT_FAILED))
-      reject(new CliError(`systemctl --user ${verb} ${UNIT} failed: ${text.split('\n').slice(0, 3).join(' ')}`, EXIT_FAILED))
+      reject(new CliError(`systemctl --user ${args.join(' ')} failed: ${text.split('\n').slice(0, 3).join(' ')}`, EXIT_FAILED))
     }),
   )
 }
 
 /** the server's hello within `ms`; `old`: it answers, but has no hello op (a server older than this client); null:
  *  no answer */
-async function hello(ms: number): Promise<Record<string, unknown> | { old: string } | null> {
+export async function hello(ms: number): Promise<Record<string, unknown> | { old: string } | null> {
   const c = await Conn.open()
   if (!c) return null
   c.send({ op: 'hello' })
@@ -90,22 +96,26 @@ async function hello(ms: number): Promise<Record<string, unknown> | { old: strin
   return m && m.t === 'hello' ? (m as Record<string, unknown>) : null
 }
 
+/** before a stop (stop, restart, uninstall): warn about the runs it cancels; with runs active, ask on a terminal, else
+ *  need --yes. Throws `not <done>` when it may not go on. */
+export async function confirmCancel(ctx: Ctx, verb: string, done: string): Promise<void> {
+  const w = await activeWork()
+  // a server that does not say what runs: it may have some
+  if (w && 'unknown' in w) ctx.err(`${ctx.style('err', 'yellow', 'warning:')} the server did not say which runs are active (no status answer in time): any run(s) it has will be cancelled\n`)
+  else if (w?.n) ctx.err(`${ctx.style('err', 'yellow', 'warning:')} ${w.n} run(s) will be cancelled: ${w.what.slice(0, 5).join(', ')}${w.n > 5 ? `, … ${w.n - 5} more` : ''}\n`)
+  if (w && ('unknown' in w || w.n)) {
+    if (!ctx.values.yes) {
+      if (!process.stdin.isTTY) throw new CliError(`not ${done}: runs ${'unknown' in w ? 'may be' : 'are'} active; add --yes to ${verb} anyway`, EXIT_FAILED)
+      if (!(await confirm(`${verb} test-brokerd and cancel them? [y/N] `))) throw new CliError(`not ${done}`, EXIT_FAILED)
+    }
+  }
+}
+
 /** `server start`, `server stop`, `server restart [--yes]` */
 export async function cmdServerCtl(verb: 'start' | 'stop' | 'restart', ctx: Ctx): Promise<number> {
   const unit = unitPath()
-  if (!existsSync(unit)) throw new CliError(`no service unit (${unit}); run scripts/install.sh, or 'test-broker server run'`, EXIT_FAILED, { plain: true })
-  if (verb !== 'start') {
-    const w = await activeWork()
-    // a server that does not say what runs: it may have some
-    if (w && 'unknown' in w) ctx.err(`${ctx.style('err', 'yellow', 'warning:')} the server did not say which runs are active (no status answer in time): any run(s) it has will be cancelled\n`)
-    else if (w?.n) ctx.err(`${ctx.style('err', 'yellow', 'warning:')} ${w.n} run(s) will be cancelled: ${w.what.slice(0, 5).join(', ')}${w.n > 5 ? `, … ${w.n - 5} more` : ''}\n`)
-    if (w && ('unknown' in w || w.n)) {
-      if (!ctx.values.yes) {
-        if (!process.stdin.isTTY) throw new CliError(`not ${verb === 'stop' ? 'stopped' : 'restarted'}: runs ${'unknown' in w ? 'may be' : 'are'} active; add --yes to ${verb} anyway`, EXIT_FAILED)
-        if (!(await confirm(`${verb} test-brokerd and cancel them? [y/N] `))) throw new CliError(`not ${verb === 'stop' ? 'stopped' : 'restarted'}`, EXIT_FAILED)
-      }
-    }
-  }
+  if (!existsSync(unit)) throw new CliError(`no service unit (${unit}); run 'test-broker server install', or 'test-broker server run'`, EXIT_FAILED, { plain: true })
+  if (verb !== 'start') await confirmCancel(ctx, verb, verb === 'stop' ? 'stopped' : 'restarted')
   await systemctl(verb)
   if (verb === 'stop') {
     if (ctx.json) ctx.out(`${JSON.stringify({ verb, ok: true })}\n`)

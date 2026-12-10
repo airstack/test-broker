@@ -192,7 +192,7 @@ test('server start|stop|restart: no unit; no user bus; stop and restart with run
   const sc = fakeSystemctl(m.root)
   let r = await cli(['server', 'start'], { ...m.env, PATH: sc.PATH })
   assert.equal(r.code, 1)
-  assert.match(r.err, /^test-broker: no service unit \(.*config\/systemd\/user\/test-brokerd\.service\); run scripts\/install\.sh, or 'test-broker server run'\n$/)
+  assert.match(r.err, /^test-broker: no service unit \(.*config\/systemd\/user\/test-brokerd\.service\); run 'test-broker server install', or 'test-broker server run'\n$/)
   assert.deepEqual(sc.calls(), [])
   unit(m)
   // a server with a lease here and a remote run going

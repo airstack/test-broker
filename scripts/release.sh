@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Cut a release: tag origin/main's HEAD as vX.Y.Z (annotated), push the tag, and make a GitHub release whose notes
-# list the PRs merged since the last tag. The tag is the version (package.json has none). Install it after with
-# scripts/install.sh from a checkout at that tag (or at main, when main is still at it).
+# list the PRs merged since the last tag, with the release tarball attached (scripts/pack.sh: the install with no
+# clone). The tag is the version (package.json has none; the tarball's VERSION file carries it). Install it after with
+# scripts/install.sh from a checkout at that tag (or at main, when main is still at it), or from the tarball.
 #   scripts/release.sh v0.3.0
 set -euo pipefail
 v=${1:-}
@@ -23,4 +24,9 @@ git tag -a "$v" -m "test-broker $v"
 git push -q origin "refs/tags/$v" || { echo "release: the push failed; the tag is local only. Fix it, then: git push origin $v, or git tag -d $v and run again" >&2; exit 1; }
 gh release create "$v" --verify-tag --title "$v" --generate-notes ${last:+--notes-start-tag "$last"} \
   || { echo "release: $v is pushed but has no GitHub release; make it with: gh release create $v --verify-tag --title $v --generate-notes${last:+ --notes-start-tag $last}" >&2; exit 1; }
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+tarball=$(scripts/pack.sh "$v" "$out")
+gh release upload "$v" "$tarball" \
+  || { echo "release: $v has no tarball; attach it with: scripts/pack.sh $v /tmp && gh release upload $v /tmp/test-broker-$v.tar.gz" >&2; exit 1; }
 echo "release: $v is $(git rev-parse --short HEAD)${last:+ (since $last)}; install it with scripts/install.sh"
