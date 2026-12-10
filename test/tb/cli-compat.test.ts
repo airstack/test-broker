@@ -391,6 +391,20 @@ test('--version: the first word of VERSION, else unknown', async () => {
   assert.deepEqual([r.code, r.out], [0, `test-broker ${v}\n`])
 })
 
+test('each command in the table is in docs/test-broker.md and the README; help fits 100 columns', async () => {
+  const doc = readFileSync(join(REPO, 'docs', 'test-broker.md'), 'utf8')
+  const readme = readFileSync(join(REPO, 'README.md'), 'utf8')
+  const { commandHelp, topHelp } = await import('../../src/core/clikit.ts')
+  const app = cli.app()
+  for (const c of cli.COMMANDS.filter((x) => !x.hidden)) {
+    assert.ok(doc.includes(`test-broker ${c.path.join(' ')}`), c.path.join(' '))
+    assert.ok(readme.includes(`  ${c.usage ?? c.path.join(' ')} `), c.path.join(' '))
+    // docs (usage's schema text) are kept as they were
+    for (const l of commandHelp(app, { ...c, docs: undefined }, false).split('\n')) assert.ok(l.length <= 100 || !l.includes(' '), `${c.path.join(' ')}: ${l}`)
+  }
+  for (const l of topHelp(app, false).split('\n')) assert.ok(l.length <= 100, l)
+})
+
 test('status text: the server, leases, runs and boxes by state, each box that is out with why; lists capped', async () => {
   const { statusText } = await import('../../src/tb/cmd/runs.ts')
   const now = 10 * 3600_000

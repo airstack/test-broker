@@ -2,13 +2,56 @@
 
 The full behaviour of test-broker, for operators and agents. Start with the [README](../README.md).
 
+## CLI
+
+`test-broker <command> [options]`. `test-broker help` lists the commands by group; `test-broker help <command>` (or
+`<command> --help`) gives its options, examples and exit codes. Global options: `--json` (stdout holds only JSON; an
+error is `{"error": "<text>"}` on stdout, the text on stderr), `--no-color`, `-h`/`--help`, `-V`/`--version`.
+
+Color: `--no-color` or `--json` turns it off; then `NO_COLOR` (set and not empty) off; `FORCE_COLOR` (set and not
+`0`) on; `TERM=dumb` off; a terminal on. `run`'s output, the remote output it relays, `usage` and the old names are
+never styled.
+
+**Run tests**
+
 ```
-test-broker run <suite> [--cpus N] [--no-boat] [--force-load] [--json] -- <direct command…>
+test-broker run [--cpus N] [--no-boat] [--force-load] [--json] <suite> [suite args…] -- <direct command…>
 test-broker ask <suite> [--json]        # a peek: what a run would get, here and on Boat; no lease, claim or start
-test-broker status | logs <run> [-f] | cancel <run> | reset
 test-broker hint --worktree <path> [--ttl 60m] [--gone]   # optional: an agent works here, tests are likely soon
+```
+
+`run`'s flags work before or after the suite name; after it, any other argument is a suite arg. `-h` and `--no-color`
+work before the suite name only. Its output and exit codes do not change in v1 (scripts read them).
+
+**Runs**
+
+```
+test-broker status [--json]             # the server, leases here, runs, boxes by state; --json: the whole object
+test-broker logs <run> [-f]             # a remote run's output
+test-broker cancel <run>                # stop a remote run
 test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 ```
+
+**Boxes**
+
+```
+test-broker box list [--json]           # every box: the state you see, speed, and why it is out
+test-broker box reset --all [--json]    # every quarantined box back, fail counts cleared
+test-broker box probe <box> [--json]    # a speed and health check of an idle box now
+```
+
+`box list` shows a state per box: `idle`, `busy`, `starting`, `stopped`, `paused` (an operator drain), `quarantined`,
+`down` (an ssh host that does not answer), `retired` (an automatic drain: retire, hang, install). `--json` adds a
+`view` to each box: `{ shown, db, out: [{ kind, by, why, until }] }`, every reason it is out.
+
+The old names work until a later release, with their old output, after one note on stderr: `boxes` (now `box
+list`), `reset` (now `box reset --all`), `box drain` and `box undrain`.
+
+A command that needs the server exits 69 when it does not answer, and 70 when the server is older than the client
+(new commands; the old ones exit 2, as before).
+
+## Reference
+
 
 - `status --json` lists the live runs. Each lease has `runId` (its runs.db row), `branch` (once git answers),
   `fallbackOf` (the Boat run that did not start, for a fallback run) and `where` (`{ "kind": "local", "host" }`).
@@ -216,7 +259,7 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   score can make a box slow (probes: 2 or more); when they disagree the newer one wins, so a fresh normal probe
   clears a box judged on old shards. A **fault** (an I/O error, a write that fails, under `probeMinFreeGb` (3) GB
   free, `git` gone, a probe that fails or times out) charges the box: `infraFailLimit` (3) in a row quarantines it.
-  `test-broker box probe <box>` probes an idle box now; `test-broker boxes` shows each box's probe score, disk ratio
+  `test-broker box probe <box>` probes an idle box now; `test-broker box list` shows each box's probe score, disk ratio
   and last probe.
 - **CPU steal** (issue 13, `src/tb/steal.ts`): the CPU time the VM's host gives to other VMs while the box has work
   to run. A box ran at 17-56% steal for about 1.5 h and passed both scores (they need many shards or 2 probes, and
@@ -234,7 +277,7 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   at `stealSlowPct` or more is a **box fault**: the box is charged, the output says `box under CPU steal: <pct>%
   over the shard, and a timeout in its output (<line>)`, and the shard runs again on another box (the receipt names
   it). Packed shards that fail this way within `boat.infraFailWindowSec` (30 s) count as one charge (#38). A
-  failure with no timeout, or a timeout at low steal, stays the tests'. `test-broker boxes` shows each box's newest
+  failure with no timeout, or a timeout at low steal, stays the tests'. `test-broker box list` shows each box's newest
   steal. `speed.mode` `off` ignores steal. Samples live in memory: a daemon restart forgets them.
 - **Slow disk and repeated timeouts** (issue 53): a box's disk got slow under load for hours (disk 3-6× its peers,
   IO pressure 9-37%). Its whole-tree scan tests timed out on 4 runs in a row, and the run score stayed normal: it
@@ -310,7 +353,7 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 - **Drains:** `test-broker box drain <box> [--reason "<why>"]` (name, Boat id, or the last 6 characters): no new
   shards; the box is deleted once free (at once when it is free), and the pool makes a new one when it needs one.
   `test-broker box undrain <box>` undoes it while the box is still there. Drains (the operator's, retire's, an install's and a hang's) are in
-  `state/box-flags.json`. `test-broker boxes` lists every box with its score, shards scored, slow time and drain,
+  `state/box-flags.json`. `test-broker box list` lists every box with its score, shards scored, slow time and drain,
   slowest first; `status` shows each box's `speed`, `slow`, `drained`. No verb pins a suite to a box: boxes come and
   go, and speed ranking already prefers the fast ones.
 - **Stale tree check** (issue 10): when the remote script ends with the slot's checkout (`~/cib/<slot>/<owner__name>`,
@@ -369,7 +412,7 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   UTC: Boat updated the sandboxes, every packed shard on a box failed within about 3 s (`no exit status`, `upload
   failed: mkdir exited null`), and healthy boxes were quarantined until a manual reset. The log says `infra failure
   within 30s of the last one counted: one failure with it`. An I/O fault (a box's own fault) counts at once. No
-  automatic recheck of a quarantined Boat box (a recheck would cost a resume): `test-broker reset` still clears
+  automatic recheck of a quarantined Boat box (a recheck would cost a resume): `test-broker box reset --all` still clears
   quarantine. A quarantined ssh host is rechecked on its own (see ssh hosts, Recheck).
 - The output of such a fallback has one `RESULT:` line, from the run here: `RESULT: LOCAL-PASS (local fallback; Boat
   run <run> not started)` (or `LOCAL-FAIL`), and the exit code is the run's. `LOCAL-` keeps a script that reads
@@ -458,8 +501,8 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `mode` | `off` (default): no host is used. `trial`: only a share of the runs puts its shards on the hosts first; the rest run on Boat as before. `on`: every run puts its shards on the hosts first, then on Boat. |
 | `trialShare` | `trial`: the share of runs (0-1, default 0.2) that use the hosts, spread evenly (0.2: every 5th run). |
 | `minFreeGb` | a shard does not start on a host with less free disk in the home (default 10). It goes to another host or Boat. |
-| `recheckFirstMin`, `recheckMaxMin` | a host quarantined for its infra failures is rechecked `recheckFirstMin` (default 2) minutes after its quarantine, then after twice as long each time, up to `recheckMaxMin` (default 30), then every `recheckMaxMin`. `recheckFirstMin` 0: no recheck (only `test-broker reset`). |
-| `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and quarantined again is not rechecked any more: `test-broker reset` only. 0: no limit. |
+| `recheckFirstMin`, `recheckMaxMin` | a host quarantined for its infra failures is rechecked `recheckFirstMin` (default 2) minutes after its quarantine, then after twice as long each time, up to `recheckMaxMin` (default 30), then every `recheckMaxMin`. `recheckFirstMin` 0: no recheck (only `test-broker box reset --all`). |
+| `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and quarantined again is not rechecked any more: `test-broker box reset --all` only. 0: no limit. |
 | `sshBin`, `scpBin` | the `ssh` and `scp` commands (default `ssh`, `scp`). |
 | `hosts[].name` | 1-31 lowercase letters, digits or `-`. The host's box is `ssh-<name>`. |
 | `hosts[].host` | an ssh alias (`~/.ssh/config`) or a host name, such as a Tailscale name. |
@@ -512,22 +555,22 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
   **down**, not bad: it is **not charged**, the shard is placed again as above, and the host takes no shard and no
   probe until it answers. The sweep tries it every minute: with nothing of ours on it, the call also kills what is
   left in its slots (it may have rebooted, or kept a shard running while it could not be reached). The log says `box
-  ssh-<name>: ssh host down, not charged (…)` and then `ssh host answers again after <n> min`. `test-broker boxes`
+  ssh-<name>: ssh host down, not charged (…)` and then `ssh host answers again after <n> min`. `test-broker box list`
   shows `down for <n> min`. A host down 3 times in 60 min accepts a login but fails the work (dropped sessions, a
   broken login): it is quarantined, and the recheck below takes over. Seen 2026-12-10 14:06 UTC: the provider powered devops2 off and on (about 7 min); 3
   shards failed their slot prep over ssh within 65 s, and the host stayed quarantined until a manual reset. Infra exit codes, I/O faults, OOM kills, hangs, stale trees and
   incomplete installs work as on a Boat box. Charges follow the same rules (`infraFailLimit` 3 in a row,
   `boat.infraFailWindowSec`). A test command that exits 255 itself looks like a lost connection: it runs once more
   elsewhere, then the receipt says `it may be the tests, not the boxes`.
-- **Quarantine** takes a host out of use. It is never stopped or deleted. `test-broker reset` brings it back (as
+- **Quarantine** takes a host out of use. It is never stopped or deleted. `test-broker box reset --all` brings it back (as
   idle). A host is quarantined only for its infra failures; an operator takes a host out with a **drain**.
 - **Recheck.** A quarantined host that is not drained comes back on its own: `ssh.recheckFirstMin` (2) minutes after
   its quarantine the sweep probes it (CPU, disk, free space, `git`, the ssh call itself) and kills what is left in its
   slots. Both pass: the host is idle again, its fail counts cleared (log: `back from quarantine: a recheck passed <n>
   min after it (was: …)`). Else it stays quarantined, nothing is charged, and the next recheck waits twice as long, up
   to `recheckMaxMin` (30), then every 30 min: 2, 4, 8, 16, 30, 30, … A host back `recheckMaxReturns` (3) times in
-  24 h and quarantined again is rechecked no more (log: `no more automatic rechecks`) until `test-broker reset`, which
-  also starts its count again. `test-broker boxes` shows `recheck in <n> min`. The count of returns is kept in
+  24 h and quarantined again is rechecked no more (log: `no more automatic rechecks`) until `test-broker box reset --all`, which
+  also starts its count again. `test-broker box list` shows `recheck in <n> min`. The count of returns is kept in
   memory: a restart of test-brokerd starts it again.
 - **Drains.** `test-broker box drain ssh-<name>` (or `<name>`): no new shards; the host is kept (never deleted) until
   `test-broker box undrain`. A retire for speed drains it the same way.
@@ -535,7 +578,7 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
   `probeEveryMin`). Its probe score is against the Boat boxes with as many CPUs (8 CPUs: `large`; runs.db stores the
   probe's size as `ssh:large`). Its run score compares its shard times with the same shards on Boat boxes. Peers are
   Boat boxes only: a host's times never move a Boat box's run or probe score, and never enter the queue's time
-  estimates (waits, start costs). `test-broker boxes` shows both scores.
+  estimates (waits, start costs). `test-broker box list` shows both scores.
 - **ssh options.** Every call uses `BatchMode=yes`, `StrictHostKeyChecking=yes` (only a host key already in
   `known_hosts`), `ForwardAgent=no`, `ForwardX11=no`, `ClearAllForwardings=yes` and `PermitLocalCommand=no`, whatever
   `~/.ssh/config` says. ci-broker's ssh runner uses the same options.
@@ -624,9 +667,9 @@ On the dev box:
 ### Rollout
 
 1. Add the host with `mode: "trial"` (`trialShare` 0.2, `slots: 1`) and restart test-brokerd. The log says `box ssh-godlike: ssh
-   host …`. `test-broker boxes` lists it.
+   host …`. `test-broker box list` lists it.
 2. Probe it: `test-broker box probe ssh-godlike`. Look at the probe score against the Boat boxes of its size.
-3. Let trial runs go for a day. Compare the shard times: `test-broker boxes` (run score: 1.0 = as fast as its peers)
+3. Let trial runs go for a day. Compare the shard times: `test-broker box list` (run score: 1.0 = as fast as its peers)
    and `test-broker usage --runs --json` (shards with the ssh `provider` against the same shards on Boat).
 4. The pilot rule: keep the host only if it is at least as fast as a Boat large box per CPU (run and probe scores 1.0
    or less).

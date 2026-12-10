@@ -3,7 +3,8 @@
 > **Beta.** test-broker works every day on the author's machines, but expect rough edges. Please report problems in
 > [GitHub issues](https://github.com/airstack/test-broker/issues).
 
-test-broker decides **where a test run may start, now**. Many AI agents (or people) on one dev machine all want to
+test-broker manages distributed test runs, here and on remote boxes. It decides **where a test run may start,
+now**. Many AI agents (or people) on one dev machine all want to
 run tests at the same time. Without a broker they overload the CPUs, and every run gets slow. test-broker answers
 each ask in under 2 seconds and never queues. The answer is one of:
 
@@ -105,17 +106,28 @@ here. If the daemon is down, `run` runs the command directly, with a warning. If
 ## Commands
 
 ```
-test-broker run <suite> [suite args…] [--cpus N] [--no-boat] [--force-load] [--json] -- <command…>
-test-broker ask <suite> [--json]        # a peek: what a run would get now; takes nothing, starts nothing
-test-broker status [--json]             # leases, load, Boat boxes and runs
-test-broker logs <run> [-f]             # a Boat run's output
-test-broker cancel <run>
-test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
-test-broker hint --worktree <path> [--ttl 60m] [--gone]
-test-broker boxes | box drain|undrain|probe <box> | reset
+Run tests
+  run <suite> -- <cmd>        run a suite here or on remote boxes (exit 75 busy, 76 advised against)
+  ask <suite>                 what a run would get now; takes nothing
+  hint                        tell the warm pool that tests are coming
+
+Runs
+  status                      runs, leases and boxes now
+  logs <run> [-f]             a remote run's output
+  cancel <run>                stop a remote run
+  usage                       test use per day, repo and provider
+
+Boxes
+  box list                    every box: state, speed, and why it is out
+  box reset --all             clear a quarantine and its fail counts
+  box probe <box>             run a speed and health check now
+
+Options: --json  --no-color  -h, --help  -V, --version
 ```
 
-`test-broker help` prints the details of each command.
+`test-broker help <command>` (or `<command> --help`) prints its options, examples and exit codes. `test-broker
+--version` prints the installed release. The old names `boxes`, `reset`, `box drain` and `box undrain` still work,
+with their old output, until a later release.
 
 ## Boat (optional)
 
