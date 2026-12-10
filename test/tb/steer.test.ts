@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { RunsDb } from '../../src/tb/runs-db.ts'
+import { RunsDb, RUNS_VERSION } from '../../src/tb/runs-db.ts'
 import { argsKey } from '../../src/tb/eta.ts'
 import { adviceNamesSuite, checkMode, heavyClass, judge, pickAdvice } from '../../src/tb/steer.ts'
 import { Broker, worktreeTree } from '../../src/tb/broker.ts'
@@ -359,7 +359,7 @@ test('broker: a local run records the args key the ask was judged with, and (hea
   b.release('c1')
 })
 
-test('runs.db from before args_key: the column is added, old rows read as null, the version is unchanged', async () => {
+test('runs.db from before args_key: the column is added, old rows read as null, the file moves to the current version', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const f = join(tmp('tb-runsdb-'), 'runs.db')
   const old = new DatabaseSync(f)
@@ -369,7 +369,7 @@ test('runs.db from before args_key: the column is added, old rows read as null, 
   old.close()
   const db = new RunsDb(f)
   assert.equal(db.runsSince(0)[0].argsKey, null)
-  assert.equal((db.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 4)
+  assert.equal((db.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, RUNS_VERSION)
   db.close()
 })
 

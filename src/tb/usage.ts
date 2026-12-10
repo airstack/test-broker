@@ -1,8 +1,10 @@
 // Test-run usage: what each run cost, and the report `test-broker usage` prints. The data is runs.db
 // (src/db.ts RunsDb); this module only does the arithmetic, so the report and (later) steering read the same numbers.
+import { readFileSync } from 'node:fs'
 import type { BoxEventRow, LogSummary, PlanRow, RunsDb, UsageRun, UsageShard } from './runs-db.ts'
 import { EARLY_STOP_REASON, EARLY_STOP_WINDOW_MS } from './warm.ts'
-import { isSshRow } from './ssh-hosts.ts'
+import { isSshRow, sshHostName } from './ssh-hosts.ts'
+import { MACHINE_DEFAULTS, STEER_CHECK_DEFAULTS, sshProviderId, type BillingConfig, type LimitConfig, type MachineConfig, type PriceConfig, type ProviderConfig } from './machine-config.ts'
 
 /** Boat bills a default box (4 CPUs) 1 plan hour an hour, a large one (8 CPUs) 2: one plan hour is 4 CPUs for an hour */
 export const CPUS_PER_PLAN_HOUR = 4
@@ -84,21 +86,6 @@ export function repoBoxHours(db: RunsDb, from: number, to: number): Map<string, 
   const out = new Map<string, number>()
   for (const repos of boxHours(db.boxEventsSince(from), from, to).values()) for (const [r, h] of repos) out.set(r, (out.get(r) ?? 0) + h)
   return out
-}
-
-export type UsageReport = {
-  from: string
-  to: string
-  days: { day: string; repos: Record<string, Bucket> }[]
-  suites: { repo: string; suite: string; shape: string; runs: number; medianCpuMin: number | null; shardHours: number; boat: number; local: number; heavy: boolean | null }[]
-  /** sshHours: the ssh hosts' busy hours today (not Boat's: they cost a fixed monthly price) */
-  today: { day: string; boxHours: number; sshHours: number; target: number | null; hoursLeft: number | null; walletHours: number | null; daysLeft: number | null; boatLast24h: number | null; at: number | null }
-  /** steering per repo and check: advised (not run), would advise (log mode: ran), confirmed (ran on a reason) */
-  steer: { repo: string; check: string; advised: number; wouldAdvise: number; confirmed: number }[]
-  /** with `runs`: every run in the window, newest first (the stable per-run view for agents) */
-  runs?: UsageRunView[]
-  /** the Boat pool per day: the queue, box starts, and where the box hours went */
-  pool: PoolDay[]
 }
 
 /**
@@ -183,64 +170,464 @@ export function poolDays(runs: UsageRun[], events: BoxEventRow[], from: number, 
     })
 }
 
-/** one run as `test-broker usage --runs --json` gives it: the interface agents read (keep it stable; add, don't rename) */
+
+// ---- the v2 report: `test-broker usage --json` (test-broker-usage/2, #60) ----
+//
+// The interface scripts and agents read. Stable: after v2 only fields are added; readers ignore fields they do not
+// know; every enum is open; a documented field is always present (null = unknown); arrays are never null; instants
+// are ISO UTC; days are UTC days. `details` objects are free-form and unstable (display only).
+
+export const USAGE_SCHEMA = 'test-broker-usage/2'
+
+export type Money = { currency: string; amount: number }
+/** a meter's window: size minute | hour | day | month | period (open); start/end null when the provider does not say */
+export type MeterWindow = { size: string; rolling: boolean | null; start: string | null; end: string | null }
+/** the operator's policy on a meter; enforced: test-broker acts on every part of it (#61 enforces configured caps) */
+export type MeterPolicy = { target: number | null; cap: number | null; overCap: string | null; reserve: number | null; enforced: boolean }
+/** one row per (metric, window, scope); scope account: the provider's figure for the whole account, machine: this machine's use */
+export type Meter = {
+  metric: string; unit: string; scope: 'account' | 'machine'; window: MeterWindow
+  used: number | null; left: number | null; providerLimit: number | null
+  policy: MeterPolicy | null; state: string | null; source: string; at: string | null
+}
+export type Fund = { kind: string; unit: string; left: number | null; total: number | null; expiresAt: string | null }
+export type Billing = { model: string; unit: string | null; billsIdle: boolean; period: { start: string; end: string } | null; price: PriceConfig | null }
+export type ProviderView = {
+  id: string; kind: string; account: string; configured: boolean; at: string | null
+  billing: Billing; funds: Fund[]; meters: Meter[]; hosts: { id: string }[]; details: Record<string, unknown>
+}
+export type WhereCounts = { remote: number; local: number; advised: number }
+export type DayProvider = { id: string; runs: number; shards: number; busyHours: number; upHours: number | null; billedUnits: number | null; starts: number | null; cost: Money | null }
+export type DayRepo = { repo: string; runs: number; failed: number; cpuMin: number; where: WhereCounts; providers: { id: string; runs: number; busyHours: number; billedUnits: number | null }[] }
+export type UsageDay = { day: string; totals: { busyHours: number; cost: Money[] }; providers: DayProvider[]; repos: DayRepo[] }
+export type UsageSuite = { repo: string; suite: string; shape: string; runs: number; medianCpuMin: number | null; heavy: boolean | null; where: WhereCounts; providers: { id: string; runs: number; billedUnits: number | null }[] }
+export type UsageCheck = { repo: string; name: string; advised: number; wouldAdvise: number; confirmed: number }
+export type UsagePool = { provider: string } & PoolDay
+
+export type UsageReport = {
+  schema: string; generatedAt: string; brokerVersion: string | null; machine: { id: string }; dayBoundary: 'UTC'
+  from: string; to: string
+  providers: ProviderView[]
+  days: UsageDay[]
+  suites: UsageSuite[]
+  checks: UsageCheck[]
+  pools: UsagePool[]
+  /** with `runs` only: every run in the window, newest first */
+  runs?: UsageRunView[]
+}
+
+export type ShardView = {
+  name: string; code: number | null; provider: string; host: string | null; box: string; size: string; units: number; memMb: number
+  secs: number | null; peakRamMb: number | null; cpuMean: number | null; cpuP95: number | null; how: string | null
+  waitSecs: number | null; waitGaveUp: boolean; log: LogSummary | null
+}
+/** one run as `test-broker usage --runs --json` gives it */
 export type UsageRunView = {
-  id: string; repo: string; worktree: string; branch: string | null; head: string | null; tree: string | null
-  suite: string; shape: string; argsN: number; where: string; boatWhy: string | null
+  machine: string; id: string; repo: string; worktree: string; branch: string | null; head: string | null; tree: string | null
+  suite: string; shape: string; argsN: number
+  where: string; whereReason: string | null; whereMessage: string | null
   startedAt: string; endedAt: string | null; secs: number | null; exitCode: number | null; endedHow: string | null
-  cpus: number; cpuMin: number | null; planHours: number | null; heavy: boolean | null
-  steer: { checks: { check: string; mode: string; message: string }[]; advised: boolean; confirm: string | null } | null
-  shards: { name: string; box: string; size: string; units: number; memMb: number; secs: number | null; code: number | null; peakRamMb?: number; cpuMean?: number; cpuP95?: number; how?: string; waitSecs?: number; waitGaveUp?: boolean; log?: LogSummary; kind?: 'ssh'; host?: string }[] | null
+  cpus: number; cpuMin: number | null; heavy: boolean | null
+  checks: { name: string; mode: string; message: string }[]; advised: boolean; confirm: string | null
+  providers: { id: string; shards: number; busyHours: number; billedUnits: number | null }[]
+  shards: ShardView[]
 }
 
 const iso = (t: number | null) => (t == null ? null : new Date(t).toISOString())
-export function runView(r: UsageRun): UsageRunView {
-  return {
-    id: r.id, repo: r.repo, worktree: r.root, branch: r.branch, head: r.head, tree: r.tree, suite: r.suite, shape: r.shape, argsN: r.argsN, where: r.whereRan, boatWhy: r.boatWhy,
-    startedAt: iso(r.startedAt)!, endedAt: iso(r.endedAt), secs: r.endedAt != null ? Math.round((r.endedAt - r.startedAt) / 1000) : null, exitCode: r.exitCode, endedHow: r.endedHow,
-    cpus: r.cpus, cpuMin: r.cpuMin == null ? null : r2(r.cpuMin), planHours: r.planHours == null ? null : r2(r.planHours), heavy: r.heavy,
-    steer: r.steer ? { checks: r.steer.reasons, advised: r.steer.advised, confirm: r.steer.confirm } : null,
-    shards: r.shards?.map((x) => ({
-      name: x.name, box: x.box, size: x.size, units: x.units, memMb: x.memMb, secs: x.secs, code: x.code, ...(x.peakRamMb != null ? { peakRamMb: x.peakRamMb, cpuMean: x.cpuMean, cpuP95: x.cpuP95 } : {}),
-      how: x.how, ...(x.waitSecs != null ? { waitSecs: x.waitSecs } : {}), ...(x.waitGaveUp ? { waitGaveUp: true } : {}), ...(x.log ? { log: x.log } : {}),
-      ...(x.kind === 'ssh' ? { kind: 'ssh' as const, host: x.host! } : {}),
-    })) ?? null,
-  }
-}
-
 const median = (a: number[]) => {
   if (!a.length) return null
   const s = [...a].sort((x, y) => x - y)
   return s[Math.floor(s.length / 2)]
 }
 const r2 = (n: number) => Math.round(n * 100) / 100
+const r4 = (n: number) => Math.round(n * 10000) / 10000
+const r2n = (n: number | null) => (n == null ? null : r2(n))
 
-export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: number; reserveHours?: number; runs?: boolean }): UsageReport {
+/** the installed release (VERSION, written by scripts/install.sh next to the code), else null */
+export function brokerVersion(): string | null {
+  try {
+    return readFileSync(new URL('../../VERSION', import.meta.url), 'utf8').trim() || null
+  } catch {
+    return null
+  }
+}
+
+/** the provider an ssh host bills to: its configured provider, else its name (a host no longer configured too) */
+function hostProvider(cfg: MachineConfig, host: string): string {
+  const h = cfg.ssh.hosts.find((x) => x.name === host)
+  return h ? sshProviderId(h) : host
+}
+const shardHost = (s: UsageShard) => (s.kind === 'ssh' ? (s.host ?? sshHostName(s.box) ?? s.box) : null)
+const shardProvider = (cfg: MachineConfig, s: UsageShard) => (s.kind === 'ssh' ? hostProvider(cfg, shardHost(s)!) : 'boat')
+const eventProvider = (cfg: MachineConfig, e: BoxEventRow) => (isSshRow(e) ? hostProvider(cfg, sshHostName(e.box) ?? e.box) : 'boat')
+
+/** why a run went where it did, as a code (open enum); null on a remote run */
+export function whereReason(whereRan: string, why: string | null): string | null {
+  if (whereRan === 'advised') return 'steered'
+  if (whereRan !== 'local' || !why) return null
+  if (why === 'suite runs local only') return 'suiteLocalOnly'
+  if (why === '--no-boat') return 'remoteOff'
+  if (/^Boat run \S+ not started/.test(why)) return 'remoteNotStarted'
+  if (why === 'Boat is not set up on this machine') return 'remoteNotSetUp'
+  if (why.startsWith('Boat error:')) return 'remoteError'
+  if (why === 'peek: Boat not tried') return 'notTried'
+  return 'remoteUnavailable'
+}
+const whereOf = (whereRan: string) => (whereRan === 'boat' || whereRan === 'ssh' ? 'remote' : whereRan)
+
+/** a run's use per provider: its shards, their busy hours and (Boat) the plan hours they held */
+function runProviders(cfg: MachineConfig, r: UsageRun): UsageRunView['providers'] {
+  const m = new Map<string, { id: string; shards: number; busyHours: number; billedUnits: number | null }>()
+  for (const s of r.shards ?? []) {
+    const id = shardProvider(cfg, s)
+    const p = m.get(id) ?? { id, shards: 0, busyHours: 0, billedUnits: id === 'boat' ? 0 : null }
+    p.shards++
+    p.busyHours += (s.secs ?? 0) / 3600
+    if (p.billedUnits != null) p.billedUnits += shardPlanHours(s.units, s.secs ?? 0)
+    m.set(id, p)
+  }
+  return [...m.values()].map((p) => ({ ...p, busyHours: r2(p.busyHours), billedUnits: r2n(p.billedUnits) }))
+}
+
+export function runView(r: UsageRun, cfg: MachineConfig = MACHINE_DEFAULTS): UsageRunView {
+  const checks = (r.steer?.reasons ?? []).map((x) => ({ name: x.check, mode: x.mode, message: x.message }))
+  return {
+    machine: cfg.boat.hostId, id: r.id, repo: r.repo, worktree: r.root, branch: r.branch, head: r.head, tree: r.tree,
+    suite: r.suite, shape: r.shape, argsN: r.argsN,
+    where: whereOf(r.whereRan), whereReason: whereReason(r.whereRan, r.boatWhy),
+    whereMessage: r.boatWhy ?? (r.whereRan === 'advised' && checks.length ? checks.map((c) => c.message).join('; ') : null),
+    startedAt: iso(r.startedAt)!, endedAt: iso(r.endedAt), secs: r.endedAt != null ? Math.round((r.endedAt - r.startedAt) / 1000) : null, exitCode: r.exitCode, endedHow: r.endedHow,
+    cpus: r.cpus, cpuMin: r2n(r.cpuMin), heavy: r.heavy,
+    checks, advised: r.steer?.advised ?? false, confirm: r.steer?.confirm ?? null,
+    providers: runProviders(cfg, r),
+    shards: (r.shards ?? []).map((x) => ({
+      name: x.name, code: x.code, provider: shardProvider(cfg, x), host: shardHost(x) ?? x.box, box: x.box, size: x.size, units: x.units, memMb: x.memMb,
+      secs: x.secs, peakRamMb: x.peakRamMb ?? null, cpuMean: x.cpuMean ?? null, cpuP95: x.cpuP95 ?? null, how: x.how ?? null,
+      waitSecs: x.waitSecs ?? null, waitGaveUp: !!x.waitGaveUp, log: x.log ?? null,
+    })),
+  }
+}
+
+/** hours and starts from the box events, per provider, UTC day and repo */
+type Acc = { billed: number; up: number; busy: number; starts: number }
+const acc = (): Acc => ({ billed: 0, up: 0, busy: 0, starts: 0 })
+const START_STATES = new Set(['creating', 'resuming'])
+function eventStats(cfg: MachineConfig, events: BoxEventRow[], from: number, to: number): Map<string, Map<string, Map<string, Acc>>> {
+  const out = new Map<string, Map<string, Map<string, Acc>>>()
+  const at = (prov: string, day: string, repo: string) => {
+    const d = out.get(prov) ?? new Map<string, Map<string, Acc>>()
+    out.set(prov, d)
+    const r = d.get(day) ?? new Map<string, Acc>()
+    d.set(day, r)
+    const a = r.get(repo) ?? acc()
+    r.set(repo, a)
+    return a
+  }
+  const byBox = new Map<string, BoxEventRow[]>()
+  for (const e of events) byBox.set(e.box, [...(byBox.get(e.box) ?? []), e])
+  for (const raw of byBox.values()) {
+    // a restart records every box's state again: the same state twice in a row is one stretch
+    const evs = raw.sort((x, y) => x.t - y.t || x.id - y.id).filter((e, i, a) => i === 0 || a[i - 1].state !== e.state || a[i - 1].repo !== e.repo)
+    for (let i = 0; i < evs.length; i++) {
+      const e = evs[i]
+      const prov = eventProvider(cfg, e)
+      const ssh = isSshRow(e)
+      const repo = e.repo ?? '(none)'
+      if (!ssh && START_STATES.has(e.state) && e.t >= from && e.t < to) at(prov, dayOf(e.t), repo).starts++
+      const up = !ssh && UP.has(e.state)
+      const busy = e.state === 'busy'
+      if (!up && !busy) continue
+      let a = Math.max(e.t, from)
+      const b = Math.min(i + 1 < evs.length ? evs[i + 1].t : to, to)
+      while (a < b) {
+        const end = Math.min(b, (Math.floor(a / DAY) + 1) * DAY)
+        const h = (end - a) / 3_600_000
+        const x = at(prov, dayOf(a), repo)
+        if (up) {
+          x.up += h
+          x.billed += h * (SIZE_RATE[e.size] ?? 1)
+        }
+        if (busy) x.busy += h
+        a = end
+      }
+    }
+  }
+  return out
+}
+const sumAcc = (xs: Iterable<Acc>): Acc => {
+  const s = acc()
+  for (const x of xs) {
+    s.billed += x.billed
+    s.up += x.up
+    s.busy += x.busy
+    s.starts += x.starts
+  }
+  return s
+}
+
+type ProvInfo = { id: string; kind: string; billing: Billing; conf: ProviderConfig | undefined }
+
+function billingOf(kind: string, conf: BillingConfig | undefined, period: Billing['period']): Billing {
+  const def = kind === 'boat' ? { model: 'plan', unit: 'planHour', billsIdle: true } : { model: 'flat', unit: null, billsIdle: false }
+  return { model: conf?.model ?? def.model, unit: conf?.unit !== undefined ? conf.unit : def.unit, billsIdle: conf?.billsIdle ?? def.billsIdle, period, price: conf?.price ?? null }
+}
+/** a provider's figures from its stats: Boat bills plan hours of up time; another provider bills its busy hours only
+ *  when its billing has a unit (null: a flat price) */
+function figures(p: ProvInfo, a: Acc): { billed: number | null; up: number | null; starts: number | null; cost: Money | null } {
+  const billed = p.kind === 'boat' ? a.billed : p.billing.unit ? a.busy : null
+  const price = p.billing.price
+  return {
+    billed, up: p.kind === 'boat' ? a.up : null, starts: p.kind === 'boat' ? a.starts : null,
+    cost: price && price.per === 'unit' && billed != null ? { currency: price.currency, amount: r4(billed * price.amount) } : null,
+  }
+}
+
+const monthStart = (t: number) => {
+  const d = new Date(t)
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)
+}
+const nextMonth = (t: number) => {
+  const d = new Date(monthStart(t))
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)
+}
+/** the same time one month before, the day clamped to that month's last (Mar 31 → Feb 28) */
+const monthBefore = (t: number) => {
+  const d = new Date(t)
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 0)).getUTCDate()
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, Math.min(d.getUTCDate(), last), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds())
+}
+
+/** the budget steer check's effective mode: the check's own (or its default), at most steer.mode */
+function budgetMode(cfg: MachineConfig): string {
+  const rank = { off: 0, log: 1, advise: 2 } as Record<string, number>
+  const own = cfg.steer.checks.budget ?? STEER_CHECK_DEFAULTS.budget ?? cfg.steer.mode
+  return rank[own] <= rank[cfg.steer.mode] ? own : cfg.steer.mode
+}
+
+function meterState(used: number | null, p: MeterPolicy | null): string | null {
+  if (!p || used == null || (p.target == null && p.cap == null)) return null
+  if (p.cap != null && used > p.cap) return 'overCap'
+  if (p.target != null && used > p.target) return 'overTarget'
+  return 'ok'
+}
+function mkMeter(o: Omit<Meter, 'left' | 'state' | 'providerLimit' | 'policy'> & { left?: number | null; providerLimit?: number | null; policy?: MeterPolicy | null }): Meter {
+  const policy = o.policy ?? null
+  const providerLimit = o.providerLimit ?? null
+  const used = o.used == null ? null : o.unit === 'start' ? o.used : o.metric === 'cost' ? r4(o.used) : r2(o.used)
+  const ceiling = policy?.cap ?? providerLimit
+  const left = o.left !== undefined ? o.left : ceiling != null && used != null ? r2(Math.max(0, ceiling - used)) : null
+  return { metric: o.metric, unit: o.unit, scope: o.scope, window: o.window, used, left, providerLimit, policy, state: meterState(used, policy), source: o.source, at: o.at }
+}
+const configPolicy = (l: LimitConfig): MeterPolicy => ({ target: l.target, cap: l.cap, overCap: l.overCap, reserve: null, enforced: false })
+
+export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: number; runs?: boolean; cfg?: MachineConfig; brokerVersion?: string | null }): UsageReport {
+  const cfg = o.cfg ?? MACHINE_DEFAULTS
   const now = o.now ?? Date.now()
+  const at = iso(now)!
   const from = (Math.floor(now / DAY) - (o.days - 1)) * DAY
+  const dayStart = Math.floor(now / DAY) * DAY
   const want = (repo: string) => !o.repo || repo.toLowerCase() === o.repo.toLowerCase()
-  const runs = db.runsSince(from).filter((r) => want(r.repo))
-  const days = new Map<string, Record<string, Bucket>>()
-  const at = (day: string, repo: string) => {
-    const d = days.get(day) ?? {}
+  const allRuns = db.runsSince(from)
+  const runs = allRuns.filter((r) => want(r.repo))
+  const plan = db.lastPlan()
+
+  // the providers: Boat, the configured ssh providers, and any other seen in the window
+  const boatPeriod = plan?.periodEnd ? { start: iso(monthBefore(plan.periodEnd))!, end: iso(plan.periodEnd)! } : null
+  // ssh providers: no billing period is known (null); a 'period' limit there reads null
+  const calPeriod = null
+  const provs = new Map<string, ProvInfo>()
+  const hosts = new Map<string, Set<string>>()
+  const addProv = (id: string, kind: string) => {
+    if (!provs.has(id)) provs.set(id, { id, kind, conf: cfg.providers[id], billing: billingOf(kind, cfg.providers[id]?.billing, kind === 'boat' ? boatPeriod : calPeriod) })
+    if (!hosts.has(id)) hosts.set(id, new Set())
+  }
+  addProv('boat', 'boat')
+  for (const h of cfg.ssh.hosts) {
+    addProv(sshProviderId(h), 'ssh')
+    hosts.get(sshProviderId(h))!.add(h.name)
+  }
+  const configured = new Set(provs.keys())
+
+  const periodStart = (p: ProvInfo) => (p.billing.period ? Date.parse(p.billing.period.start) : null)
+  const earliest = Math.min(from, monthStart(now), ...[...provs.values()].map((p) => periodStart(p) ?? from))
+  const events = db.boxEventsSince(earliest)
+  for (const e of events)
+    if (isSshRow(e) && e.t >= from) {
+      const id = eventProvider(cfg, e)
+      addProv(id, 'ssh')
+      hosts.get(id)!.add(sshHostName(e.box) ?? e.box)
+    }
+  for (const r of allRuns)
+    for (const s of r.shards ?? [])
+      if (s.kind === 'ssh') {
+        const id = shardProvider(cfg, s)
+        addProv(id, 'ssh')
+        hosts.get(id)!.add(shardHost(s)!)
+      }
+
+  // window use from the box events (machine meters)
+  const windowAcc = (id: string, a: number, b: number) => sumAcc([...(eventStats(cfg, events, a, b).get(id)?.values() ?? [])].flatMap((d) => [...d.values()]))
+  const usedOf = (p: ProvInfo, metric: string, a: number, b: number): number | null => {
+    const w = windowAcc(p.id, a, b)
+    const f = figures(p, w)
+    if (metric === 'billedUnits') return f.billed
+    if (metric === 'busyHours') return w.busy
+    if (metric === 'upHours') return f.up
+    if (metric === 'starts') return f.starts
+    if (metric === 'cost') return f.cost?.amount ?? null
+    return null
+  }
+  const unitOf = (p: ProvInfo, metric: string) =>
+    metric === 'billedUnits' ? (p.billing.unit ?? 'hour') : metric === 'starts' ? 'start' : metric === 'cost' ? (p.billing.price?.currency ?? 'XXX') : 'hour'
+  const windowOf = (p: ProvInfo, size: string): [number, number] | null => {
+    if (size === 'hour') return [Math.floor(now / 3_600_000) * 3_600_000, (Math.floor(now / 3_600_000) + 1) * 3_600_000]
+    if (size === 'day') return [dayStart, dayStart + DAY]
+    if (size === 'month') return [monthStart(now), nextMonth(now)]
+    if (size === 'period') return p.billing.period ? [Date.parse(p.billing.period.start), Date.parse(p.billing.period.end)] : null
+    return null
+  }
+  /** a machine meter for this machine's use in a window, with a configured limit's policy (or `policy`) */
+  const machineMeter = (p: ProvInfo, metric: string, size: string, policy: MeterPolicy | null): Meter => {
+    const w = windowOf(p, size)
+    return mkMeter({
+      metric, unit: unitOf(p, metric), scope: 'machine', window: { size, rolling: false, start: w ? iso(w[0]) : null, end: w ? iso(w[1]) : null },
+      used: w ? usedOf(p, metric, w[0], Math.min(w[1], now)) : null, policy, source: 'computed', at,
+    })
+  }
+
+  const providers: ProviderView[] = [...provs.values()].map((p) => {
+    const limits = [...(p.conf?.limits ?? [])]
+    const take = (metric: string, size: string) => {
+      const i = limits.findIndex((l) => l.metric === metric && l.window === size)
+      return i < 0 ? null : limits.splice(i, 1)[0]
+    }
+    const meters: Meter[] = []
+    const funds: Fund[] = []
+    let pAt: string | null = null
+    const details: Record<string, unknown> = {}
+    if (p.kind === 'boat') {
+      if (plan) {
+        pAt = iso(plan.t)
+        details.activeBoxes = plan.active
+        funds.push({ kind: 'plan', unit: 'planHour', left: r2(plan.hoursLeft), total: r2n(plan.planHours ?? null), expiresAt: iso(plan.periodEnd) })
+        if (plan.walletHours != null) funds.push({ kind: 'wallet', unit: 'planHour', left: r2(plan.walletHours), total: null, expiresAt: null })
+        const st = plan.starts
+        const reserve: MeterPolicy = { target: null, cap: null, overCap: null, reserve: cfg.boat.startsReserve, enforced: true }
+        for (const size of ['minute', 'hour', 'day'] as const) {
+          const w0 = st?.[size]
+          // a window Boat left out (all null) is not a row
+          const w = w0 && (w0.used != null || w0.remaining != null || w0.limit != null) ? w0 : null
+          if (!w && !(size === 'day' && plan.startsUsed != null)) continue
+          meters.push(mkMeter({
+            metric: 'starts', unit: 'start', scope: 'account', window: { size, rolling: null, start: null, end: null },
+            used: w ? w.used : plan.startsUsed, left: w ? w.remaining : null, providerLimit: w ? w.limit : null,
+            policy: size === 'day' ? reserve : null, source: 'provider', at: pAt,
+          }))
+        }
+      }
+      const sc = take('starts', 'day')
+      meters.push(machineMeter(p, 'starts', 'day', sc ? configPolicy(sc) : null))
+      if (plan) {
+        const total = plan.planHours ?? null
+        meters.push(mkMeter({
+          metric: 'billedUnits', unit: 'planHour', scope: 'account', window: { size: 'period', rolling: false, start: boatPeriod?.start ?? null, end: boatPeriod?.end ?? null },
+          used: total != null ? Math.max(0, total - plan.hoursLeft) : null, left: r2(plan.hoursLeft), providerLimit: r2n(total), source: 'provider', at: pAt,
+        }))
+        if (plan.last24hHours != null)
+          meters.push(mkMeter({
+            metric: 'billedUnits', unit: 'planHour', scope: 'account', window: { size: 'day', rolling: true, start: iso(plan.t - DAY), end: pAt },
+            used: plan.last24hHours, source: 'provider', at: pAt,
+          }))
+      }
+      // the day target (steer's budget check) is the day row's target; a configured limit's target replaces it
+      const target = dayTarget(db, now, cfg.steer.reserveHours)
+      const bc = take('billedUnits', 'day')
+      const bp: MeterPolicy | null =
+        bc ? { ...configPolicy(bc), target: bc.target ?? r2n(target) } : target != null ? { target: r2(target), cap: null, overCap: null, reserve: null, enforced: budgetMode(cfg) === 'advise' } : null
+      meters.push(machineMeter(p, 'billedUnits', 'day', bp))
+    }
+    const bh = take('busyHours', 'day')
+    meters.push(machineMeter(p, 'busyHours', 'day', bh ? configPolicy(bh) : null))
+    for (const l of limits) meters.push(machineMeter(p, l.metric, l.window, configPolicy(l)))
+    return {
+      id: p.id, kind: p.kind, account: p.conf?.account ?? 'default', configured: configured.has(p.id), at: pAt,
+      billing: p.billing, funds, meters, hosts: [...(hosts.get(p.id) ?? [])].sort().map((id) => ({ id })), details,
+    }
+  })
+
+  // days: runs and box events per UTC day, provider and repo (narrowed by --repo)
+  const stats = eventStats(cfg, events, from, now)
+  type DP = { runs: number; shards: number; acc: Acc }
+  type DR = { runs: number; failed: number; cpuMin: number; where: WhereCounts; prov: Map<string, { runs: number; acc: Acc; runBilled: number }> }
+  const days = new Map<string, { prov: Map<string, DP>; repos: Map<string, DR> }>()
+  const dayAt = (day: string) => {
+    const d = days.get(day) ?? { prov: new Map(), repos: new Map() }
     days.set(day, d)
-    return (d[repo] ??= bucket())
+    return d
+  }
+  const dp = (day: string, id: string) => {
+    const d = dayAt(day)
+    const x = d.prov.get(id) ?? { runs: 0, shards: 0, acc: acc() }
+    d.prov.set(id, x)
+    return x
+  }
+  const dr = (day: string, repo: string) => {
+    const d = dayAt(day)
+    const x = d.repos.get(repo) ?? { runs: 0, failed: 0, cpuMin: 0, where: { remote: 0, local: 0, advised: 0 }, prov: new Map() }
+    d.repos.set(repo, x)
+    return x
+  }
+  const drp = (x: DR, id: string) => {
+    const y = x.prov.get(id) ?? { runs: 0, acc: acc(), runBilled: 0 }
+    x.prov.set(id, y)
+    return y
   }
   for (const r of runs) {
-    const b = at(dayOf(r.startedAt), r.repo)
-    b.runs++
-    if (r.whereRan === 'boat') b.boat++
-    else if (r.whereRan === 'ssh') b.ssh++
-    else if (r.whereRan === 'local') b.local++
-    if (r.exitCode != null && r.exitCode !== 0) b.failed++
-    b.cpuMin += r.cpuMin ?? 0
-    b.shardHours += r.planHours ?? 0
+    const day = dayOf(r.startedAt)
+    const x = dr(day, r.repo)
+    x.runs++
+    const w = whereOf(r.whereRan)
+    if (w === 'remote' || w === 'local' || w === 'advised') x.where[w]++
+    if (r.exitCode != null && r.exitCode !== 0) x.failed++
+    x.cpuMin += r.cpuMin ?? 0
+    for (const rp of runProviders(cfg, r)) {
+      const y = dp(day, rp.id)
+      y.runs++
+      y.shards += rp.shards
+      drp(x, rp.id).runs++
+    }
   }
-  const events = db.boxEventsSince(from)
-  for (const [day, repos] of boxHours(events, from, now)) for (const [repo, h] of repos) if (want(repo)) at(day, repo).boxHours += h
-  for (const [day, repos] of boxHours(events, from, now, true)) for (const [repo, h] of repos) if (want(repo)) at(day, repo).sshHours += h
-  for (const d of days.values()) for (const b of Object.values(d)) Object.assign(b, { cpuMin: r2(b.cpuMin), shardHours: r2(b.shardHours), boxHours: r2(b.boxHours), sshHours: r2(b.sshHours) })
+  for (const [id, byDay] of stats)
+    for (const [day, repos] of byDay)
+      for (const [repo, a] of repos) {
+        if (!want(repo)) continue
+        const s = sumAcc([dp(day, id).acc, a])
+        dp(day, id).acc = s
+        const y = drp(dr(day, repo), id)
+        y.acc = sumAcc([y.acc, a])
+      }
+  const provInfo = (id: string) => provs.get(id) ?? { id, kind: 'ssh', conf: undefined, billing: billingOf('ssh', undefined, calPeriod) }
+  const usageDays: UsageDay[] = [...days.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([day, d]) => {
+      const dps: DayProvider[] = [...d.prov.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([id, x]) => {
+        const f = figures(provInfo(id), x.acc)
+        return { id, runs: x.runs, shards: x.shards, busyHours: r2(x.acc.busy), upHours: r2n(f.up), billedUnits: r2n(f.billed), starts: f.starts, cost: f.cost }
+      })
+      const cost = new Map<string, number>()
+      for (const x of dps) if (x.cost) cost.set(x.cost.currency, (cost.get(x.cost.currency) ?? 0) + x.cost.amount)
+      return {
+        day,
+        totals: { busyHours: r2(dps.reduce((n, x) => n + x.busyHours, 0)), cost: [...cost].map(([currency, amount]) => ({ currency, amount: r4(amount) })) },
+        providers: dps,
+        repos: [...d.repos.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([repo, x]) => ({
+          repo, runs: x.runs, failed: x.failed, cpuMin: r2(x.cpuMin), where: x.where,
+          providers: [...x.prov.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([id, y]) => ({ id, runs: y.runs, busyHours: r2(y.acc.busy), billedUnits: r2n(figures(provInfo(id), y.acc).billed) })),
+        })),
+      }
+    })
 
+  // suites: cost per repo, suite and shape, costliest first
   const keys = new Map<string, UsageRun[]>()
   for (const r of runs) {
     const k = `${r.repo}\u0000${r.suite}\u0000${r.shape}`
@@ -248,95 +635,116 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
   }
   const suites = [...keys.entries()].map(([k, rs]) => {
     const [repo, suite, shape] = k.split('\u0000')
+    const where: WhereCounts = { remote: 0, local: 0, advised: 0 }
+    const prov = new Map<string, { id: string; runs: number; billedUnits: number | null }>()
+    for (const r of rs) {
+      const w = whereOf(r.whereRan)
+      if (w === 'remote' || w === 'local' || w === 'advised') where[w]++
+      for (const rp of runProviders(cfg, r)) {
+        const y = prov.get(rp.id) ?? { id: rp.id, runs: 0, billedUnits: rp.billedUnits == null ? null : 0 }
+        y.runs++
+        if (y.billedUnits != null) y.billedUnits = r2(y.billedUnits + (rp.billedUnits ?? 0))
+        prov.set(rp.id, y)
+      }
+    }
     const done = rs.filter((r) => r.cpuMin != null)
     return {
-      repo, suite, shape, runs: rs.length, medianCpuMin: median(done.map((r) => r.cpuMin!)),
-      shardHours: r2(rs.reduce((n, r) => n + (r.planHours ?? 0), 0)), boat: rs.filter((r) => r.whereRan === 'boat').length, local: rs.filter((r) => r.whereRan === 'local').length,
-      heavy: rs.find((r) => r.heavy != null)?.heavy ?? null,
+      repo, suite, shape, runs: rs.length, medianCpuMin: median(done.map((r) => r.cpuMin!)), heavy: rs.find((r) => r.heavy != null)?.heavy ?? null,
+      where, providers: [...prov.values()].sort((a, b) => a.id.localeCompare(b.id)),
     }
-  }).sort((a, b) => b.shardHours - a.shardHours || (b.medianCpuMin ?? 0) - (a.medianCpuMin ?? 0))
+  })
+  const billedSum = (s: UsageSuite) => s.providers.reduce((n, p) => n + (p.billedUnits ?? 0), 0)
+  suites.sort((a, b) => billedSum(b) - billedSum(a) || (b.medianCpuMin ?? 0) - (a.medianCpuMin ?? 0))
 
-  const today = dayOf(now)
-  const todayEvents = db.boxEventsSince(Math.floor(now / DAY) * DAY)
-  const all = boxHours(todayEvents, Math.floor(now / DAY) * DAY, now).get(today)
-  const sshAll = boxHours(todayEvents, Math.floor(now / DAY) * DAY, now, true).get(today)
-  const p: PlanRow | null = db.lastPlan()
-  const target = dayTarget(db, now, o.reserveHours ?? 0)
-  const st = new Map<string, UsageReport['steer'][number]>()
+  const st = new Map<string, UsageCheck>()
   for (const r of runs)
     for (const x of r.steer?.reasons ?? []) {
       const k = `${r.repo}\u0000${x.check}`
-      const e = st.get(k) ?? { repo: r.repo, check: x.check, advised: 0, wouldAdvise: 0, confirmed: 0 }
+      const e = st.get(k) ?? { repo: r.repo, name: x.check, advised: 0, wouldAdvise: 0, confirmed: 0 }
       if (r.whereRan === 'advised') e.advised++
       else if (r.steer!.confirm) e.confirmed++
       else e.wouldAdvise++
       st.set(k, e)
     }
+
   return {
-    ...(o.runs ? { runs: [...runs].reverse().map(runView) } : {}),
-    // the pool is shared: every repo's runs and boxes (--repo does not narrow it)
-    pool: poolDays(o.repo ? db.runsSince(from) : runs, db.boxEventsSince(from), from, now),
-    steer: [...st.values()],
-    from: dayOf(from), to: today,
-    days: [...days.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([day, repos]) => ({ day, repos })),
+    schema: USAGE_SCHEMA, generatedAt: at, brokerVersion: o.brokerVersion !== undefined ? o.brokerVersion : brokerVersion(),
+    machine: { id: cfg.boat.hostId }, dayBoundary: 'UTC', from: dayOf(from), to: dayOf(now),
+    providers,
+    days: usageDays,
     suites,
-    today: {
-      day: today,
-      boxHours: r2([...(all?.values() ?? [])].reduce((n, h) => n + h, 0)),
-      sshHours: r2([...(sshAll?.values() ?? [])].reduce((n, h) => n + h, 0)),
-      target: target == null ? null : r2(target),
-      hoursLeft: p ? r2(p.hoursLeft) : null,
-      walletHours: p?.walletHours != null ? r2(p.walletHours) : null,
-      daysLeft: p?.periodEnd ? r2(Math.max(0, (p.periodEnd - now) / DAY)) : null,
-      boatLast24h: p?.last24hHours != null ? r2(p.last24hHours) : null,
-      at: p?.t ?? null,
-    },
+    checks: [...st.values()],
+    // the pool is shared: every repo's runs and boxes (--repo does not narrow it)
+    pools: poolDays(o.repo ? allRuns : runs, events, from, now).map((d) => ({ provider: 'boat', ...d })),
+    ...(o.runs ? { runs: [...runs].reverse().map((r) => runView(r, cfg)) } : {}),
   }
 }
 
+const fmt = (n: number | null, d = 1) => (n == null ? '-' : n.toFixed(d))
+
 export function formatUsage(u: UsageReport): string {
   const L: string[] = []
-  L.push(`test-broker usage ${u.from} .. ${u.to} (plan hours: 1 = a default box for an hour; large = 2/h)`)
+  L.push(`test-broker usage ${u.from} .. ${u.to} (UTC days; machine ${u.machine.id})`)
   L.push('')
-  // the ssh columns only when an ssh host ran something in the window (#42)
-  const ssh = u.days.some((d) => Object.values(d.repos).some((b) => b.ssh || b.sshHours))
-  L.push(`day         repo                               runs  boat local fail  cpu-min  shard-h  box-h${ssh ? '   ssh  ssh-h' : ''}`)
+  const ids = [...new Set(u.days.flatMap((d) => d.providers.map((p) => p.id)))].sort()
+  const unitOf = (id: string) => u.providers.find((p) => p.id === id)?.billing.unit ?? null
+  const col = (id: string) => `${id} ${unitOf(id) === 'planHour' ? 'plan-h' : unitOf(id) ? `${unitOf(id)}s` : 'busy-h'}`
+  L.push(`day         repo                               runs remote local fail  cpu-min${ids.map((id) => `  ${col(id).padStart(Math.max(10, col(id).length))}`).join('')}`)
   for (const d of u.days)
-    for (const [repo, b] of Object.entries(d.repos).sort(([, x], [, y]) => y.boxHours - x.boxHours))
-      L.push(`${d.day}  ${repo.padEnd(34)} ${String(b.runs).padStart(4)} ${String(b.boat).padStart(5)} ${String(b.local).padStart(5)} ${String(b.failed).padStart(4)} ${b.cpuMin.toFixed(0).padStart(8)} ${b.shardHours.toFixed(1).padStart(8)} ${b.boxHours.toFixed(1).padStart(6)}${ssh ? ` ${String(b.ssh).padStart(5)} ${b.sshHours.toFixed(1).padStart(6)}` : ''}`)
+    for (const r of d.repos) {
+      const cell = (id: string) => {
+        const p = r.providers.find((x) => x.id === id)
+        const v = p ? (p.billedUnits ?? p.busyHours) : null
+        return `  ${fmt(v).padStart(Math.max(10, col(id).length))}`
+      }
+      L.push(`${d.day}  ${r.repo.padEnd(34)} ${String(r.runs).padStart(4)} ${String(r.where.remote).padStart(6)} ${String(r.where.local).padStart(5)} ${String(r.failed).padStart(4)} ${r.cpuMin.toFixed(0).padStart(8)}${ids.map(cell).join('')}`)
+    }
   L.push('')
-  L.push('costliest suites (repo, suite, shape): runs, median cpu-min, shard plan hours')
+  L.push('costliest suites (repo, suite, shape): runs, median cpu-min, billed per provider (shards only)')
   for (const s of u.suites.slice(0, 15))
-    L.push(`  ${`${s.repo} ${s.suite} (${s.shape})${s.heavy ? ' heavy' : ''}`.padEnd(58)} ${String(s.runs).padStart(4)}  ${s.medianCpuMin == null ? '   -' : s.medianCpuMin.toFixed(1).padStart(6)}  ${s.shardHours.toFixed(1).padStart(6)}`)
-  if (u.steer.length) {
+    L.push(`  ${`${s.repo} ${s.suite} (${s.shape})${s.heavy ? ' heavy' : ''}`.padEnd(58)} ${String(s.runs).padStart(4)}  ${s.medianCpuMin == null ? '     -' : s.medianCpuMin.toFixed(1).padStart(6)}  ${s.providers.map((p) => `${p.id} ${fmt(p.billedUnits)}`).join(', ') || '-'}`)
+  if (u.checks.length) {
     L.push('')
     L.push('steering: advised (not run) / would advise (log mode, ran) / confirmed (ran on a reason)')
-    for (const x of u.steer) L.push(`  ${`${x.repo} ${x.check}`.padEnd(48)} ${String(x.advised).padStart(4)} ${String(x.wouldAdvise).padStart(4)} ${String(x.confirmed).padStart(4)}`)
+    for (const x of u.checks) L.push(`  ${`${x.repo} ${x.name}`.padEnd(48)} ${String(x.advised).padStart(4)} ${String(x.wouldAdvise).padStart(4)} ${String(x.confirmed).padStart(4)}`)
   }
-  if (u.pool.length) {
+  if (u.pools.length) {
     L.push('')
-    L.push('Boat pool (plan hours): starts, waits (median s, gave up), busy, idle gap / tail / early tail, idle share, early stops (then a start in 10 min)')
-    for (const p of u.pool) {
+    L.push('pools (plan hours): starts, waits (median s, gave up), busy, idle gap / tail / early tail, idle share, early stops (then a start in 10 min)')
+    for (const p of u.pools) {
       const h = p.hours
-      L.push(`  ${p.day}  starts ${String(p.starts).padStart(4)}  waits ${String(p.waits).padStart(4)} (${p.waitMedianSec ?? '-'} s, ${p.gaveUp} gave up)  busy ${h.busy.toFixed(1).padStart(6)}  idle ${h.gap.toFixed(1)} / ${h.tail.toFixed(1)} / ${h.earlyTail.toFixed(1)}  ${h.idleShare == null ? '-' : `${Math.round(h.idleShare * 100)}%`}  early stops ${p.earlyStops} (${p.earlyStopsThenStart})`)
+      L.push(`  ${p.provider} ${p.day}  starts ${String(p.starts).padStart(4)}  waits ${String(p.waits).padStart(4)} (${p.waitMedianSec ?? '-'} s, ${p.gaveUp} gave up)  busy ${h.busy.toFixed(1).padStart(6)}  idle ${h.gap.toFixed(1)} / ${h.tail.toFixed(1)} / ${h.earlyTail.toFixed(1)}  ${h.idleShare == null ? '-' : `${Math.round(h.idleShare * 100)}%`}  early stops ${p.earlyStops} (${p.earlyStopsThenStart})`)
     }
   }
-  const t = u.today
   L.push('')
-  L.push(
-    `today (${t.day} UTC): ${t.boxHours.toFixed(1)} box hours` +
-      (t.target != null ? ` of a ${t.target.toFixed(1)} h daily target (${t.hoursLeft} plan h${t.walletHours != null ? ` + ${t.walletHours} wallet h` : ''} left over ${t.daysLeft} days)` : ' (no plan snapshot yet)') +
-      (t.boatLast24h != null ? `; Boat's own last 24 h: ${t.boatLast24h} h` : '') +
-      (t.sshHours ? `; ssh hosts busy ${t.sshHours.toFixed(1)} h (no Boat cost)` : ''),
-  )
+  L.push('providers now:')
+  for (const p of u.providers) {
+    L.push(`  ${p.id} (${p.kind}, account ${p.account}${p.configured ? '' : ', not configured'}; billing ${p.billing.model}${p.billing.unit ? ` in ${p.billing.unit}s` : ''}${p.at ? `; as of ${p.at.slice(0, 16).replace('T', ' ')} UTC` : ''})`)
+    for (const f of p.funds) L.push(`    ${f.kind}: ${fmt(f.left)} ${f.unit} left${f.total != null ? ` of ${fmt(f.total)}` : ''}${f.expiresAt ? ` until ${f.expiresAt.slice(0, 10)}` : ''}`)
+    for (const m of p.meters) {
+      const pol = m.policy
+      const parts = [
+        m.used != null ? `${m.unit === 'start' ? m.used : fmt(m.used, 2)} used` : null,
+        m.left != null ? `${m.unit === 'start' ? m.left : fmt(m.left, 2)} left` : null,
+        m.providerLimit != null ? `limit ${m.providerLimit}` : null,
+        pol?.target != null ? `target ${pol.target}` : null,
+        pol?.cap != null ? `cap ${pol.cap} (${pol.overCap}${pol.enforced ? '' : ', not enforced'})` : null,
+        pol?.reserve != null ? `reserve ${pol.reserve}` : null,
+        m.state && m.state !== 'ok' ? m.state : null,
+      ].filter(Boolean)
+      L.push(`    ${m.metric} ${m.window.rolling ? 'last 24 h' : `per ${m.window.size}`} (${m.scope}, ${m.unit}): ${parts.join(', ') || '-'}`)
+    }
+  }
   return L.join('\n')
 }
 
 export function formatRuns(runs: UsageRunView[]): string {
-  const L = ['runs, newest first: started (UTC), repo, suite (shape), where, exit, secs, cpu-min, steering, worktree']
-  for (const r of runs)
+  const L = ['runs, newest first: started (UTC), repo, suite (shape), where (providers), exit, secs, cpu-min, steering, worktree']
+  for (const r of runs) {
+    const where = r.providers.length ? `${r.where} (${r.providers.map((p) => p.id).join('+')})` : r.where
     L.push(
-      `  ${r.startedAt.slice(5, 16).replace('T', ' ')}  ${r.repo.padEnd(28)} ${`${r.suite} (${r.shape})${r.heavy ? ' heavy' : ''}`.padEnd(36)} ${r.where.padEnd(7)} ${String(r.exitCode ?? '-').padStart(3)} ${String(r.secs ?? '-').padStart(5)} ${(r.cpuMin == null ? '-' : r.cpuMin.toFixed(1)).padStart(7)}  ${r.steer?.checks.length ? `${r.steer.advised ? 'advised' : r.steer.confirm ? 'confirmed' : 'would advise'}:${r.steer.checks.map((c) => c.check).join(',')}` : '-'}  ${r.worktree}`,
+      `  ${r.startedAt.slice(5, 16).replace('T', ' ')}  ${r.repo.padEnd(28)} ${`${r.suite} (${r.shape})${r.heavy ? ' heavy' : ''}`.padEnd(36)} ${where.padEnd(16)} ${String(r.exitCode ?? '-').padStart(3)} ${String(r.secs ?? '-').padStart(5)} ${(r.cpuMin == null ? '-' : r.cpuMin.toFixed(1)).padStart(7)}  ${r.checks.length ? `${r.advised ? 'advised' : r.confirm ? 'confirmed' : 'would advise'}:${r.checks.map((c) => c.name).join(',')}` : '-'}  ${r.worktree}`,
     )
+  }
   return L.join('\n')
 }

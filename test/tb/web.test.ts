@@ -121,6 +121,7 @@ test('web: usage reads runs.db; bad days and repo are refused', async (t) => {
   const r = await fetch(`${s.base}/api/usage?days=1&runs=1`, { headers: h })
   assert.equal(r.status, 200)
   const u = await r.json()
+  assert.equal(u.schema, 'test-broker-usage/2')
   assert.equal(u.runs[0].id, 'r1')
   assert.equal((await fetch(`${s.base}/api/usage?days=0`, { headers: h })).status, 400)
   assert.equal((await fetch(`${s.base}/api/usage?repo=nope`, { headers: h })).status, 400)

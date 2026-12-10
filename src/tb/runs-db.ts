@@ -9,7 +9,7 @@ type R = Record<string, any>
 // snapshots of `boat limits`. Additive only (CREATE IF NOT EXISTS, ADD COLUMN) under its own user_version; a newer
 // file than the code refuses. Times are ms since the epoch.
 
-export const RUNS_VERSION = 4
+export const RUNS_VERSION = 5
 
 /** runs that ended with nothing (or not all) of the suite run for a reason of test-broker's or Boat's: a Boat run that
  *  never started (exit 3), a broker error (exit 2), a run cut by a daemon restart. Steering never counts them as heavy
@@ -74,7 +74,9 @@ CREATE TABLE IF NOT EXISTS plan (
   last24h_hours REAL,
   starts_used INTEGER,
   active INTEGER,
-  wallet_hours REAL
+  wallet_hours REAL,
+  plan_hours REAL,
+  starts TEXT
 );
 `
 
@@ -131,7 +133,12 @@ export type BoxProbeRow = {
   repoSecs: number | null; repoMb: number | null; freeGb: number | null; memMb: number | null; ioSome: number | null; load1: number | null
   ok: boolean; faults: string[]
 }
-export type PlanRow = { t: number; hoursLeft: number; periodEnd: number | null; last24hHours: number | null; startsUsed: number | null; active: number | null; walletHours?: number | null }
+export type PlanRow = {
+  t: number; hoursLeft: number; periodEnd: number | null; last24hHours: number | null; startsUsed: number | null; active: number | null; walletHours?: number | null
+  planHours?: number | null; starts?: PlanStarts | null
+}
+type StartWindowRow = { used: number | null; remaining: number | null; limit: number | null }
+export type PlanStarts = { day: StartWindowRow; hour: StartWindowRow; minute: StartWindowRow }
 
 const usageRow = (x: R): UsageRun => ({
   id: x.id as string, repo: x.repo as string, root: x.root as string, branch: x.branch as string | null, head: x.head as string | null, tree: x.tree as string | null,
@@ -164,6 +171,9 @@ export class RunsDb {
       // v3: the wallet's hours next to the plan's (they pay once the plan is used up)
       const pcols = new Set((db.prepare('PRAGMA table_info(plan)').all() as R[]).map((c) => c.name as string))
       if (!pcols.has('wallet_hours')) db.exec('ALTER TABLE plan ADD COLUMN wallet_hours REAL')
+      // v5: the plan's included hours, and the start windows (used, remaining, limit per day, hour, minute)
+      if (!pcols.has('plan_hours')) db.exec('ALTER TABLE plan ADD COLUMN plan_hours REAL')
+      if (!pcols.has('starts')) db.exec('ALTER TABLE plan ADD COLUMN starts TEXT')
       // v4: why a box stopped (the warm pool's early stops: 'idle (past the warm target)')
       const ecols = new Set((db.prepare('PRAGMA table_info(box_events)').all() as R[]).map((c) => c.name as string))
       if (!ecols.has('reason')) db.exec('ALTER TABLE box_events ADD COLUMN reason TEXT')
@@ -251,8 +261,8 @@ export class RunsDb {
     this.raw.prepare('INSERT INTO box_events (t, box, size, state, repo, reason) VALUES (?, ?, ?, ?, ?, ?)').run(e.t, e.box, e.size, e.state, e.repo, e.reason ?? null)
   }
   plan(p: PlanRow) {
-    this.raw.prepare('INSERT OR REPLACE INTO plan (t, hours_left, period_end, last24h_hours, starts_used, active, wallet_hours) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(p.t, p.hoursLeft, p.periodEnd, p.last24hHours, p.startsUsed, p.active, p.walletHours ?? null)
+    this.raw.prepare('INSERT OR REPLACE INTO plan (t, hours_left, period_end, last24h_hours, starts_used, active, wallet_hours, plan_hours, starts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(p.t, p.hoursLeft, p.periodEnd, p.last24hHours, p.startsUsed, p.active, p.walletHours ?? null, p.planHours ?? null, p.starts ? JSON.stringify(p.starts) : null)
   }
   /** runs started in [from, to), oldest first */
   runsBetween(from: number, to: number): UsageRun[] {
@@ -278,6 +288,8 @@ export class RunsDb {
     return (this.raw.prepare('SELECT * FROM plan WHERE t >= ? ORDER BY t').all(t) as R[]).map((x) => ({
       t: x.t as number, hoursLeft: x.hours_left as number, periodEnd: x.period_end as number | null, last24hHours: x.last24h_hours as number | null, startsUsed: x.starts_used as number | null, active: x.active as number | null,
       walletHours: (x.wallet_hours as number | null) ?? null,
+      planHours: (x.plan_hours as number | null) ?? null,
+      starts: x.starts ? (JSON.parse(x.starts as string) as PlanStarts) : null,
     }))
   }
   lastPlan(): PlanRow | null {

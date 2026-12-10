@@ -71,22 +71,43 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   advised ask), suite, shape `whole`/`narrowed`, where it ran and why, exit code, CPUs × time, and per Boat shard its
   box, units, seconds and the `resources:` line), each pool box's
   state changes, and a `boat limits` snapshot every 15 min. Plan hours: 1 = 4 CPUs for an hour (a default box; a
-  large one costs 2 an hour). `test-broker usage` prints per day and repo: runs, CPU-minutes, shard plan hours and box
-  plan hours (a box's up time, idle tail included, charged to the repo it last ran: what Boat bills), the costliest
-  suites, and today's box hours against the daily target (the plan's hours left at the day's first snapshot over the
-  days left in the period). `--json` is the same report for agents. It reads the file directly (daemon down too).
-  Direct runs the client makes on its own (daemon down or no answer) are not recorded. `--runs` adds every run
-  (newest first). `--runs --json` is the interface for agents and scheduled reviews: each run's `id`, `repo`,
-  `worktree`, `branch`, `head`, `tree`, `suite`, `shape`, `where` (`boat`/`local`/`advised`), `boatWhy`, `startedAt`,
-  `endedAt`, `secs`, `exitCode`, `cpuMin`, `planHours`, `heavy`, `steer` (`checks`, `advised`, `confirm`) and `shards`.
-  Each Boat shard has its box, `how` (reused, shared, resumed, created), `waitSecs`, `waitGaveUp`, the `resources:`
-  numbers and `log`: its output in short, built as it streams in and kept after the log file is gone: `bytes`,
-  `lines`, `phases` (the remote script's `=== [Ns] <step>` lines: each step's seconds), `tests` (the last count line
-  of vitest, pytest or Playwright), `failing` (up to 20 test names) and `sources` (bytes per vitest console block
-  file, the 5 biggest and the rest: a noisy test file shows here). `pool` (the whole pool: `--repo` does not narrow it) gives per day the queue (waits, median wait,
-  starts avoided, gave up), box starts, and the box plan hours split into busy, idle gaps, idle tails and early tails
-  (the warm pool's), with the idle share and the early stops that drew a box start within 10 min.
-  Fields are added, never renamed; read it rather than runs.db, whose schema may change.
+  large one costs 2 an hour). `test-broker usage` prints per day and repo: runs, where they went (remote, local,
+  advised), CPU-minutes and each provider's hours; the costliest suites; steering; the Boat pool; and each provider's
+  state now (funds, meters, limits). It reads the file directly (daemon down too). Direct runs the client makes on its
+  own (daemon down or no answer) are not recorded. `--runs` adds every run (newest first).
+- `--json` (and the web view's `/api/usage`) is **`test-broker-usage/2`**, the stable interface for agents and
+  scripts (#60). `test-broker usage --help` lists every field. Rules: later versions only add fields; readers ignore
+  fields they do not know; every enum is open; a documented field is always present (`null` = unknown), except
+  `runs[]` without `--runs`; arrays are never `null`; instants are ISO UTC; days are UTC days; `details` objects are
+  display only. Read it rather than runs.db, whose schema may change.
+  - `providers[]`: one per bill (`boat`, each ssh provider), with `account` (a label from the machine config, never a
+    login or email), `billing`, `funds` (Boat: plan and wallet) and `meters`: one row per metric (`billedUnits`,
+    `busyHours`, `upHours`, `starts`, `cost`), window (`minute`, `hour`, `day`, `month`, `period`, or a rolling 24 h)
+    and scope (`account`: the provider's figure for the whole account, the same on every machine that shares it;
+    `machine`: this machine's use). A row holds the facts (`used`, `left`, `providerLimit`) apart from the operator's
+    `policy` (`target`, `cap`, `overCap`, `reserve`, `enforced`) and a `state` (`ok`, `overTarget`, `overCap`).
+  - `days[]`, `suites[]`: counts by `where` and use per provider. `billedUnits` are in the provider's `billing.unit`
+    (Boat: plan hours, idle up time included; `null` for a flat price); `busyHours` are wall-clock hours a box or host
+    ran tests, the same for every provider.
+  - `runs[]`: `where` (`remote`, `local`, `advised`), `whereReason` (a code) and `whereMessage`, `providers[]` (a run
+    split over Boat and an ssh host lists both), `checks[]`, and `shards[]` with `provider`, `host`, `box`, `code`,
+    the `resources:` numbers, `how` (reused, shared, resumed, created, ssh), `waitSecs`, `waitGaveUp` and `log`: its
+    output in short, built as it streams in and kept after the log file is gone: `bytes`, `lines`, `phases` (the
+    remote script's `=== [Ns] <step>` lines: each step's seconds), `tests` (the last count line of vitest, pytest or
+    Playwright), `failing` (up to 20 test names) and `sources` (bytes per vitest console block file, the 5 biggest
+    and the rest: a noisy test file shows here).
+  - `pools[]` (the whole pool: `--repo` does not narrow it) gives per day the queue (waits, median wait, starts
+    avoided, gave up), box starts, and the box plan hours split into busy, idle gaps, idle tails and early tails (the
+    warm pool's), with the idle share and the early stops that drew a box start within 10 min.
+- Providers, machine config `providers` (#60): per provider id (`boat`, or an ssh host's `provider`, which defaults
+  to the host's name), an `account` label, `billing` (`model`, `unit`, `billsIdle`, `price` `{ amount, currency,
+  per: unit | month }`; unset keys take the kind's defaults: Boat a plan in plan hours, ssh a flat price) and
+  `limits[]` (`metric`, `window` `hour | day | month | period`, `target` and/or `cap`, `overCap` `refuse | allow`).
+  Limits are this machine's own and show as machine meters. A cap is reported only (`enforced: false`) until #61:
+
+  ```json
+  { "providers": { "boat": { "account": "simple10", "limits": [{ "metric": "starts", "window": "day", "cap": 100, "overCap": "refuse" }] } } }
+  ```
 - Steering, machine config `steer`. A run is **heavy** when the median CPU-minutes of its key's last
   `heavyRuns` (8) finished runs (repo + suite + shape) is at least `heavyCpuMin` (15). It is learned, so it follows a
   suite as it grows or shrinks; a suite's `"heavy": true|false` in `.test-broker.json` overrides it. A new key is not
@@ -443,6 +464,7 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `hosts[].cpus`, `hosts[].memGb` | what shards may use there. Units are 2 CPUs each, as on Boat (8 CPUs = 4 units). Leave some RAM for the system (16 GB host: `memGb` 14). |
 | `hosts[].slots` | the most shards at once. Default: as many as fit with `boat.packing` on, else 1. |
 | `hosts[].fsync` | `false`: shards run with fsync off (`CIB_NOFSYNC=1`: the wrapper runs the script under `eatmydata` when it is on the host's PATH), as on Boat. For a host whose disk flushes slowly. Default `true` (fsync on). |
+| `hosts[].provider` | the bill the host is on, for the usage report (`providers.<id>` in the machine config). Default: its name. Several hosts on one bill share one provider. |
 | `hosts[].pin` | `false`: a shard is not pinned to its slot's CPUs (no `taskset`, no `CIB_CPUSET`) and may use every CPU of the host; units still count for placement. For shards that wait more than they compute. Default `true`. |
 
 A repo opts out with `.test-broker.json` `boat.ssh: false`; a suite with its own `boat.ssh: false`. Both then run on
@@ -586,7 +608,7 @@ On the dev box:
    host …`. `test-broker boxes` lists it.
 2. Probe it: `test-broker box probe ssh-godlike`. Look at the probe score against the Boat boxes of its size.
 3. Let trial runs go for a day. Compare the shard times: `test-broker boxes` (run score: 1.0 = as fast as its peers)
-   and `test-broker usage --runs --json` (shards with `kind: "ssh"` against the same shards on Boat).
+   and `test-broker usage --runs --json` (shards with the ssh `provider` against the same shards on Boat).
 4. The pilot rule: keep the host only if it is at least as fast as a Boat large box per CPU (run and probe scores 1.0
    or less).
 5. Then set `mode: "on"` and restart: ssh slots first for every run, Boat for the rest.

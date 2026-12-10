@@ -298,7 +298,7 @@ const COLS = [
   ["run", "run"], ["started", "started"], ["repo", "repo"], ["suite", "suite"], ["where", "where"],
   ["tests", "ok / fail / skip", "num", "Passed / failed / skipped, summed over the run's shards. Hover a cell for the total; the run page lists the failing tests. — : no test count (a local run, typecheck, lint). Sorts by failed, then passed."],
   ["time", "time", "num", "Wall-clock time from the start of the run to its end"],
-  ["planHours", "plan h", "num", "Boat quota the run used, in plan hours: 1 = 4 CPUs for an hour (a default box for an hour; a large box uses 2 an hour). Summed over the shards. 0: a local run."],
+  ["planHours", "plan h", "num", "Boat quota the run used, in plan hours: 1 = 4 CPUs for an hour (a default box for an hour; a large box uses 2 an hour). Summed over the Boat shards. 0: a local or ssh run."],
   ["result", "result", "", "The result and the run's exit code. A shard that ended with another code follows it (FAIL · exit 1 · int 137): a shard killed by SIGKILL (137, often out of memory) still makes the run exit 1. Hover a cell for every shard's code. Sorts failed, advised, other, running, passed, then by exit code."],
   ["branch", "branch", "", "Hover a branch for its worktree"], ["boxes", "boxes"],
 ];
@@ -350,7 +350,7 @@ async function viewRuns(my) {
   const rows = shown.map((r, i) => `<tr class="click ${r.result === "failed" || r.result === "advised" ? r.result : ""}" data-run="${esc(r.id)}">
     <td class="mono">${esc(r.id)}</td>${startedCell(r.startedAt)}<td>${esc(r.repo)}</td>
     <td>${esc(r.suite)}${r.shape === "narrowed" ? ` <span class="muted">(${r.argsN} args)</span>` : ""}</td>
-    <td>${r.boatWhy ? `<span class="hint" title="${esc(r.boatWhy)}">${esc(r.where)}</span>` : esc(r.where)}</td>
+    <td>${whereText(r)}</td>
     ${testsCell(r, i)}<td class="num">${r.result === "advised" ? "—" : dur(r.secs)}</td><td class="num">${r.result === "advised" ? "—" : num(r.planHours, 2)}</td><td>${resultCell(r)}</td>
     <td title="${esc(r.worktree)}">${esc(r.branch || "")}</td>${boxesCell(r)}</tr>`).join("");
   const more = u.total > shown.length;
@@ -370,6 +370,13 @@ async function viewRuns(my) {
   return state.to < utcDay() ? 0 : state.from === state.to ? 5000 : 30000;
 }
 
+// a run's where: remote runs name their providers; a local run's reason is its tooltip
+function whereText(r) {
+  const label = r.where === "remote" && r.providers?.length ? r.providers.join(" + ") : r.where;
+  const why = r.whereMessage ? `${r.whereReason ? r.whereReason + ": " : ""}${r.whereMessage}` : "";
+  return why ? `<span class="hint" title="${esc(why)}">${esc(label)}</span>` : esc(label);
+}
+
 async function viewRun(my) {
   const id = state.run;
   const [lg0, u] = await Promise.all([api("/api/log", { run: id }).catch(e => ({ text: "", noLog: e.message, done: null })), api("/api/run", { run: id }).catch(() => null)]);
@@ -379,12 +386,12 @@ async function viewRun(my) {
   const lg = lg0.noLog && ended ? { ...lg0, done: { code: r.exitCode, receipt: "" } } : lg0;
   const pre = $("#log");
   if (pre) state.logAtBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
-  const shards = r?.shards?.length ? `<table><tr><th>shard</th><th>box</th><th>size</th><th class="num">time</th><th>exit</th><th>how</th><th>tests</th><th>failing</th></tr>${r.shards.map(s => `<tr><td>${esc(s.name)}</td><td class="mono">${esc(shortBox(s.box))}</td><td>${esc(s.size)}</td><td class="num">${dur(s.secs)}</td><td class="${s.code === 0 ? "ok" : s.code == null ? "run" : "bad"}">${s.code ?? "—"}</td><td>${esc(s.how)}</td><td>${s.log?.tests ? `${s.log.tests.passed} ok, ${s.log.tests.failed} failed, ${s.log.tests.skipped} skipped` : "—"}</td><td class="wrap mono">${(s.log?.failing || []).map(esc).join("<br>")}</td></tr>`).join("")}</table>` : "";
+  const shards = r?.shards?.length ? `<table><tr><th>shard</th><th>provider</th><th>box</th><th>size</th><th class="num">time</th><th>exit</th><th>how</th><th>tests</th><th>failing</th></tr>${r.shards.map(s => `<tr><td>${esc(s.name)}</td><td>${esc(s.provider)}</td><td class="mono">${esc(shortBox(s.box))}</td><td>${esc(s.size)}</td><td class="num">${dur(s.secs)}</td><td class="${s.code === 0 ? "ok" : s.code == null ? "run" : "bad"}">${s.code ?? "—"}</td><td>${esc(s.how)}</td><td>${s.log?.tests ? `${s.log.tests.passed} ok, ${s.log.tests.failed} failed, ${s.log.tests.skipped} skipped` : "—"}</td><td class="wrap mono">${(s.log?.failing || []).map(esc).join("<br>")}</td></tr>`).join("")}</table>` : "";
   $("#main").innerHTML = `
     <div class="row"><button class="btn" id="back">← Runs</button><strong class="mono">${esc(id)}</strong>
-      ${r ? `<span>${esc(r.repo)} · ${esc(r.suite)} · ${esc(r.branch || "")} · <span class="mono">${esc((r.head || "").slice(0, 10))}</span> · ${esc(r.where)} · started ${ago(r.startedAt)}</span>` : ""}
+      ${r ? `<span>${esc(r.repo)} · ${esc(r.suite)} · ${esc(r.branch || "")} · <span class="mono">${esc((r.head || "").slice(0, 10))}</span> · ${whereText({ ...r, providers: r.providers.map(p => p.id) })} · started ${ago(r.startedAt)}</span>` : ""}
       <span>${lg.done ? `exit <span class="${lg.done.code === 0 ? "ok" : "bad"}">${lg.done.code ?? "—"}</span>` : `<span class="run">running (refreshes every 3 s)</span>`}</span></div>
-    ${r ? `<div class="card"><h2>Shards</h2>${shards || '<p class="muted">No Boat shards (a local run).</p>'}<p class="muted mono">${esc(r.worktree)}</p></div>` : ""}
+    ${r ? `<div class="card"><h2>Shards</h2>${shards || '<p class="muted">No remote shards (a local run).</p>'}<p class="muted mono">${esc(r.worktree)}</p></div>` : ""}
     <div class="card"><h2>Log${lg.truncated ? " (the last 2 MB)" : ""}</h2>${lg.noLog ? `<p class="muted">No log: ${esc(lg.noLog)}. The daemon keeps logs only for Boat runs.</p>` : `<pre class="log" id="log">${esc(lg.text)}${lg.done?.receipt ? "\n" + esc(lg.done.receipt) : ""}</pre>`}</div>`;
   $("#back").onclick = () => go("runs");
   const p = $("#log"); if (p && state.logAtBottom) p.scrollTop = p.scrollHeight;
@@ -411,23 +418,37 @@ async function viewBoxes(my) {
 async function viewUsage(my) {
   const u = await api("/api/usage", { days: state.days, repo: state.repo });
   fresh(my);
-  const t = u.today || {};
-  const repos = [...new Set(u.days.flatMap(d => Object.keys(d.repos)))].sort();
-  const dayRows = u.days.slice().reverse().flatMap(d => Object.entries(d.repos).map(([repo, x]) => `<tr><td>${esc(d.day)}</td><td>${esc(repo)}</td><td class="num">${x.runs}</td><td class="num">${x.boat}</td><td class="num">${x.local}</td><td class="num ${x.failed ? "bad" : ""}">${x.failed}</td><td class="num">${num(x.cpuMin / 60, 1)}</td><td class="num">${num(x.shardHours, 2)}</td><td class="num">${num(x.boxHours, 2)}</td></tr>`)).join("");
-  const suiteRows = (u.suites || []).slice(0, 25).map(s => `<tr><td>${esc(s.repo)}</td><td>${esc(s.suite)}</td><td>${esc(s.shape)}</td><td class="num">${s.runs}</td><td class="num">${num(s.medianCpuMin, 1)}</td><td class="num">${num(s.shardHours, 2)}</td><td class="num">${s.boat}</td><td class="num">${s.local}</td><td>${s.heavy ? "heavy" : ""}</td></tr>`).join("");
-  const pct = t.target ? Math.round(100 * t.boxHours / t.target) : null;
+  const today = u.days.find(d => d.day === u.to);
+  const repos = [...new Set(u.days.flatMap(d => d.repos.map(r => r.repo)))].sort();
+  const ids = [...new Set([...u.providers.map(p => p.id), ...u.days.flatMap(d => d.providers.map(p => p.id))])];
+  const prov = id => u.providers.find(p => p.id === id);
+  const unitLabel = id => { const un = prov(id)?.billing.unit; return un === "planHour" ? "plan h" : un ? un + "s" : "busy h"; };
+  const cellOf = (list, id) => { const x = (list || []).find(p => p.id === id); return x ? num(x.billedUnits ?? x.busyHours, 2) : ""; };
+  const dayRows = u.days.slice().reverse().flatMap(d => d.repos.map(x => `<tr><td>${esc(d.day)}</td><td>${esc(x.repo)}</td><td class="num">${x.runs}</td><td class="num">${x.where.remote}</td><td class="num">${x.where.local}</td><td class="num">${x.where.advised}</td><td class="num ${x.failed ? "bad" : ""}">${x.failed}</td><td class="num">${num(x.cpuMin / 60, 1)}</td>${ids.map(id => `<td class="num">${cellOf(x.providers, id)}</td>`).join("")}</tr>`)).join("");
+  const suiteRows = (u.suites || []).slice(0, 25).map(s => `<tr><td>${esc(s.repo)}</td><td>${esc(s.suite)}</td><td>${esc(s.shape)}</td><td class="num">${s.runs}</td><td class="num">${num(s.medianCpuMin, 1)}</td><td class="num">${s.where.remote}</td><td class="num">${s.where.local}</td><td>${s.providers.map(p => `${esc(p.id)} ${p.billedUnits != null ? num(p.billedUnits, 2) : ""}`).join(", ")}</td><td>${s.heavy ? "heavy" : ""}</td></tr>`).join("");
+  const meterRow = m => {
+    const pol = m.policy;
+    const lim = [m.providerLimit != null ? `limit ${m.providerLimit}` : "", pol?.target != null ? `target ${num(pol.target, 1)}` : "", pol?.cap != null ? `cap ${num(pol.cap, 1)} (${esc(pol.overCap)}${pol.enforced ? "" : ", not enforced"})` : "", pol?.reserve != null ? `reserve ${pol.reserve}` : ""].filter(Boolean).join(" · ");
+    return `<tr><td>${esc(m.metric)}</td><td>${m.window.rolling ? "last 24 h" : "per " + esc(m.window.size)}</td><td>${esc(m.scope)}</td><td class="num">${m.unit === "start" ? (m.used ?? "—") : num(m.used, 2)}</td><td class="num">${m.unit === "start" ? (m.left ?? "—") : num(m.left, 2)}</td><td>${esc(m.unit)}</td><td>${lim}</td><td class="${m.state === "overCap" ? "bad" : m.state === "overTarget" ? "run" : ""}">${esc(m.state || "")}</td></tr>`;
+  };
+  const tile = p => {
+    const d = today?.providers.find(x => x.id === p.id);
+    const day = p.meters.find(m => m.scope === "machine" && m.window.size === "day" && m.metric === (p.billing.unit ? "billedUnits" : "busyHours"));
+    const pct = day?.policy?.target ? Math.round(100 * day.used / day.policy.target) : null;
+    return `<div class="tile"><div class="k">${esc(p.id)} today</div><div class="v ${pct != null && pct > 100 ? "bad" : ""}">${num(day?.used ?? d?.busyHours, 1)}</div><div class="s">${esc(unitLabel(p.id))}${day?.policy?.target != null ? ` · target ${num(day.policy.target, 1)}${pct != null ? ` (${pct}%)` : ""}` : ""}${d && p.billing.unit ? ` · ${num(d.busyHours, 1)} busy h` : ""}</div></div>`;
+  };
+  const provCards = u.providers.map(p => `<div class="card"><h2>${esc(p.id)} <span class="muted">${esc(p.kind)} · account ${esc(p.account)}${p.configured ? "" : " · not configured"} · ${esc(p.billing.model)}${p.billing.unit ? " in " + esc(p.billing.unit) + "s" : ""}${p.at ? " · checked " + ago(p.at) : ""}</span></h2>
+    ${p.funds.length ? `<p>${p.funds.map(f => `${esc(f.kind)}: ${num(f.left, 1)} ${esc(f.unit)} left${f.total != null ? ` of ${num(f.total, 1)}` : ""}${f.expiresAt ? ` until ${esc(f.expiresAt.slice(0, 10))}` : ""}`).join(" · ")}</p>` : ""}
+    ${p.hosts.length ? `<p class="muted">hosts: ${p.hosts.map(h => esc(h.id)).join(", ")}</p>` : ""}
+    <table><tr><th>metric</th><th>window</th><th>scope</th><th class="num">used</th><th class="num">left</th><th>unit</th><th>limits</th><th>state</th></tr>${p.meters.map(meterRow).join("")}</table></div>`).join("");
   $("#main").innerHTML = `
     <div class="row"><label>Days <select id="days">${[1, 3, 7, 14, 30, 90].map(n => `<option ${n === state.days ? "selected" : ""}>${n}</option>`).join("")}</select></label>
       <label>Repo <select id="urepo"><option value="">all</option>${repos.concat(state.repo && !repos.includes(state.repo) ? [state.repo] : []).map(r => `<option ${r === state.repo ? "selected" : ""}>${esc(r)}</option>`).join("")}</select></label>
-      <span class="muted">Plan hours: 1 = a default Boat box for an hour; a large box is 2 per hour. Days are UTC.</span></div>
-    <div class="tiles">
-      <div class="tile"><div class="k">Box hours today</div><div class="v ${pct != null && pct > 100 ? "bad" : ""}">${num(t.boxHours, 1)}</div><div class="s">target ${num(t.target, 1)}${pct != null ? ` (${pct}%)` : ""}</div></div>
-      <div class="tile"><div class="k">Boat, last 24 h</div><div class="v">${num(t.boatLast24h, 1)}</div><div class="s">plan hours</div></div>
-      <div class="tile"><div class="k">Plan hours left</div><div class="v">${num(t.hoursLeft, 1)}</div><div class="s">${t.walletHours != null ? `+ ${num(t.walletHours, 0)} from the wallet` : ""}</div></div>
-      <div class="tile"><div class="k">Days left in period</div><div class="v">${num(t.daysLeft, 1)}</div><div class="s">${t.at ? "Boat checked " + ago(new Date(t.at).toISOString()) : ""}</div></div>
-    </div>
-    <div class="card"><h2>Per day and repo</h2><table><tr><th>day</th><th>repo</th><th class="num">runs</th><th class="num">Boat</th><th class="num">local</th><th class="num">failed</th><th class="num">CPU h</th><th class="num">shard h</th><th class="num">box h</th></tr>${dayRows}</table></div>
-    <div class="card"><h2>Costliest suites</h2><table><tr><th>repo</th><th>suite</th><th>shape</th><th class="num">runs</th><th class="num">median CPU min</th><th class="num">shard h</th><th class="num">Boat</th><th class="num">local</th><th></th></tr>${suiteRows}</table></div>`;
+      <span class="muted">Plan hours: 1 = a default Boat box for an hour; a large box is 2 per hour. Busy hours: wall-clock hours a box or host ran tests. Days are UTC.</span></div>
+    <div class="tiles">${u.providers.filter(p => p.configured).map(tile).join("")}</div>
+    ${provCards}
+    <div class="card"><h2>Per day and repo</h2><table><tr><th>day</th><th>repo</th><th class="num">runs</th><th class="num">remote</th><th class="num">local</th><th class="num">advised</th><th class="num">failed</th><th class="num">CPU h</th>${ids.map(id => `<th class="num">${esc(id)} ${esc(unitLabel(id))}</th>`).join("")}</tr>${dayRows}</table></div>
+    <div class="card"><h2>Costliest suites</h2><table><tr><th>repo</th><th>suite</th><th>shape</th><th class="num">runs</th><th class="num">median CPU min</th><th class="num">remote</th><th class="num">local</th><th>billed (shards)</th><th></th></tr>${suiteRows}</table></div>`;
   $("#days").onchange = e => { state.days = Number(e.target.value); render(); };
   $("#urepo").onchange = e => { state.repo = e.target.value; render(); };
 }

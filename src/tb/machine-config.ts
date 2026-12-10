@@ -70,7 +70,24 @@ export type MachineConfig = {
   steer: SteerConfig
   /** always-on hosts reached over ssh, used beside the Boat pool (#42); off by default */
   ssh: SshConfig
+  /** per provider (`boat`, or an ssh host's provider): the account label, billing and limits the usage report shows (#60) */
+  providers: Record<string, ProviderConfig>
 }
+
+/** usage limit metrics and windows (#60); a limit is this machine's own (scope machine) */
+export const LIMIT_METRICS = ['billedUnits', 'busyHours', 'upHours', 'starts', 'cost'] as const
+export const LIMIT_WINDOWS = ['hour', 'day', 'month', 'period'] as const
+export type LimitConfig = {
+  metric: (typeof LIMIT_METRICS)[number]; window: (typeof LIMIT_WINDOWS)[number]
+  target: number | null; cap: number | null; overCap: 'refuse' | 'allow' | null
+}
+export type PriceConfig = { amount: number; currency: string; per: 'unit' | 'month' }
+/** what a provider bills: model (plan, flat, hourly, metered, or another), unit (planHour, hour, or null for a flat
+ *  price), billsIdle (idle up time is billed), price (null: unknown). Unset keys take the provider kind's defaults. */
+export type BillingConfig = { model?: string; unit?: string | null; billsIdle?: boolean; price?: PriceConfig | null }
+/** account: a label for the provider account (never a login or email; several machines on one account use the same
+ *  label); limits: targets and caps on this machine's use (reported; #61 enforces caps) */
+export type ProviderConfig = { account?: string; billing?: BillingConfig; limits: LimitConfig[] }
 
 /**
  * ssh hosts (#42). `off`: none is used (the default). `trial`: only a share of the runs (trialShare) puts its shards on
@@ -83,8 +100,8 @@ export type SshMode = 'off' | 'trial' | 'on'
  *  (default: as many as fit with boat.packing on, else 1); fsync: false runs shards with fsync off (CIB_NOFSYNC=1,
  *  eatmydata), for a host whose disk flushes slowly (default true: fsync on); pin: false lets a slot's shard use every
  *  CPU of the host (no taskset; units still count for placement), for shards that wait more than they compute
- *  (default true: each slot on its own CPUs) */
-export type SshHostConfig = { name: string; host: string; user?: string; cpus: number; memGb: number; slots?: number; fsync?: boolean; pin?: boolean }
+ *  (default true: each slot on its own CPUs); provider: the bill it is on, for the usage report (default: its name) */
+export type SshHostConfig = { name: string; host: string; user?: string; cpus: number; memGb: number; slots?: number; fsync?: boolean; pin?: boolean; provider?: string }
 export type SshConfig = {
   mode: SshMode
   /** trial: the share of runs (0-1) that use the hosts */
@@ -139,6 +156,7 @@ export const MACHINE_DEFAULTS: MachineConfig = {
   compressAfterHours: 24,
   steer: { mode: 'log', checks: {}, heavyCpuMin: 15, heavyRuns: 8, sameTreeHours: 12, heavyPerWorktreePerHour: 2, sameCodeRuns: 2, sameCodeHours: 1, softAt: 0.7, fairWindowHours: 3, reserveHours: 0 },
   ssh: { mode: 'off', trialShare: 0.2, minFreeGb: 10, sshBin: 'ssh', scpBin: 'scp', hosts: [] },
+  providers: {},
 }
 
 export class MachineConfigError extends Error {}
@@ -181,7 +199,7 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
   if (doc === undefined) return structuredClone(MACHINE_DEFAULTS)
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw new MachineConfigError(`${where}: must be a JSON object`)
   const d = doc as Record<string, any>
-  for (const k of Object.keys(d)) if (!['budgetFactor', 'boatBin', 'boat', 'keepDays', 'compressAfterHours', 'steer', 'ssh'].includes(k)) throw new MachineConfigError(`${where}: unknown key "${k}"`)
+  for (const k of Object.keys(d)) if (!['budgetFactor', 'boatBin', 'boat', 'keepDays', 'compressAfterHours', 'steer', 'ssh', 'providers'].includes(k)) throw new MachineConfigError(`${where}: unknown key "${k}"`)
   const c = structuredClone(MACHINE_DEFAULTS)
   if (d.budgetFactor !== undefined) c.budgetFactor = num(d.budgetFactor, `${where}.budgetFactor`, 0.1, 4)
   if (d.keepDays !== undefined) c.keepDays = num(d.keepDays, `${where}.keepDays`, 1, 365)
@@ -259,7 +277,91 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
     }
   }
   if (d.ssh !== undefined) c.ssh = parseSsh(d.ssh, `${where}.ssh`)
+  const bad = c.ssh.hosts.find((h) => sshProviderId(h) === 'boat')
+  if (bad) throw new MachineConfigError(`${where}.ssh.hosts: host ${bad.name} would be on the provider "boat": give it another provider`)
+  if (d.providers !== undefined) c.providers = parseProviders(d.providers, `${where}.providers`, new Set(['boat', ...c.ssh.hosts.map(sshProviderId)]))
   return c
+}
+
+/** the provider an ssh host bills to: its `provider`, else its name */
+export const sshProviderId = (h: Pick<SshHostConfig, 'name' | 'provider'>) => h.provider ?? h.name
+
+const ACCOUNT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const BILLING_WORD_RE = /^[a-z][A-Za-z0-9-]{0,31}$/
+
+function parseProviders(v: unknown, where: string, known: Set<string>): Record<string, ProviderConfig> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new MachineConfigError(`${where}: must be an object`)
+  const out: Record<string, ProviderConfig> = {}
+  for (const [id, x] of Object.entries(v as Record<string, unknown>)) {
+    const w = `${where}.${id}`
+    if (!known.has(id)) throw new MachineConfigError(`${w}: no such provider (boat, or an ssh host's provider: ${[...known].join(', ')})`)
+    if (!x || typeof x !== 'object' || Array.isArray(x)) throw new MachineConfigError(`${w}: must be an object`)
+    const o = x as Record<string, unknown>
+    const p: ProviderConfig = { limits: [] }
+    for (const [k, y] of Object.entries(o)) {
+      if (k === 'account') {
+        if (typeof y !== 'string' || !ACCOUNT_RE.test(y)) throw new MachineConfigError(`${w}.account: must be a label of 1-64 letters, digits, ., _ or - (no email or login)`)
+        p.account = y
+      } else if (k === 'billing') {
+        p.billing = parseBilling(y, `${w}.billing`)
+        // an ssh host is always up: billing its idle time needs wall-clock hours the report does not count yet
+        if (id !== 'boat' && p.billing.billsIdle && p.billing.unit) throw new MachineConfigError(`${w}.billing.billsIdle: true with a unit is not supported for an ssh provider yet (only busy hours are billed)`)
+      }
+      else if (k === 'limits') {
+        if (!Array.isArray(y) || y.length > 32) throw new MachineConfigError(`${w}.limits: must be a list of at most 32 limits`)
+        p.limits = y.map((l, i) => parseLimit(l, `${w}.limits[${i}]`))
+        const keys = p.limits.map((l) => `${l.metric}/${l.window}`)
+        const dup = keys.find((k2, i) => keys.indexOf(k2) !== i)
+        if (dup) throw new MachineConfigError(`${w}.limits: ${dup.replace('/', ' per ')} is set twice`)
+      } else throw new MachineConfigError(`${w}: unknown key "${k}"`)
+    }
+    out[id] = p
+  }
+  return out
+}
+
+function parseBilling(v: unknown, where: string): BillingConfig {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new MachineConfigError(`${where}: must be an object`)
+  const b: BillingConfig = {}
+  for (const [k, y] of Object.entries(v as Record<string, unknown>)) {
+    if (k === 'model') {
+      if (typeof y !== 'string' || !BILLING_WORD_RE.test(y)) throw new MachineConfigError(`${where}.model: must be a word such as plan, flat, hourly, metered`)
+      b.model = y
+    } else if (k === 'unit') {
+      if (y !== null && (typeof y !== 'string' || !BILLING_WORD_RE.test(y))) throw new MachineConfigError(`${where}.unit: must be a word such as hour or planHour, or null`)
+      b.unit = y as string | null
+    } else if (k === 'billsIdle') {
+      if (typeof y !== 'boolean') throw new MachineConfigError(`${where}.billsIdle: must be true or false`)
+      b.billsIdle = y
+    } else if (k === 'price') {
+      if (y === null) b.price = null
+      else {
+        if (!y || typeof y !== 'object' || Array.isArray(y)) throw new MachineConfigError(`${where}.price: must be { amount, currency, per } or null`)
+        const pr = y as Record<string, unknown>
+        for (const pk of Object.keys(pr)) if (!['amount', 'currency', 'per'].includes(pk)) throw new MachineConfigError(`${where}.price: unknown key "${pk}"`)
+        const amount = num(pr.amount, `${where}.price.amount`, 0, 1e9)
+        if (typeof pr.currency !== 'string' || !/^[A-Z]{3}$/.test(pr.currency)) throw new MachineConfigError(`${where}.price.currency: must be an ISO 4217 code such as USD`)
+        if (pr.per !== 'unit' && pr.per !== 'month') throw new MachineConfigError(`${where}.price.per: must be unit or month`)
+        b.price = { amount, currency: pr.currency, per: pr.per }
+      }
+    } else throw new MachineConfigError(`${where}: unknown key "${k}"`)
+  }
+  return b
+}
+
+function parseLimit(v: unknown, where: string): LimitConfig {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) throw new MachineConfigError(`${where}: must be { metric, window, target?, cap?, overCap? }`)
+  const o = v as Record<string, unknown>
+  for (const k of Object.keys(o)) if (!['metric', 'window', 'target', 'cap', 'overCap'].includes(k)) throw new MachineConfigError(`${where}: unknown key "${k}"`)
+  if (!(LIMIT_METRICS as readonly unknown[]).includes(o.metric)) throw new MachineConfigError(`${where}.metric: must be one of ${LIMIT_METRICS.join(', ')}`)
+  if (!(LIMIT_WINDOWS as readonly unknown[]).includes(o.window)) throw new MachineConfigError(`${where}.window: must be one of ${LIMIT_WINDOWS.join(', ')}`)
+  const target = o.target === undefined ? null : num(o.target, `${where}.target`, 0, 1e9)
+  const cap = o.cap === undefined ? null : num(o.cap, `${where}.cap`, 0, 1e9)
+  if (target == null && cap == null) throw new MachineConfigError(`${where}: needs a target or a cap`)
+  if (target != null && cap != null && target > cap) throw new MachineConfigError(`${where}.target: must not be more than cap (${cap})`)
+  if (o.overCap !== undefined && o.overCap !== 'refuse' && o.overCap !== 'allow') throw new MachineConfigError(`${where}.overCap: must be refuse or allow`)
+  if (o.overCap !== undefined && cap == null) throw new MachineConfigError(`${where}.overCap: needs a cap`)
+  return { metric: o.metric as LimitConfig['metric'], window: o.window as LimitConfig['window'], target, cap, overCap: cap == null ? null : ((o.overCap as 'refuse' | 'allow' | undefined) ?? 'allow') }
 }
 
 const SSH_NAME_RE = /^[a-z0-9][a-z0-9-]{0,30}$/
@@ -286,7 +388,7 @@ function parseSsh(v: unknown, where: string): SshConfig {
         const w = `${where}.hosts[${i}]`
         if (!h || typeof h !== 'object' || Array.isArray(h)) throw new MachineConfigError(`${w}: must be an object with name, host, cpus, memGb`)
         const o = h as Record<string, unknown>
-        for (const hk of Object.keys(o)) if (!['name', 'host', 'user', 'cpus', 'memGb', 'slots', 'fsync', 'pin'].includes(hk)) throw new MachineConfigError(`${w}: unknown key "${hk}"`)
+        for (const hk of Object.keys(o)) if (!['name', 'host', 'user', 'cpus', 'memGb', 'slots', 'fsync', 'pin', 'provider'].includes(hk)) throw new MachineConfigError(`${w}: unknown key "${hk}"`)
         if (typeof o.name !== 'string' || !SSH_NAME_RE.test(o.name)) throw new MachineConfigError(`${w}.name: must be 1-31 lowercase letters, digits or -`)
         if (names.has(o.name)) throw new MachineConfigError(`${w}.name: ${o.name} is named twice`)
         names.add(o.name)
@@ -297,6 +399,10 @@ function parseSsh(v: unknown, where: string): SshConfig {
         const memGb = num(o.memGb, `${w}.memGb`, 1, 4096)
         const out: SshHostConfig = { name: o.name, host: o.host, cpus, memGb }
         if (o.user !== undefined) out.user = o.user as string
+        if (o.provider !== undefined) {
+          if (typeof o.provider !== 'string' || !SSH_NAME_RE.test(o.provider) || o.provider === 'boat') throw new MachineConfigError(`${w}.provider: must be 1-31 lowercase letters, digits or -, not boat`)
+          out.provider = o.provider
+        }
         for (const bk of ['fsync', 'pin'] as const) {
           if (o[bk] === undefined) continue
           if (typeof o[bk] !== 'boolean') throw new MachineConfigError(`${w}.${bk}: must be true or false`)
