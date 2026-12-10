@@ -34,8 +34,8 @@ function run(bin: string, args: string[], env: Env, cwd?: string): Promise<Res> 
 }
 
 /**
- * A temp machine: HOME, XDG dirs, a socket, and a fake systemctl that logs its calls (show-environment fails with the
- * file `nobus`; is-active: the file `active`; is-enabled: the file `enabled`'s text; show -p MainPID: the file
+ * A temp machine: HOME, XDG dirs, a socket, and a fake systemctl that logs its calls (every call fails as with no user
+ * bus while the file `nobus` is there, unless XDG_RUNTIME_DIR is the file `busdir`'s text; is-active: the file `active`; is-enabled: the file `enabled`'s text; show -p MainPID: the file
  * `mainpid`; enable --now and restart of test-brokerd make it active).
  */
 function machine(o: { dataHome?: string } = {}) {
@@ -46,7 +46,9 @@ function machine(o: { dataHome?: string } = {}) {
   const f = (n: string) => JSON.stringify(join(root, n))
   writeFileSync(join(bin, 'systemctl'), `#!/usr/bin/env bash
 echo "$*" >> ${JSON.stringify(log)}
-[ -e ${f('nobus')} ] && { echo "Failed to connect to bus: No medium found" >&2; exit 1; }
+if [ -e ${f('nobus')} ] && [ "\${XDG_RUNTIME_DIR:-}" != "$(cat ${f('busdir')} 2>/dev/null)" ]; then
+  echo "Failed to connect to bus: No medium found" >&2; exit 1
+fi
 case "$2" in
   show-environment) exit 0 ;;
   is-active) if [ -e ${f('active')} ]; then [ "$3" = --quiet ] || echo active; exit 0; fi; [ "$3" = --quiet ] || echo inactive; exit 3 ;;
@@ -62,7 +64,7 @@ exit 0
   mkdirSync(home)
   const env: Env = {
     HOME: home, XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: o.dataHome ?? join(home, '.local', 'share'), XDG_STATE_HOME: join(home, '.local', 'state'),
-    TEST_BROKER_SOCKET: join(root, 's.sock'), PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    TEST_BROKER_SOCKET: join(root, 's.sock'), XDG_RUNTIME_DIR: join(root, 'run'), PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
   }
   const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : [])
   const reset = () => writeFileSync(log, '')
@@ -296,6 +298,8 @@ test('server-tree.sh hashes every file test-brokerd loads: main.ts\'s import gra
   assert.ok(seen.size > 20, String(seen.size))
   for (const f of [...seen, 'bin/test-brokerd', 'src/core/wrap/cib-wrap.sh', 'package.json', 'scripts/test-brokerd.service']) assert.ok(files.has(f), `${f} is hashed`)
   for (const f of ['src/tb/cli.ts', 'src/tb/cmd/install.ts', 'src/core/completion.ts', 'bin/test-broker', 'bin/test-broker-web', 'src/tb/web.ts', 'README.md', 'docs/test-broker.md', 'scripts/install.sh']) assert.ok(!files.has(f), `${f} is client-only`)
+  // only the top level's .md files are docs: a deeper one counts
+  assert.ok(files.has('ci/README.md'))
   // a symlink counts by its target
   const d = mkdtempSync(join(tmpdir(), 'tb-tree-'))
   mkdirSync(join(d, 'src'))
@@ -308,7 +312,8 @@ test('server-tree.sh hashes every file test-brokerd loads: main.ts\'s import gra
   assert.notEqual(h(), first)
 })
 
-/** the unpacked release tarball of HEAD, and helpers to make other releases from it (a new RELEASE, SHA256SUMS again) */
+/** the unpacked release tarball of HEAD, and helpers to make other releases from it (a new RELEASE; EXECUTABLES and
+ *  SHA256SUMS made again, as pack.sh makes them) */
 function tarballRelease(root: string) {
   const out = join(root, 'dist')
   const tarball = execFileSync(join(REPO, 'scripts', 'pack.sh'), ['HEAD', out], { encoding: 'utf8' }).trim()
@@ -319,48 +324,52 @@ function tarballRelease(root: string) {
   execFileSync('tar', ['-xzf', tarball, '-C', unpack])
   const dir = join(unpack, `test-broker-${version}`)
   let n = 0
-  /** a new release: a copy of `from` with a new RELEASE, `edit` applied, and its SHA256SUMS made again */
+  /** a new release: a copy of `from` with a new RELEASE, `edit` applied, and its EXECUTABLES and SHA256SUMS made again */
   const next = (edit: (d: string) => void, from = dir) => {
     const id = (++n).toString(16).padStart(40, 'a')
     const d = join(unpack, `r${n}`)
     cpSync(from, d, { recursive: true })
     writeFileSync(join(d, 'RELEASE'), `${id}\n`)
     edit(d)
-    execFileSync('bash', ['-c', 'cd "$1" && LC_ALL=C find . -type f ! -path ./SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum > SHA256SUMS', '_', d])
+    execFileSync('bash', ['-c', 'cd "$1" && export LC_ALL=C && find . -type f -perm -u+x | sort > EXECUTABLES && find . -type f ! -path ./SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS', '_', d])
     return { dir: d, id }
   }
   return { tarball, sha, version, dir, next }
 }
 
-/** a stand-in daemon: a process whose command line names `<release>/src/tb/main.ts`, as test-brokerd's node does */
-function daemonOn(release: string): ChildProcess {
-  return spawn('sh', ['-c', 'sleep 60; :', join(release, 'src', 'tb', 'main.ts')], { stdio: 'ignore' })
+/** a stand-in daemon: a process whose command line names `<release>/src/tb/main.ts`, as test-brokerd's node does, and
+ *  whose environment has `path` as PATH (the unit's, or another) */
+function daemonOn(release: string, path: string): ChildProcess {
+  return spawn('sh', ['-c', 'sleep 60; :', join(release, 'src', 'tb', 'main.ts')], { stdio: 'ignore', env: { PATH: path } })
 }
 
 const append = (f: string, s: string) => writeFileSync(f, readFileSync(f, 'utf8') + s)
 
-test('the release tarball installs with no git: SHA256SUMS checked first, the version, the same unit as server install; an edited, partial or added-to unpack is refused', async () => {
+test('the release tarball installs with no git: SHA256SUMS and EXECUTABLES checked first, the version, the same unit as server install; an edited, partial, added-to or re-moded unpack is refused', async () => {
   const m = machine()
   const t = tarballRelease(m.root)
   const listing = execFileSync('tar', ['-tzf', t.tarball], { encoding: 'utf8' }).split('\n')
   const top = `test-broker-${t.version}`
-  for (const f of ['VERSION', 'RELEASE', 'SHA256SUMS', 'bin/test-brokerd', 'scripts/server-tree.sh']) assert.ok(listing.includes(`${top}/${f}`), f)
+  for (const f of ['VERSION', 'RELEASE', 'SHA256SUMS', 'EXECUTABLES', 'bin/test-brokerd', 'scripts/server-tree.sh']) assert.ok(listing.includes(`${top}/${f}`), f)
   assert.ok(!listing.some((l) => l.startsWith(`${top}/test/`)), 'no tests in it')
   assert.equal(readFileSync(join(t.dir, 'VERSION'), 'utf8'), `${t.version}\n`)
   assert.equal(readFileSync(join(t.dir, 'RELEASE'), 'utf8'), `${t.sha}\n`)
-  // a changed file, a missing one, an added one: refused before anything is copied
+  assert.match(readFileSync(join(t.dir, 'EXECUTABLES'), 'utf8'), /^\.\/bin\/test-brokerd$/m)
+  // a changed file, a missing one, an added one, a lost or a new exec bit: refused before anything is copied
   const base = join(m.home, '.local', 'share', 'test-broker')
-  for (const [what, edit] of [
-    ['changed', (d: string) => append(join(d, 'src', 'tb', 'broker.ts'), '\n// x\n')],
-    ['missing', (d: string) => rmSync(join(d, 'src', 'tb', 'broker.ts'))],
-    ['added', (d: string) => writeFileSync(join(d, 'src', 'tb', 'extra.ts'), 'x')],
+  for (const [what, edit, why] of [
+    ['changed', (d: string) => append(join(d, 'src', 'tb', 'broker.ts'), '\n// x\n'), 'a file is missing or changed'],
+    ['missing', (d: string) => rmSync(join(d, 'src', 'tb', 'broker.ts')), 'a file is missing or changed'],
+    ['added', (d: string) => writeFileSync(join(d, 'src', 'tb', 'extra.ts'), 'x'), 'it has files the tarball does not'],
+    ['not executable', (d: string) => chmodSync(join(d, 'bin', 'test-brokerd'), 0o644), "a file's exec bit differs"],
+    ['executable', (d: string) => chmodSync(join(d, 'src', 'tb', 'broker.ts'), 0o755), "a file's exec bit differs"],
   ] as const) {
-    const d = join(m.root, `bad-${what}`)
+    const d = join(m.root, `bad-${what.replace(' ', '-')}`)
     cpSync(t.dir, d, { recursive: true })
     edit(d)
-    const r = await run(join(d, 'scripts', 'install.sh'), [], m.env)
+    const r = await run('bash', [join(d, 'scripts', 'install.sh')], m.env)
     assert.equal(r.code, 1, `${what}: ${r.out}`)
-    assert.match(r.err, /is not the release tarball as packed .*: download and unpack it again/, what)
+    assert.match(r.err, new RegExp(`is not the release tarball as packed \\(${why}\\): download and unpack it again`), what)
     assert.ok(!existsSync(base), `${what}: nothing installed`)
   }
   const srv = await fakeServer(m.env.TEST_BROKER_SOCKET)
@@ -380,28 +389,36 @@ test('the release tarball installs with no git: SHA256SUMS checked first, the ve
     assert.match(readFileSync(m.unit, 'utf8'), new RegExp(`^ExecStart=${base}/current/bin/test-brokerd$`, 'm'))
     assert.equal(readFileSync(join(rel, 'SERVER_TREE'), 'utf8').trim(), execFileSync(join(REPO, 'scripts', 'server-tree.sh'), [t.dir], { encoding: 'utf8' }).trim())
     assert.equal(statSync(join(rel, 'src')).mode & 0o022, 0, 'go-w')
+    assert.ok(!readdirSync(rel).some((f) => f.endsWith('.tmp')), 'no temp file left in the release')
     r = await run(join(m.home, '.local', 'bin', 'test-broker'), ['--version'], m.env)
     assert.deepEqual([r.code, r.out], [0, `test-broker ${t.version}\n`])
     // server install from the installed code: the same unit text (the current link), nothing to change
     r = await run(join(m.home, '.local', 'bin', 'test-broker'), ['server', 'install', '--dry-run'], m.env)
     assert.equal(r.code, 0, r.err)
     assert.match(r.out, /^unchanged: .*test-brokerd\.service\n/)
+    // what a killed install left (.tmp-<sha>) is cleaned
+    mkdirSync(join(base, 'releases', '.tmp-dead'))
+    const again = t.next(() => {})
+    r = await run(join(again.dir, 'scripts', 'install.sh'), [], m.env)
+    assert.equal(r.code, 0, r.err)
+    assert.ok(!existsSync(join(base, 'releases', '.tmp-dead')))
   } finally {
     await srv.close()
   }
 })
 
-test('install.sh restarts test-brokerd unless the release it runs from has the same server code: docs only (no), a half-failed install (yes), a mode change (yes), no pid (yes), a changed unit (yes)', async () => {
+test('install.sh restarts test-brokerd unless the release it runs from has the same server code and PATH: docs only (no), a half-failed install, a mode change, no pid, a changed unit, another PATH, a hash that fails, a gone dir, a path outside the base (yes)', async () => {
   const m = machine()
   const t = tarballRelease(m.root)
   const base = join(m.home, '.local', 'share', 'test-broker')
+  const unitPath = unitEnvPath(m.env.PATH)
   const srv = await fakeServer(m.env.TEST_BROKER_SOCKET)
   const daemons: ChildProcess[] = []
-  /** install a release dir; the daemon (when given) runs from `on` */
-  const install = async (dir: string, on: string | null) => {
+  /** install a release dir; the daemon (when given) runs from `on`, with `path` */
+  const install = async (dir: string, on: string | null, path = unitPath) => {
     m.reset()
     if (on) {
-      const d = daemonOn(on)
+      const d = daemonOn(on, path)
       daemons.push(d)
       m.set('mainpid', `${d.pid}\n`)
       m.set('active')
@@ -411,6 +428,7 @@ test('install.sh restarts test-brokerd unless the release it runs from has the s
     return { out: r.out, restarted: m.calls().includes('--user restart test-brokerd.service') }
   }
   const rel = (id: string) => join(realpathSync(base), 'releases', id)
+  const readme = (from: string, s: string) => t.next((d) => writeFileSync(join(d, 'README.md'), `${s}\n`), from)
   try {
     let r = await install(t.dir, null)
     assert.ok(r.restarted)
@@ -430,40 +448,123 @@ test('install.sh restarts test-brokerd unless the release it runs from has the s
     const server = t.next((d) => append(join(d, 'src', 'tb', 'broker.ts'), '\n// server change\n'))
     r = await install(server.dir, rel(t.sha))
     assert.ok(r.restarted)
-    const clientOnly = t.next((d) => writeFileSync(join(d, 'README.md'), 'x\n'), server.dir)
-    r = await install(clientOnly.dir, rel(t.sha))
+    r = await install(readme(server.dir, 'x').dir, rel(t.sha))
     assert.ok(r.restarted, r.out)
     assert.match(r.out, new RegExp(`restarting test-brokerd: the server code changed \\(since ${t.sha}\\)`))
     // the same, with the daemon on the server change: no restart
-    const again = t.next((d) => writeFileSync(join(d, 'README.md'), 'y\n'), server.dir)
+    const again = readme(server.dir, 'y')
     r = await install(again.dir, rel(server.id))
     assert.ok(!r.restarted, r.out)
+    // the same code, but the daemon runs with another PATH (a unit written since, not applied): a restart
+    r = await install(readme(server.dir, 'p').dir, rel(again.id), '/old/node/bin:/usr/bin:/bin')
+    assert.ok(r.restarted, r.out)
+    assert.match(r.out, /restarting test-brokerd: the PATH it runs with is not the unit's \(\/old\/node\/bin:\/usr\/bin:\/bin\)/)
     // only a file's mode changed: a restart
     const mode = t.next((d) => chmodSync(join(d, 'src', 'tb', 'broker.ts'), 0o755), server.dir)
     r = await install(mode.dir, rel(again.id))
     assert.ok(r.restarted, r.out)
     // active, but no MainPID (the release it runs from is not known): a restart
-    const nopid = t.next((d) => writeFileSync(join(d, 'README.md'), 'z\n'), mode.dir)
+    const nopid = readme(mode.dir, 'z')
     m.set('active')
     r = await install(nopid.dir, null)
     assert.ok(r.restarted)
     assert.match(r.out, /restarting test-brokerd: the release test-brokerd runs from is not known/)
     // the same server code, but the unit changed (an edit by hand): a restart
-    const unit = t.next((d) => writeFileSync(join(d, 'README.md'), 'w\n'), mode.dir)
     writeFileSync(m.unit, '# edited\n')
-    r = await install(unit.dir, rel(nopid.id))
+    r = await install(readme(mode.dir, 'w').dir, rel(nopid.id))
     assert.ok(r.restarted)
     assert.match(r.out, /restarting test-brokerd: its unit changed/)
+    // the hash of the daemon's release fails (an unreadable dir in it): a restart, never a partial hash
+    const unreadable = join(rel(nopid.id), 'docs')
+    chmodSync(unreadable, 0o000)
+    try {
+      assert.throws(() => execFileSync(join(REPO, 'scripts', 'server-tree.sh'), [rel(nopid.id)], { stdio: 'pipe' }), 'server-tree.sh exits non-zero')
+      r = await install(readme(mode.dir, 'h').dir, rel(nopid.id))
+      assert.ok(r.restarted, r.out)
+      assert.match(r.out, /restarting test-brokerd: the server code changed/)
+    } finally {
+      chmodSync(unreadable, 0o755)
+    }
+    // the daemon's release dir is gone, or its command line names a path outside the base: a restart
+    r = await install(readme(mode.dir, 'g').dir, rel('f'.repeat(40)))
+    assert.ok(r.restarted)
+    assert.match(r.out, /restarting test-brokerd: the release test-brokerd runs from is not known/)
+    r = await install(readme(mode.dir, 'o').dir, mode.dir)
+    assert.ok(r.restarted)
+    assert.match(r.out, /restarting test-brokerd: the release test-brokerd runs from is not known/)
     // the releases kept: the newest 3, `current`, and the one the daemon runs from
-    assert.ok(readdirSync(join(base, 'releases')).length <= 5)
-    assert.ok(existsSync(rel(nopid.id)))
+    assert.ok(readdirSync(join(base, 'releases')).filter((f) => !f.startsWith('.')).length <= 5)
   } finally {
     for (const d of daemons) d.kill('SIGKILL')
     await srv.close()
   }
 })
 
-test('install.sh with the base behind a symlink: the daemon\'s release is found by the resolved base; with no user bus the units are skipped', async () => {
+test('a clone install and a tarball install of the same commit have the same server code: no restart between them', async () => {
+  const m = machine()
+  const t = tarballRelease(m.root)
+  const clone = join(m.root, 'clone')
+  execFileSync('git', ['clone', '-q', REPO, clone], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } })
+  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET)
+  let d: ChildProcess | null = null
+  try {
+    let r = await run(join(clone, 'scripts', 'install.sh'), [], m.env)
+    assert.equal(r.code, 0, r.err)
+    const rel = join(realpathSync(join(m.home, '.local', 'share', 'test-broker')), 'releases', t.sha)
+    assert.ok(existsSync(join(rel, 'test')), 'a clone install has the tests (git archive of HEAD)')
+    d = daemonOn(rel, unitEnvPath(m.env.PATH))
+    m.set('mainpid', `${d.pid}\n`)
+    m.set('active')
+    m.reset()
+    const same = t.next(() => {})
+    r = await run(join(same.dir, 'scripts', 'install.sh'), [], m.env)
+    assert.equal(r.code, 0, r.err)
+    assert.ok(!m.calls().includes('--user restart test-brokerd.service'), r.out)
+    assert.match(r.out, /test-brokerd runs the same server code/)
+  } finally {
+    d?.kill('SIGKILL')
+    await srv.close()
+  }
+})
+
+test('install.sh with no user bus: retried with /run/user/<uid>; a server that answers anyway: nothing changed, exit 1, loud; none: the code goes in, the units are skipped', async () => {
+  const m = machine()
+  const t = tarballRelease(m.root)
+  const base = join(m.home, '.local', 'share', 'test-broker')
+  let up = true
+  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET, { answers: () => up })
+  try {
+    m.set('nobus')
+    // a server answers (a lingering manager runs it), out of this shell's reach: refused, nothing changed
+    let r = await run(join(t.dir, 'scripts', 'install.sh'), [], m.env)
+    assert.equal(r.code, 1, r.out)
+    assert.match(r.err, /install: ERROR: NOT installed\. test-brokerd is running, and this shell cannot restart it/)
+    assert.match(r.err, /Run this again from a login session of /)
+    assert.ok(!existsSync(base), 'nothing installed')
+    // the manager is there under /run/user/<uid> (a shell with no XDG_RUNTIME_DIR): found, a normal install
+    const uid = execFileSync('id', ['-u'], { encoding: 'utf8' }).trim()
+    m.set('busdir', `/run/user/${uid}`)
+    r = await run(join(t.dir, 'scripts', 'install.sh'), [], m.env)
+    assert.equal(r.code, 0, r.err)
+    assert.ok(m.calls().includes('--user restart test-brokerd.service'))
+    assert.ok(existsSync(m.unit))
+    // no manager and no server: the code goes in, the units are skipped, exit 0
+    m.set('busdir', false)
+    up = false
+    rmSync(m.unit)
+    const next = t.next((x) => writeFileSync(join(x, 'README.md'), 'nobus\n'))
+    r = await run(join(next.dir, 'scripts', 'install.sh'), [], m.env)
+    assert.equal(r.code, 0, r.err)
+    assert.match(r.out, /installed, but not its services: systemctl --user cannot reach your user's service manager/)
+    assert.match(r.out, /run the server in a terminal: test-broker server run/)
+    assert.equal(readlinkSync(join(base, 'current')), join(base, 'releases', next.id))
+    assert.ok(!existsSync(m.unit), 'no unit written')
+  } finally {
+    await srv.close()
+  }
+})
+
+test('install.sh with the base behind a symlink: the daemon\'s release is found by the resolved base', async () => {
   const real = mkdtempSync(join(tmpdir(), 'tb-inst-real-'))
   const link = join(mkdtempSync(join(tmpdir(), 'tb-inst-')), 'data')
   symlinkSync(real, link)
@@ -476,7 +577,7 @@ test('install.sh with the base behind a symlink: the daemon\'s release is found 
     assert.equal(r.code, 0, r.err)
     assert.match(readFileSync(m.unit, 'utf8'), new RegExp(`^ExecStart=${link}/test-broker/current/bin/test-brokerd$`, 'm'), 'the unit names the base as given')
     // the daemon's command line has the resolved path (bin/test-brokerd resolves links)
-    d = daemonOn(join(realpathSync(real), 'test-broker', 'releases', t.sha))
+    d = daemonOn(join(realpathSync(real), 'test-broker', 'releases', t.sha), unitEnvPath(m.env.PATH))
     m.set('mainpid', `${d.pid}\n`)
     m.set('active')
     m.reset()
@@ -484,16 +585,6 @@ test('install.sh with the base behind a symlink: the daemon\'s release is found 
     r = await run(join(docs.dir, 'scripts', 'install.sh'), [], m.env)
     assert.equal(r.code, 0, r.err)
     assert.ok(!m.calls().includes('--user restart test-brokerd.service'), r.out)
-    // no user service manager: the code goes in, the units are skipped, exit 0
-    m.set('nobus')
-    rmSync(m.unit)
-    const next = t.next((x) => writeFileSync(join(x, 'README.md'), 'nobus\n'))
-    r = await run(join(next.dir, 'scripts', 'install.sh'), [], m.env)
-    assert.equal(r.code, 0, r.err)
-    assert.match(r.out, /installed, but not its services: systemctl --user cannot reach your user's service manager/)
-    assert.match(r.out, /run the server in a terminal: test-broker server run/)
-    assert.equal(readlinkSync(join(link, 'test-broker', 'current')), join(link, 'test-broker', 'releases', next.id))
-    assert.ok(!existsSync(m.unit), 'no unit written')
   } finally {
     d?.kill('SIGKILL')
     await srv.close()

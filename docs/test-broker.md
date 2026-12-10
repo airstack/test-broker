@@ -753,10 +753,16 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   checks the unpack against its `SHA256SUMS` (each file's sum, and no file more or less) and refuses a partial or
   edited one. The release dir is made `go-w`. Both ways, test-brokerd restarts unless it is active, the release it
   was started from is known (from `/proc/<MainPID>/cmdline`, under the resolved base) and there, its server code hash
-  (`scripts/server-tree.sh`, computed now from the files on disk of both dirs) equals the new release's, and its
-  unit did not change. The new release's hash is written as `SERVER_TREE`. With no user service manager (no login
-  session, no lingering) it installs the code and the command, skips the units and says so (use `test-broker server
-  run`, or `server install` later). `test-broker server install` writes only the units. Logs:
+  (`scripts/server-tree.sh`, computed now from the files on disk of both dirs; a hash that fails counts as
+  different) equals the new release's, it runs with the unit's `PATH` (`/proc/<MainPID>/environ`; unreadable counts
+  as different), and its unit did not change. The new release's hash is written as `SERVER_TREE`. A tarball's
+  `EXECUTABLES` must match the unpack's exec bits too. One install runs at a time (a `flock` on
+  `~/.local/share/test-broker/.install.lock`); a `.tmp-<sha>` dir a killed install left is removed. With no user
+  service manager in reach (it also tries `XDG_RUNTIME_DIR=/run/user/<uid>`, for a shell from `sudo -u`, `su`, cron
+  or ssh): when a server answers anyway (a lingering manager runs it), it changes nothing and exits 1 with an error
+  (it could not restart it; run it again from a login session); with no server, it installs the code and the
+  command, skips the units and says so (use `test-broker server run`, or `server install` later). `test-broker
+  server install` writes only the units. Logs:
   `test-broker server logs` (the file in the state dir), or `journalctl --user -u test-brokerd`.
 - Code: `src/tb/`, on top of the shared `src/core/` (the Boat CLI wrapper, the box pool, the remote wrapper,
   snapshots and receipts). It never imports `src/ci/`.

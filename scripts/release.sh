@@ -32,7 +32,7 @@ tarball=$(scripts/pack.sh "$v" "$out") || {
 git push -q origin "refs/tags/$v" || { echo "release: the push failed; the tag is local only. Fix it, then: git push origin $v, or git tag -d $v and run again" >&2; exit 1; }
 # a draft with its tarball in one step (a draft is not public), then publish: a public release always has its tarball
 gh release create "$v" "$tarball" --draft --verify-tag --title "$v" --generate-notes ${last:+--notes-start-tag "$last"} \
-  || { echo "release: $v is pushed but has no GitHub release; make it with: scripts/pack.sh $v /tmp && gh release create $v /tmp/test-broker-$v.tar.gz --draft --verify-tag --title $v --generate-notes${last:+ --notes-start-tag $last} && gh release edit $v --draft=false" >&2; exit 1; }
+  || { echo "release: $v is pushed but its GitHub release was not made. Check for a draft it may have left: gh release view $v (if there is one, delete it first: gh release delete $v --yes). Then make it with: scripts/pack.sh $v /tmp && gh release create $v /tmp/test-broker-$v.tar.gz --draft --verify-tag --title $v --generate-notes${last:+ --notes-start-tag $last} && gh release edit $v --draft=false" >&2; exit 1; }
 gh release edit "$v" --draft=false >/dev/null \
   || { echo "release: $v is a draft release with its tarball, not published yet; publish it with: gh release edit $v --draft=false" >&2; exit 1; }
 echo "release: $v is $(git rev-parse --short HEAD)${last:+ (since $last)}, with $(basename "$tarball"); install it with scripts/install.sh"

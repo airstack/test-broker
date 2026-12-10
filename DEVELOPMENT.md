@@ -208,12 +208,15 @@ test in `test/tb/reload.test.ts`. A key that cannot change while the server runs
 tarball install): each regular file and symlink, minus one anchored list of client-only paths, sorted, as path, exec
 bit and sha256 (a symlink: its target). The list: `src/tb/cli.ts`, `src/tb/cmd/`, `src/core/clikit.ts`,
 `src/core/completion.ts`, `bin/test-broker` (exactly; not `bin/test-brokerd`), the web view, the scripts that are not
-the server's, tests, examples and docs. A file the server imports (`boxstate.ts`, `version.ts`, anything else in
+the server's, tests, examples, `docs/` and the top level's `*.md` (a `.md` deeper down counts), and the files the
+install and the pack write (`VERSION`, `RELEASE`, `SERVER_TREE`, `SHA256SUMS`, `EXECUTABLES`). A `find` that fails
+ends it with no hash. A file the server imports (`boxstate.ts`, `version.ts`, anything else in
 `src/tb/` or `src/core/`) restarts it. Keep the client's modules out of the server's imports, or add them to the list.
 
 `install.sh` hashes the new release and the dir the running daemon was started from (from `/proc/<MainPID>/cmdline`),
-both fresh, and skips the restart only when the daemon is active, that dir is known, both hashes are equal, and the
-unit did not change. It writes the new release's hash next to `VERSION` as `SERVER_TREE`. The server reports its
+both fresh, and skips the restart only when the daemon is active, that dir is known, both hashes are equal (a hash
+that fails, for an unreadable dir, is no hash), the daemon runs with the unit's `PATH` (`/proc/<MainPID>/environ`),
+and the unit did not change. With no user bus while a server answers it changes nothing and exits 1. It writes the new release's hash next to `VERSION` as `SERVER_TREE`. The server reports its
 release's `version` and `serverTree` in `hello` and `status`; `versionMatch` (`version.ts`) compares them with the
 client's, so `server status` and `doctor` ask for a restart only when the server code differs, not after a
 client-only release. `cmd/server.ts` imports `main.ts` only inside `server run` (a dynamic import), so the other commands

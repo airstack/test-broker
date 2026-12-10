@@ -23,11 +23,12 @@ client_only=(
   src/tb/web.ts src/tb/web/ bin/test-broker bin/test-broker-web
   scripts/install.sh scripts/release.sh scripts/pack.sh scripts/server-tree.sh scripts/test-broker-web.service
   test/ docs/ examples/ .git/ .git
-  VERSION RELEASE SERVER_TREE SHA256SUMS
+  VERSION RELEASE SERVER_TREE SHA256SUMS EXECUTABLES VERSION.tmp SERVER_TREE.tmp
 )
 skip() {
   local p
-  case "$1" in *.md) return 0 ;; esac
+  # the top level's docs (README.md, DEVELOPMENT.md); a .md file deeper counts
+  case "$1" in */*) ;; *.md) return 0 ;; esac
   for p in "${client_only[@]}"; do
     case "$p" in
       */) [[ $1 == "$p"* ]] && return 0 ;;
@@ -37,8 +38,10 @@ skip() {
   return 1
 }
 cd "$dir"
-# the files kept, in order (a path with a newline is refused: none of ours has one)
-mapfile -t all < <(find . \( -type f -o -type l \) -printf '%P\n' | sort)
+# the files kept, in order. Under pipefail and set -e: a find that fails (an unreadable dir) ends the script with no
+# hash, never a hash of part of the tree
+listing=$(find . \( -type f -o -type l \) -printf '%P\n' | sort)
+mapfile -t all <<< "$listing"
 kept=()
 for f in "${all[@]}"; do
   [ -n "$f" ] || continue
