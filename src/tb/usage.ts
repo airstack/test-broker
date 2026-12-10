@@ -1,6 +1,6 @@
 // Test-run usage: what each run cost, and the report `test-broker usage` prints. The data is runs.db
 // (src/db.ts RunsDb); this module only does the arithmetic, so the report and (later) steering read the same numbers.
-import { readFileSync } from 'node:fs'
+import { brokerVersion } from './version.ts'
 import type { BoxEventRow, LogSummary, PlanRow, RunsDb, UsageRun, UsageShard } from './runs-db.ts'
 import { EARLY_STOP_REASON, EARLY_STOP_WINDOW_MS } from './warm.ts'
 import { isSshRow, sshHostName } from './ssh-hosts.ts'
@@ -243,14 +243,7 @@ const r2 = (n: number) => Math.round(n * 100) / 100
 const r4 = (n: number) => Math.round(n * 10000) / 10000
 const r2n = (n: number | null) => (n == null ? null : r2(n))
 
-/** the installed release (VERSION, written by scripts/install.sh next to the code), else null */
-export function brokerVersion(): string | null {
-  try {
-    return readFileSync(new URL('../../VERSION', import.meta.url), 'utf8').trim() || null
-  } catch {
-    return null
-  }
-}
+export { brokerVersion }
 
 /** the provider an ssh host bills to: its configured provider, else its name (a host no longer configured too) */
 function hostProvider(cfg: MachineConfig, host: string): string {
