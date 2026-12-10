@@ -249,3 +249,30 @@ test('server status and reload against an older server: exit 70; status warns wh
     await srv.close()
   }
 })
+
+test('a server that takes the connection but does not answer: status and reload exit 69; stop and restart warn and need --yes', async () => {
+  const m = machine({})
+  unit(m)
+  const sc = fakeSystemctl(m.root)
+  const srv = createServer((c) => c.on('error', () => {}))
+  await new Promise<void>((r) => srv.listen(m.env.TEST_BROKER_SOCKET, r))
+  const env = { ...m.env, PATH: sc.PATH, TEST_BROKER_ANSWER_MS: '300' }
+  try {
+    let r = await cli(['server', 'status'], env)
+    assert.equal(r.code, 69)
+    assert.match(r.err, /^test-broker: the server did not answer within 0\.3s \(on .*s\.sock\)\n$/)
+    r = await cli(['server', 'reload'], env)
+    assert.equal(r.code, 69)
+    assert.match(r.err, /did not answer within .*; it may still apply the config: see test-broker server logs/)
+    r = await cli(['server', 'stop'], env)
+    assert.equal(r.code, 1)
+    assert.match(r.err, /warning: the server did not say which runs are active \(no status answer in time\): any run\(s\) it has will be cancelled/)
+    assert.match(r.err, /not stopped: runs may be active; add --yes/)
+    assert.deepEqual(sc.calls(), [])
+    r = await cli(['server', 'stop', '--yes'], env)
+    assert.equal(r.code, 0, r.err)
+    assert.deepEqual(sc.calls(), ['--user stop test-brokerd.service'])
+  } finally {
+    srv.close()
+  }
+})

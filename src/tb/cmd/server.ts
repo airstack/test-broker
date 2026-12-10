@@ -35,14 +35,19 @@ export async function cmdServerRun(ctx: Ctx): Promise<number> {
   return new Promise<number>(() => {})
 }
 
-/** active work a stop cancels: leases here and remote runs not done (null: the server does not answer) */
-async function activeWork(): Promise<{ n: number; what: string[] } | null> {
+/** how long `server status`, `reload` and the run check of `stop`/`restart` wait for an answer: 15 s, or
+ *  TEST_BROKER_ANSWER_MS (the same variable as run's ask timeout) */
+const answerMs = () => Number(process.env.TEST_BROKER_ANSWER_MS) || 15_000
+
+/** active work a stop cancels: leases here and remote runs not done; null: no server on the socket; unknown: it took
+ *  the connection but did not say (no answer in time, or an answer that is not a status) */
+async function activeWork(): Promise<{ n: number; what: string[] } | { unknown: true } | null> {
   const c = await Conn.open()
   if (!c) return null
   c.send({ op: 'status' })
-  const m = await within(c.next(), 10_000)
+  const m = await within(c.next(), answerMs())
   c.close()
-  if (!m || m.t !== 'status') return null
+  if (!m || m.t !== 'status') return { unknown: true }
   const s = m as unknown as StatusView
   const what = [...s.leases.map((l) => `${l.id} (${l.repo} ${l.suite}, here)`), ...(s.boat?.runs ?? []).filter((r) => !r.done).map((r) => `${r.id} (${r.repo} ${r.suite}, remote)`)]
   return { n: what.length, what }
@@ -86,10 +91,12 @@ export async function cmdServerCtl(verb: 'start' | 'stop' | 'restart', ctx: Ctx)
   if (!existsSync(unit)) throw new CliError(`no service unit (${unit}); run scripts/install.sh, or 'test-broker server run'`, EXIT_FAILED, { plain: true })
   if (verb !== 'start') {
     const w = await activeWork()
-    if (w?.n) {
-      ctx.err(`${ctx.style('err', 'yellow', 'warning:')} ${w.n} run(s) will be cancelled: ${w.what.slice(0, 5).join(', ')}${w.n > 5 ? `, … ${w.n - 5} more` : ''}\n`)
+    // a server that does not say what runs: it may have some
+    if (w && 'unknown' in w) ctx.err(`${ctx.style('err', 'yellow', 'warning:')} the server did not say which runs are active (no status answer in time): any run(s) it has will be cancelled\n`)
+    else if (w?.n) ctx.err(`${ctx.style('err', 'yellow', 'warning:')} ${w.n} run(s) will be cancelled: ${w.what.slice(0, 5).join(', ')}${w.n > 5 ? `, … ${w.n - 5} more` : ''}\n`)
+    if (w && ('unknown' in w || w.n)) {
       if (!ctx.values.yes) {
-        if (!process.stdin.isTTY) throw new CliError(`not ${verb === 'stop' ? 'stopped' : 'restarted'}: runs are active; add --yes to ${verb} anyway`, EXIT_FAILED)
+        if (!process.stdin.isTTY) throw new CliError(`not ${verb === 'stop' ? 'stopped' : 'restarted'}: runs ${'unknown' in w ? 'may be' : 'are'} active; add --yes to ${verb} anyway`, EXIT_FAILED)
         if (!(await confirm(`${verb} test-brokerd and cancel them? [y/N] `))) throw new CliError(`not ${verb === 'stop' ? 'stopped' : 'restarted'}`, EXIT_FAILED)
       }
     }
@@ -116,9 +123,9 @@ export type Hello = { t: 'hello'; version: string | null; pid: number; startedAt
 
 /** `server status [--json]`: is it up, its version, uptime, socket, config; then leases, runs and boxes by state */
 export async function cmdServerStatus(ctx: Ctx): Promise<number> {
-  const h = (await request({ op: 'hello' })) as unknown as Hello
+  const h = (await request({ op: 'hello' }, { timeoutMs: answerMs() })) as unknown as Hello
   if ((h as { t: string }).t !== 'hello') throw new CliError('an unexpected reply from the server')
-  const st = await request({ op: 'status' })
+  const st = await request({ op: 'status' }, { timeoutMs: answerMs() })
   const s = st.t === 'status' ? (st as unknown as StatusView) : null
   const server = String(h.version ?? 'unknown').split(/\s+/)[0]
   const client = cliVersion()
@@ -154,7 +161,8 @@ export async function cmdServerStatus(ctx: Ctx): Promise<number> {
 
 /** `server reload [--json]`: apply config changes without stopping runs */
 export async function cmdServerReload(ctx: Ctx): Promise<number> {
-  const m = await request({ op: 'reload' })
+  // a reload waits for a placement under way to finish: one that answers late may still apply
+  const m = await request({ op: 'reload' }, { timeoutMs: answerMs(), late: 'it may still apply the config: see test-broker server logs' })
   if (m.t === 'error') throw new CliError(m.error)
   if (m.t !== 'reload') throw new CliError('an unexpected reply from the server')
   const r = m as unknown as { ok: boolean; changes: string[]; restartNeeded: string[]; errors: string[] }

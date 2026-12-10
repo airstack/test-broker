@@ -121,12 +121,14 @@ export function notRunning(): never {
 }
 
 /** one request, one reply; null: the server did not answer (the new commands' rules: down 69, an older server 70) */
-export async function request(op: object): Promise<Msg> {
+export async function request(op: object, o: { timeoutMs?: number; late?: string } = {}): Promise<Msg> {
   const c = await Conn.open()
   if (!c) notRunning()
   c.send(op)
-  const m = await c.next()
+  // timeoutMs: a server that takes the connection but does not answer counts as not running (69)
+  const m = o.timeoutMs ? await within(c.next(), o.timeoutMs) : await c.next()
   c.close()
+  if (m === undefined) throw new CliError(`the server did not answer within ${Math.round(o.timeoutMs! / 100) / 10}s (on ${socketPath()})${o.late ? `; ${o.late}` : ''}`, EXIT_UNAVAILABLE, { plain: true })
   if (!m) throw new CliError('the server closed the connection without an answer', EXIT_FAILED)
   if (m.t === 'error' && m.error.startsWith('unknown op ')) throw new CliError(`the server is older than this client (${m.error}); restart it: test-broker server restart`, EXIT_OLD_SERVER, { plain: true })
   return m
