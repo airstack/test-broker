@@ -125,7 +125,9 @@ export type UsageRun = {
   steer: UsageSteer | null
 }
 export type UsageSteer = { reasons: { check: string; mode: string; message: string }[]; advised: boolean; confirm: string | null; medianCpuMin: number | null }
-export type BoxEventRow = { id: number; t: number; box: string; size: string; state: string; repo: string | null; reason?: string | null }
+/** a box's event for `box show`: a state change or a probe */
+export type BoxHistoryRow = { t: number; kind: 'state'; state: string; repo: string | null; reason: string | null } | { t: number; kind: 'probe'; ok: boolean; secs: number | null; faults: string[] }
+export type BoxEventRow ={ id: number; t: number; box: string; size: string; state: string; repo: string | null; reason?: string | null }
 /** one probe of a box (src/tb/probe.ts); secs: the whole probe; ok: no fault; faults: what charged the box */
 export type BoxProbeRow = {
   t: number; box: string; size: string; secs: number | null
@@ -283,6 +285,13 @@ export class RunsDb {
     const before = this.raw.prepare('SELECT * FROM box_events WHERE id IN (SELECT max(id) FROM box_events WHERE t < ? GROUP BY box)').all(t) as R[]
     const after = this.raw.prepare('SELECT * FROM box_events WHERE t >= ? ORDER BY t, id').all(t) as R[]
     return [...before, ...after].map((x) => ({ id: x.id as number, t: x.t as number, box: x.box as string, size: x.size as string, state: x.state as string, repo: x.repo as string | null, reason: (x.reason as string | null) ?? null }))
+  }
+  /** one box's last `n` events, newest first: its state changes and its probes (`box show`) */
+  boxHistory(box: string, n = 20): BoxHistoryRow[] {
+    const ev = (this.raw.prepare('SELECT * FROM box_events WHERE box = ? ORDER BY t DESC, id DESC LIMIT ?').all(box, n) as R[]).map((x): BoxHistoryRow => ({ t: x.t as number, kind: 'state', state: x.state as string, repo: (x.repo as string | null) ?? null, reason: (x.reason as string | null) ?? null }))
+    const pr = (this.raw.prepare('SELECT * FROM box_probes WHERE box = ? ORDER BY t DESC, id DESC LIMIT ?').all(box, n) as R[]).map((x): BoxHistoryRow => ({ t: x.t as number, kind: 'probe', ok: !!x.ok, secs: (x.secs as number | null) ?? null, faults: x.faults ? (JSON.parse(x.faults as string) as string[]) : [] }))
+    // a stable sort: at the same time, the state change first
+    return [...ev, ...pr].sort((a, b) => b.t - a.t).slice(0, n)
   }
   plansSince(t: number): PlanRow[] {
     return (this.raw.prepare('SELECT * FROM plan WHERE t >= ? ORDER BY t').all(t) as R[]).map((x) => ({

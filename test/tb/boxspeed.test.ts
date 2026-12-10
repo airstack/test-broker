@@ -135,3 +135,38 @@ test('TimeoutFails (#53): slow at timeoutFails within the window from 2 worktree
   f.keep(new Set(['x']))
   assert.equal(f.count('b', NOW + 5 * M, c).n, 0)
 })
+
+test('box flags (#65): a pause persists, updates and ends; an uncounted retire; scoreFrom; prune keeps a pause or scoreFrom while the box exists', () => {
+  const f = join(tmp('tb-flags-'), 'box-flags.json')
+  const a = new BoxFlags(f)
+  a.setPause('p', { at: 1, until: 500, reason: 'OS updates' })
+  a.setDrain('s', { at: 2, reason: 'slow', by: 'retire' }, { count: false })
+  a.setDrain('i', { at: 3, reason: 'install', by: 'install', repo: 'me/app' })
+  a.setScoreFrom('f', 700)
+  const b = new BoxFlags(f)
+  assert.deepEqual(b.pause('p'), { at: 1, until: 500, reason: 'OS updates' })
+  assert.equal(b.drain('p'), null, 'a pause is not a drain')
+  assert.equal(b.retiredSince(0), 0, 'an ssh host\'s retire is not counted')
+  assert.equal(b.drain('i')?.repo, 'me/app')
+  assert.equal(b.scoreFrom('f'), 700)
+  b.prune(new Set(['p', 'f', 's']), 800)
+  const c = new BoxFlags(f)
+  assert.ok(c.pause('p') && c.scoreFrom('f') === 700 && c.drain('s'))
+  assert.equal(c.drain('i'), null)
+  assert.deepEqual(c.unpause('p'), { at: 1, until: 500, reason: 'OS updates' })
+  assert.equal(c.unpause('p'), null)
+  c.prune(new Set(), 900)
+  assert.equal(new BoxFlags(f).scoreFrom('f'), null, 'a gone box is forgotten')
+})
+
+test('scores: fromOf (scoreFrom, #65) counts only a box\'s shards after it', () => {
+  const runs = history(80, ['a', 'b', 'c', 'd'], { d: 2 })
+  assert.ok(boxScores(runs, NOW, cfg()).get('d')!.score >= 1.9)
+  // 40 more runs in the next hour, d normal again: from NOW on, d scores on those only
+  const late = history(40, ['a', 'b', 'c', 'd'], {}, 1).map((r) => ({ ...r, id: `${r.id}n`, startedAt: r.startedAt + H + 1 }))
+  const all = [...runs, ...late]
+  const s = boxScores(all, NOW + H, cfg(), (b) => (b === 'd' ? NOW : null))
+  assert.ok(Math.abs(s.get('d')!.score - 1) < 0.1, JSON.stringify(s.get('d')))
+  assert.equal(s.get('d')!.samples, 10)
+  assert.ok(boxScores(all, NOW + H, cfg()).get('d')!.score > 1.2, 'without it the old shards weigh in')
+})

@@ -2,7 +2,7 @@
 // that decides whether a box takes a shard, a probe or a recheck asks `usable` (or its recheck variant here), so the
 // reasons a box is out are written once. The view (`boxView`) is what `box list` and `status` show.
 import type { BoxRow } from '../core/boxes-db.ts'
-import type { Drain } from './boxspeed.ts'
+import type { Drain, Pause } from './boxspeed.ts'
 import { isSshRow } from './ssh-hosts.ts'
 
 /** what a person sees: the first reason the box is out, else its DB state in plain words */
@@ -13,10 +13,12 @@ export type Out = { kind: OutKind; by: 'you' | 'broker'; why: string | null; unt
 /** out: every reason it is out, the first is `shown` */
 export type BoxView = { shown: Shown; db: BoxRow['state']; out: Out[] }
 
-/** what a box's view reads besides its row: the drains, the ssh hosts that do not answer, the time */
+/** what a box's view reads besides its row: the drains and pauses, the ssh hosts that do not answer, an ssh host's
+ *  next recheck (at: when; stopped: no more automatic rechecks), the time */
 export type BoxCtx = {
-  flags: { drain(box: string): Drain | null }
+  flags: { drain(box: string): Drain | null; pause?(box: string): Pause | null }
   down: { get(box: string): { since: number; why: string } | undefined }
+  recheck?: { get(box: string): { at: number; stopped?: boolean } | null }
   now: number
 }
 
@@ -28,6 +30,8 @@ const ORDER: OutKind[] = ['paused', 'drained', 'removing', 'quarantined', 'down'
 /** every reason the box is out, in the order of ORDER */
 export function outOf(row: Row, ctx: BoxCtx): Out[] {
   const out: Out[] = []
+  const p = ctx.flags.pause?.(row.name) ?? null
+  if (p) out.push({ kind: 'paused', by: 'you', why: p.reason, until: p.until })
   const d = ctx.flags.drain(row.name)
   // an operator drain (the `box drain` alias) shows as paused, by you; the broker's own drains (retire, hang, an
   // incomplete install) as retired
@@ -36,7 +40,12 @@ export function outOf(row: Row, ctx: BoxCtx): Out[] {
   const down = isSshRow(row) ? ctx.down.get(row.name) : undefined
   if (down) out.push({ kind: 'down', by: 'broker', why: down.why, until: null })
   if (d && d.by !== 'operator') out.push({ kind: 'retired', by: 'broker', why: d.by === 'retire' ? d.reason : `${d.by}: ${d.reason}`, until: null })
-  return out.sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind))
+  out.sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind))
+  // an ssh host's quarantine and automatic drain last until its next recheck (§6.4), when nothing of the operator's
+  // keeps it out (a pause or a drain is never rechecked)
+  const r = isSshRow(row) && out.every((x) => x.kind !== 'paused' && x.kind !== 'drained' && x.kind !== 'removing') ? ctx.recheck?.get(row.name) : null
+  if (r && !r.stopped) for (const x of out) if (x.kind === 'quarantined' || x.kind === 'retired') x.until = r.at
+  return out
 }
 
 const SHOWN: Record<OutKind, Shown> = { paused: 'paused', drained: 'paused', removing: 'removing', quarantined: 'quarantined', down: 'down', retired: 'retired' }
@@ -59,9 +68,18 @@ export function usable(row: Row, ctx: BoxCtx, o: { byState?: boolean } = {}): bo
   return outOf(row, ctx).every((x) => o.byState === false && x.kind === 'quarantined')
 }
 
-/** May a quarantined box get a recheck (a probe that may bring it back): it is quarantined (or down too), and nothing
- *  else keeps it out (a drain of any kind is never rechecked) */
+/** May a box get a recheck (a probe that may bring it back): it is quarantined, or an ssh host with an automatic drain
+ *  (retire, hang, install: §6.4), and nothing else keeps it out (down may be too; a pause or an operator drain is
+ *  never rechecked; a Boat box's automatic drain is not either: the box is deleted once free) */
 export function recheckUsable(row: Row, ctx: BoxCtx): boolean {
-  return row.state === 'quarantined' && outOf(row, ctx).every((x) => x.kind === 'quarantined' || x.kind === 'down')
+  const out = outOf(row, ctx)
+  const ssh = isSshRow(row)
+  return out.some((x) => x.kind === 'quarantined' || (ssh && x.kind === 'retired')) && out.every((x) => x.kind === 'quarantined' || x.kind === 'down' || (ssh && x.kind === 'retired'))
+}
+
+/** May the operator's `box probe` run on it: nothing but a pause keeps it out (a check after updates, before `box
+ *  resume`) */
+export function probeUsable(row: Row, ctx: BoxCtx): boolean {
+  return outOf(row, ctx).every((x) => x.kind === 'paused')
 }
 

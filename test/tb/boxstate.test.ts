@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { boxView, recheckUsable, usable, type BoxCtx } from '../../src/tb/boxstate.ts'
-import type { Drain } from '../../src/tb/boxspeed.ts'
+import { boxView, probeUsable, recheckUsable, usable, type BoxCtx } from '../../src/tb/boxstate.ts'
+import type { Drain, Pause } from '../../src/tb/boxspeed.ts'
 import type { BoxRow } from '../../src/core/boxes-db.ts'
 
 const row = (name: string, state: BoxRow['state'], o: { ssh?: boolean; reason?: string } = {}) => ({ name, size: o.ssh ? 'ssh' : 'large', state, reason: o.reason ?? null })
@@ -81,7 +81,69 @@ test('every place that decides whether a box takes a shard, a probe or a recheck
   }
   // replenish gets the box rules from placeEach
   assert.match(body(src, 'placeEach'), /this\.replenish\(env, repo, want, only\)/)
-  // after a wait that gave up, a shard is placed again with the pool gate only (no box rules): today's behavior,
-  // kept in this release; the pause work (#65) takes it up
-  assert.match(body(src, 'waitForBox'), /allow: \(b\) => !run\.badStarts\.has\(b\.name\) && gate\.allow\(b\)/)
+  // after a wait that gave up, a shard is placed again through the suite's box rules (never a paused or drained box)
+  const w = body(src, 'waitForBox')
+  assert.match(w, /const rules = this\.boxRules\(gate, /)
+  assert.match(w, /allow: \(b\) => !run\.badStarts\.has\(b\.name\) && rules\.allow\(b\)/)
+  assert.doesNotMatch(w, /gate\.allow\(b\)/)
+  // the operator's probe asks probeUsable (a pause does not stop it); the sweep's asks usable
+  assert.match(body(src, 'probeable'), /request \? probeUsable\(b, this\.boxCtx\(\)\) : usable\(b, this\.boxCtx\(\)\)/)
+  assert.match(body(src, 'probeBox'), /this\.probeable\(b, true\)/)
+  assert.match(body(src, 'probeDue'), /!this\.probeable\(b\)/)
+  // a pause gives up the claim waiting for the box at once
+  assert.match(body(src, 'pauseBox'), /this\.giveUp\(w, /)
+})
+
+const pause = (until: number | null = null, reason: string | null = 'OS updates'): Pause => ({ at: 1, until, reason })
+function pctx(o: { pauses?: Record<string, Pause>; drains?: Record<string, Drain>; down?: Record<string, { since: number; why: string }>; recheck?: Record<string, { at: number; stopped?: boolean }> } = {}): BoxCtx {
+  return { flags: { drain: (b) => o.drains?.[b] ?? null, pause: (b) => o.pauses?.[b] ?? null }, down: new Map(Object.entries(o.down ?? {})), recheck: { get: (b) => o.recheck?.[b] ?? null }, now: 1000 }
+}
+
+test('boxView: a pause is first (paused, by you, its until and reason); a paused box that is also quarantined says both', () => {
+  const c = pctx({ pauses: { p: pause(5000), q: pause(null, null), d: pause() }, drains: { d: op } })
+  assert.deepEqual(boxView(row('p', 'idle'), c), { shown: 'paused', db: 'idle', out: [{ kind: 'paused', by: 'you', why: 'OS updates', until: 5000 }] })
+  const q = boxView(row('q', 'quarantined', { reason: 'infra' }), c)
+  assert.deepEqual(q.out, [{ kind: 'paused', by: 'you', why: null, until: null }, { kind: 'quarantined', by: 'broker', why: 'infra', until: null }])
+  // a pause and an operator drain: both listed, the pause first
+  assert.deepEqual(boxView(row('d', 'busy'), c).out.map((x) => x.kind), ['paused', 'drained'])
+  assert.equal(usable(row('p', 'idle'), c), false)
+  assert.equal(usable(row('q', 'quarantined'), c, { byState: false }), false, 'a pause is not the DB state')
+})
+
+test('boxView: an ssh host\'s quarantine and automatic drain last until its next recheck; none while paused or drained by you', () => {
+  const r = { at: 9000 }
+  const c = pctx({
+    drains: { 'ssh-r': { at: 1, by: 'retire', reason: 'slow' }, 'ssh-o': op, 'ssh-ro': { at: 1, by: 'hang', reason: 'x' } },
+    pauses: { 'ssh-p': pause() },
+    recheck: { 'ssh-q': r, 'ssh-r': r, 'ssh-p': r, 'ssh-o': r, 'ssh-s': { at: 9000, stopped: true }, 'b': r },
+  })
+  assert.deepEqual(boxView(row('ssh-q', 'quarantined', { ssh: true }), c).out, [{ kind: 'quarantined', by: 'broker', why: null, until: 9000 }])
+  assert.deepEqual(boxView(row('ssh-r', 'idle', { ssh: true }), c).out, [{ kind: 'retired', by: 'broker', why: 'slow', until: 9000 }])
+  assert.equal(boxView(row('ssh-p', 'quarantined', { ssh: true }), c).out[1].until, null, 'paused: no recheck')
+  assert.equal(boxView(row('ssh-o', 'quarantined', { ssh: true }), c).out[1].until, null, 'drained by you: no recheck')
+  assert.equal(boxView(row('ssh-s', 'quarantined', { ssh: true }), c).out[0].until, null, 'rechecks stopped')
+  assert.equal(boxView(row('b', 'quarantined'), c).out[0].until, null, 'a Boat box is never rechecked')
+})
+
+test('recheckUsable: an ssh host quarantined or with an automatic drain, never paused or drained by you; probeUsable: only a pause', () => {
+  const c = pctx({
+    drains: { 'ssh-r': { at: 1, by: 'retire', reason: 'slow' }, 'ssh-i': { at: 1, by: 'install', reason: 'x', repo: 'me/app' }, 'ssh-o': op, 'ssh-pr': { at: 1, by: 'retire', reason: 'slow' }, b: { at: 1, by: 'retire', reason: 'slow' } },
+    pauses: { 'ssh-p': pause(), 'ssh-pr': pause() },
+    down: { 'ssh-d': { since: 0, why: 'down' } },
+  })
+  assert.equal(recheckUsable(row('ssh-r', 'idle', { ssh: true }), c), true)
+  assert.equal(recheckUsable(row('ssh-i', 'idle', { ssh: true }), c), true)
+  assert.equal(recheckUsable(row('ssh-r', 'quarantined', { ssh: true }), c), true, 'both')
+  assert.equal(recheckUsable(row('ssh-o', 'idle', { ssh: true }), c), false, 'an operator drain')
+  assert.equal(recheckUsable(row('ssh-o', 'quarantined', { ssh: true }), c), false)
+  assert.equal(recheckUsable(row('ssh-p', 'quarantined', { ssh: true }), c), false, 'a pause')
+  assert.equal(recheckUsable(row('ssh-pr', 'idle', { ssh: true }), c), false, 'a pause over a retire')
+  assert.equal(recheckUsable(row('b', 'idle'), c), false, 'a Boat box\'s retire: deleted once free, not rechecked')
+  assert.equal(recheckUsable(row('ssh-x', 'idle', { ssh: true }), c), false, 'nothing to recheck')
+  assert.equal(recheckUsable(row('ssh-d', 'idle', { ssh: true }), c), false, 'down only: the down check, not a recheck')
+  assert.equal(probeUsable(row('ssh-p', 'idle', { ssh: true }), c), true)
+  assert.equal(probeUsable(row('ok', 'idle'), c), true)
+  assert.equal(probeUsable(row('ssh-pr', 'idle', { ssh: true }), c), false)
+  assert.equal(probeUsable(row('ssh-o', 'idle', { ssh: true }), c), false)
+  assert.equal(probeUsable(row('ssh-d', 'idle', { ssh: true }), c), false)
 })
