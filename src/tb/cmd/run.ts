@@ -9,7 +9,7 @@ import { closeSync, fchmodSync, openSync, renameSync, unlinkSync, writeSync } fr
 import { basename, dirname, join, resolve } from 'node:path'
 import type { EarlierPass } from '../steer.ts'
 import { brokerVersion } from '../version.ts'
-import { socketPath } from '../machine-config.ts'
+import { loadMachineConfig, socketPath } from '../machine-config.ts'
 import { loadRepoConfig, pickPassEnv } from '../repo-config.ts'
 import { CliError, parseDuration, type Ctx } from '../../core/clikit.ts'
 import { boxLine, Conn, describeReason, oldNotRunning, parseFlags, UsageError, warn, within, worktreeRoot } from './common.ts'
@@ -330,11 +330,13 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
       c.close()
       return here(result(code), { run: a.local.runId ?? null, leaseLost: lost })
     }
-    warn(`running on Boat: ${a.boat.run} (${a.boat.shards} shard(s)); Ctrl-C cancels it`)
+    // a server with Boat off says so (#72): the run is on its ssh hosts. Without the field: today's lines
+    const sshOnly = (a.boat as { boatOff?: boolean }).boatOff === true
+    warn(sshOnly ? `running on ssh hosts: ${a.boat.run} (${a.boat.shards} shard(s)); Ctrl-C cancels it` : `running on Boat: ${a.boat.run} (${a.boat.shards} shard(s)); Ctrl-C cancels it`)
     const f = await followRun(c, a.boat.run, !noBoat, () => st.sig != null)
     if (st.sig != null) return interrupted('remote', a.boat.run)
     if (f.notStarted && !noBoat) {
-      warn('Boat did not start in time; asking again without Boat')
+      warn(sshOnly ? 'the remote run did not start in time; asking again to run here' : 'Boat did not start in time; asking again without Boat')
       noBoat = true
       notStartedRun = a.boat.run
       continue
@@ -369,8 +371,9 @@ export async function cmdAsk(ctx: Ctx): Promise<number> {
     for (const r of a.busy.reasons) process.stdout.write(`  ${describeReason(r)}\n`)
     process.stdout.write(`  ${boxLine(a)}\n`)
   } else if (a.decision === 'local') process.stdout.write(`local: ${a.local.cpus} CPU(s)${a.boatWhy ? ` (boat: ${a.boatWhy})` : ''}\n  ${boxLine(a)}\n`)
-  if (!flags.json && a.decision === 'busy' && askExit(a) === 0) process.stdout.write('  (busy here, but Boat would run it now: a run goes to Boat)\n')
-  if (!flags.json && (a.decision === 'local' || a.decision === 'busy') && a.peek) process.stdout.write(peekText(a.peek))
+  const off = a.decision === 'local' || a.decision === 'busy' ? peekBoatOff(a.peek) : null
+  if (!flags.json && a.decision === 'busy' && askExit(a) === 0) process.stdout.write(off != null ? '  (busy here, but the ssh hosts would run it now: a run goes to them)\n' : '  (busy here, but Boat would run it now: a run goes to Boat)\n')
+  if (!flags.json && (a.decision === 'local' || a.decision === 'busy') && a.peek) process.stdout.write(peekText(a.peek, off != null ? { trial: sshTrial(a.peek) } : {}))
   return askExit(a)
 }
 
@@ -413,11 +416,37 @@ export async function cmdHint(ctx: Ctx): Promise<number> {
   return 0
 }
 
-/** a peek's Boat part and steering, for people and agents deciding whether to run now */
-export function peekText(p: PeekInfo): string {
+/** the peek's Boat part with the fields a server with Boat off adds (#72): why Boat is off; sshMode, should a server
+ *  send it */
+type PeekBoatOff = BoatPeek & { boatOff?: string | null; sshMode?: string }
+
+/** why Boat is off, from a peek of a server with Boat off (#72); null: Boat on, or an older server */
+export function peekBoatOff(p: PeekInfo | undefined): string | null {
+  const b = p?.boat as PeekBoatOff | null | undefined
+  return typeof b?.boatOff === 'string' ? b.boatOff : null
+}
+
+/** ssh.mode trial: from the peek when the server says it, else this machine's config (the server's, as a rule) */
+function sshTrial(p: PeekInfo | undefined): boolean {
+  const m = (p?.boat as PeekBoatOff | null | undefined)?.sshMode
+  if (m) return m === 'trial'
+  try {
+    return loadMachineConfig().ssh.mode === 'trial'
+  } catch {
+    return false
+  }
+}
+
+/** a peek's Boat part and steering, for people and agents deciding whether to run now. With Boat off (the peek's
+ *  boatOff, #72) the part is the ssh hosts: no pool or budget line */
+export function peekText(p: PeekInfo, o: { trial?: boolean } = {}): string {
   const L: string[] = []
   const b = p.boat
-  if (b) {
+  if (b && peekBoatOff(p) != null) {
+    L.push(`ssh hosts: ${b.shards.length} shard(s)`)
+    for (const s of b.shards) L.push(`  ${s.name}: ${s.how === 'ssh' ? `now on ssh host ${s.box}` : 'no box now (it would run here)'}${s.runSec != null ? `, then about ${s.runSec}s` : ''}`)
+    if (o.trial) L.push('ssh.mode trial: a share of the runs use the hosts (picked at the run)')
+  } else if (b) {
     const what = (s: BoatPeek['shards'][number]) =>
       s.how === 'shared' || s.how === 'reused' ? `now on ${s.box} (${s.how})`
       : s.how === 'ssh' ? `now on ssh host ${s.box}`

@@ -191,7 +191,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['box', 'add', 'ssh'], group: 'Boxes', usage: 'box add ssh <name>', synopsis: 'box add ssh <name> --host <alias> --cpus <n> --mem-gb <n> [options]',
     summary: 'add an ssh host (--host, --cpus, --mem-gb)',
-    description: `Adds an ssh host to the machine config and reloads the server (no restart). First: the Boat side must be on (ssh hosts run inside it in this release, #72); the values must be valid; the host must pass doctor's ssh check (ssh with BatchMode and a known host key within ${SSH_CONNECT_SEC}s, then node, git, CPUs, free disk, a writable ~/cib). ssh.mode off with no other host: set to on. ssh.mode off with other hosts listed: refused unless --enable (which brings them back too). The file is written safely: a backup next to it (the newest 5 kept), a temp file and a rename, nothing written when it changed meanwhile. When the server reads another config file it is not reloaded.`,
+    description: `Adds an ssh host to the machine config and reloads the server (no restart). First: the values must be valid (ssh hosts work with Boat on or off); the host must pass doctor's ssh check (ssh with BatchMode and a known host key within ${SSH_CONNECT_SEC}s, then node, git, CPUs, free disk, a writable ~/cib). ssh.mode off with no other host: set to on. ssh.mode off with other hosts listed: refused unless --enable (which brings them back too). The file is written safely: a backup next to it (the newest 5 kept), a temp file and a rename, nothing written when it changed meanwhile. When the server reads another config file it is not reloaded.`,
     args: [{ name: 'name', required: true }],
     flags: [
       { name: 'host', type: 'string', value: 'alias', summary: 'an ssh alias (~/.ssh/config) or a host name (a Tailscale name)' },
@@ -211,7 +211,7 @@ export const COMMANDS: Command[] = [
       { cmd: 'test-broker box add ssh devops3 --host devops3 --cpus 8 --mem-gb 14', what: 'check the host, add it, and reload' },
       { cmd: 'test-broker box add ssh devops3 --host devops3 --cpus 8 --mem-gb 14 --dry-run', what: 'show the change only' },
     ],
-    exits: [{ code: 0, what: 'added (and reloaded, when the server reads this file)' }, { code: 1, what: 'refused: Boat is off (#72), the check failed, already listed, ssh.mode off without --enable, the file changed meanwhile, or the reload failed' }, { code: 2, what: 'bad arguments or values' }],
+    exits: [{ code: 0, what: 'added (and reloaded, when the server reads this file)' }, { code: 1, what: 'refused: the check failed, already listed, ssh.mode off without --enable, the file changed meanwhile, or the reload failed' }, { code: 2, what: 'bad arguments or values' }],
     handler: cmdBoxAddSsh,
   },
   {
@@ -250,7 +250,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['doctor'], group: 'Setup',
     summary: 'check the server, Boat, each ssh host and this repo',
-    description: `One line per check (ok, warn, fail), with a fix for each warn and fail: Node ${MIN_NODE} or later; the machine config parses (and is the file the server reads); the server answers (and runs this version); Boat (the boat CLI on the PATH and signed in; Boat off is a warn, and a fail when ssh hosts are on: they need the Boat side in this release, #72); each ssh host (ssh within ${SSH_CONNECT_SEC}s, then node, git, CPUs, free disk, a writable ~/cib); in a git worktree, its .test-broker.json and remote script.`,
+    description: `One line per check (ok, warn, fail), with a fix for each warn and fail: Node ${MIN_NODE} or later; the machine config parses (and is the file the server reads); the server answers (and runs this version); Boat (on and signed in; off by config or with no boat CLI: ok, local only or ssh hosts then here; a boat CLI that fails: a warn; no remote provider at all: a warn; boat.enabled true with Boat off: a fail; Boat boxes that may still be up: a warn); each ssh host (ssh within ${SSH_CONNECT_SEC}s, then node, git, CPUs, free disk, a writable ~/cib); in a git worktree, its .test-broker.json and remote script.`,
     flags: [{ ...json, summary: 'a JSON list: [{ check, status, detail, fix }]' }],
     exits: [{ code: 0, what: 'no check failed (warns allowed)' }, { code: 1, what: 'a check failed' }],
     handler: cmdDoctor,
@@ -297,7 +297,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['server', 'reload'], group: 'Server',
     summary: 'apply config changes without stopping runs',
-    description: 'The server reads its machine config again and applies what changed, with no restart: runs keep going (a run that started keeps the values it started with). Some keys need a restart (boat.hostId, boatBin, boat.packing, boat.maxBoxes between 0 and more, ssh.sshBin, ssh.scpBin, and any ssh change when Boat is off): they are listed and left as they are. An ssh host taken out of the config takes no new shard and goes once no shard of ours is on it. A config that does not parse changes nothing.',
+    description: 'The server reads its machine config again and applies what changed, with no restart: runs keep going (a run that started keeps the values it started with). Some keys need a restart (Boat on or off: boat.enabled, boat.maxBoxes between 0 and more; boat.hostId, boatBin, boat.packing, ssh.sshBin, ssh.scpBin): they are listed and left as they are. An ssh host taken out of the config takes no new shard and goes once no shard of ours is on it. A config that does not parse changes nothing.',
     flags: [{ ...json, summary: 'one JSON object: ok, changes, restartNeeded, errors' }],
     exits: [{ code: 0, what: 'applied (see the changes, and any key that needs a restart)' }, { code: 1, what: 'the config has errors: nothing changed' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (restart it)' }],
     handler: cmdServerReload,

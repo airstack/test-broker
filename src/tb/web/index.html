@@ -197,6 +197,13 @@ function pills(st) {
     const by = {}; for (const x of b.boxes || []) by[x.state] = (by[x.state] || 0) + 1;
     P.push(`<span class="pill">boxes: ${Object.entries(by).map(([k, v]) => `${v} ${esc(k)}`).join(", ") || "none"}</span>`);
   }
+  // Boat off (#72): the status names the providers (in boat; read at the top level too)
+  const pv = b?.providers || st.providers;
+  if (pv && pv.boat && !pv.boat.on) {
+    if (pv.boat.setting === "on") P.push(`<span class="pill bad" title="${esc(pv.boat.why || "")}">Boat FAIL: enabled, but off</span>`);
+    else if (pv.ssh?.on) P.push(`<span class="pill" title="${esc(pv.boat.why || "")}">Boat off</span>`);
+    if (pv.boat.keptRows > 0) P.push(`<span class="pill bad" title="they were up when Boat turned off: they run until their ttl">${pv.boat.keptRows} Boat box(es) may still be up</span>`);
+  }
   const sum = st.live?.summary;
   if (sum) P.push(`<span class="pill ${sum.total ? "run" : ""}">${sum.total} live${sum.total ? ` (${kindCounts(sum)})` : ""}</span>`);
   if (st.box) P.push(`<span class="pill">local: load ${num(st.box.load1)} / ${st.box.nproc} CPUs, ${st.box.leasedCpus} leased</span>`);
@@ -392,7 +399,7 @@ async function viewRun(my) {
       ${r ? `<span>${esc(r.repo)} · ${esc(r.suite)} · ${esc(r.branch || "")} · <span class="mono">${esc((r.head || "").slice(0, 10))}</span> · ${whereText({ ...r, providers: r.providers.map(p => p.id) })} · started ${ago(r.startedAt)}</span>` : ""}
       <span>${lg.done ? `exit <span class="${lg.done.code === 0 ? "ok" : "bad"}">${lg.done.code ?? "—"}</span>` : `<span class="run">running (refreshes every 3 s)</span>`}</span></div>
     ${r ? `<div class="card"><h2>Shards</h2>${shards || '<p class="muted">No remote shards (a local run).</p>'}<p class="muted mono">${esc(r.worktree)}</p></div>` : ""}
-    <div class="card"><h2>Log${lg.truncated ? " (the last 2 MB)" : ""}</h2>${lg.noLog ? `<p class="muted">No log: ${esc(lg.noLog)}. The daemon keeps logs only for Boat runs.</p>` : `<pre class="log" id="log">${esc(lg.text)}${lg.done?.receipt ? "\n" + esc(lg.done.receipt) : ""}</pre>`}</div>`;
+    <div class="card"><h2>Log${lg.truncated ? " (the last 2 MB)" : ""}</h2>${lg.noLog ? `<p class="muted">No log: ${esc(lg.noLog)}. The daemon keeps logs only for remote runs.</p>` : `<pre class="log" id="log">${esc(lg.text)}${lg.done?.receipt ? "\n" + esc(lg.done.receipt) : ""}</pre>`}</div>`;
   $("#back").onclick = () => go("runs");
   const p = $("#log"); if (p && state.logAtBottom) p.scrollTop = p.scrollHeight;
   return !lg.done && !(lg.noLog && !r);
@@ -410,7 +417,7 @@ async function viewBoxes(my) {
     <td class="num">${b.probe ? b.probe.score.toFixed(2) : "—"}</td><td class="num">${b.steal ? Math.round(b.steal.pct) + "%" : "—"}</td><td>${esc(x.lastRepo || "")}</td>
     <td class="wrap">${[b.slow ? `slow${b.slowMin != null ? ` for ${b.slowMin} min` : ""}` : "", b.drain ? `drained (${esc(b.drain.by)}: ${esc(b.drain.reason)})` : "", b.infraFails ? `${b.infraFails} infra fail(s)` : "", x.reason ? esc(x.reason) : "", b.probing ? "probing now" : ""].filter(Boolean).join("; ")}</td></tr>`; }).join("");
   const s = bx.speed;
-  $("#main").innerHTML = `<div class="card"><h2>Boat boxes (${bx.boxes.length})</h2>
+  $("#main").innerHTML = `<div class="card"><h2>Boxes (${bx.boxes.length})</h2>
     <p class="muted">Speed: mode ${esc(s.mode)}; slow at ${s.slowAt}× after ${s.minSamples}+ shards. Score: time against the other boxes (1 = average, higher = slower).</p>
     <table><tr><th>box</th><th>size</th><th>state</th><th class="num">units used</th><th class="num">score</th><th class="num">shards</th><th class="num">probe</th><th class="num">steal</th><th>last repo</th><th>notes</th></tr>${rows}</table></div>`;
 }

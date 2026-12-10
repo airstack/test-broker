@@ -5,6 +5,7 @@ import type { BoxEventRow, LogSummary, PlanRow, RunsDb, UsageRun, UsageShard } f
 import { EARLY_STOP_REASON, EARLY_STOP_WINDOW_MS } from './warm.ts'
 import { isSshRow, sshHostName } from './ssh-hosts.ts'
 import { MACHINE_DEFAULTS, STEER_CHECK_DEFAULTS, sshProviderId, type BillingConfig, type LimitConfig, type MachineConfig, type PriceConfig, type ProviderConfig } from './machine-config.ts'
+import { boatSetting } from './providers.ts'
 
 /** Boat bills a default box (4 CPUs) 1 plan hour an hour, a large one (8 CPUs) 2: one plan hour is 4 CPUs for an hour */
 export const CPUS_PER_PLAN_HOUR = 4
@@ -444,6 +445,10 @@ export function usageReport(db: RunsDb, o: { days: number; repo?: string; now?: 
   const periodStart = (p: ProvInfo) => (p.billing.period ? Date.parse(p.billing.period.start) : null)
   const earliest = Math.min(from, monthStart(now), ...[...provs.values()].map((p) => periodStart(p) ?? from))
   const events = db.boxEventsSince(earliest)
+  // Boat not configured (#72): off by config; or auto with no `boat limits` snapshot in the last 30 days and no Boat
+  // box event in the window (a machine with no Boat CLI)
+  const setting = boatSetting(cfg)
+  if (setting === 'off' || (setting === 'auto' && !(plan && plan.t >= now - 30 * DAY) && !events.some((e) => !isSshRow(e) && e.t >= from))) configured.delete('boat')
   for (const e of events)
     if (isSshRow(e) && e.t >= from) {
       const id = eventProvider(cfg, e)
@@ -711,7 +716,10 @@ export function formatUsage(u: UsageReport): string {
   }
   L.push('')
   L.push('providers now:')
+  // Boat not configured and with no figures in the window (#72): no line
+  const boatFigures = u.pools.length > 0 || u.days.some((d) => d.providers.some((p) => p.id === 'boat'))
   for (const p of u.providers) {
+    if (p.kind === 'boat' && !p.configured && !boatFigures) continue
     L.push(`  ${p.id} (${p.kind}, account ${p.account}${p.configured ? '' : ', not configured'}; billing ${p.billing.model}${p.billing.unit ? ` in ${p.billing.unit}s` : ''}${p.at ? `; as of ${p.at.slice(0, 16).replace('T', ' ')} UTC` : ''})`)
     for (const f of p.funds) L.push(`    ${f.kind}: ${fmt(f.left)} ${f.unit} left${f.total != null ? ` of ${fmt(f.total)}` : ''}${f.expiresAt ? ` until ${f.expiresAt.slice(0, 10)}` : ''}`)
     for (const m of p.meters) {
