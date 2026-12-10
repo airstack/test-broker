@@ -11,7 +11,7 @@ import type { EarlierPass } from '../steer.ts'
 import { brokerVersion } from '../version.ts'
 import { socketPath } from '../machine-config.ts'
 import { loadRepoConfig, pickPassEnv } from '../repo-config.ts'
-import { parseDuration, type Ctx } from '../../core/clikit.ts'
+import { CliError, parseDuration, type Ctx } from '../../core/clikit.ts'
 import { boxLine, Conn, describeReason, oldNotRunning, parseFlags, UsageError, warn, within, worktreeRoot } from './common.ts'
 
 export const EXIT_BUSY = 75
@@ -211,7 +211,8 @@ export async function cmdRun(ctx: Ctx): Promise<number> {
     r.exitCode = code
     return code
   } catch (e) {
-    Object.assign(r, { outcome: 'error', exitCode: 2, where: null, run: null, remoteRun: null, reason: (e as Error).message })
+    // the file's exitCode is the process's: a CliError exits with its code; anything else is an uncaught error (exit 1)
+    Object.assign(r, { outcome: 'error', exitCode: e instanceof CliError ? e.code : 1, where: null, run: null, remoteRun: null, reason: (e as Error).message })
     throw e
   } finally {
     for (const [s, h] of handlers) process.off(s, h)
