@@ -4,7 +4,7 @@
 // service check: the unit is there, runs a file that is there, and is enabled. No root: user units only.
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { basename, delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,18 +17,35 @@ import { CliError, EXIT_FAILED } from './common.ts'
 /** this code's own dir (symlinks resolved): a release dir, a clone, or an unpacked tarball */
 export const CODE_ROOT = realpathSync(fileURLToPath(new URL('../../..', import.meta.url)))
 
+/** install.sh's base dir, as it names it (not resolved): `${XDG_DATA_HOME:-$HOME/.local/share}/test-broker` */
+export function installBase(env = process.env): string {
+  return join(env.XDG_DATA_HOME || join(env.HOME || homedir(), '.local', 'share'), 'test-broker')
+}
+
 /**
  * The dir the units run from. In scripts/install.sh's layout (`<base>/releases/<id>`, with `<base>/current` naming the
  * release in use) it is `<base>/current` when that names this code: an upgrade moves the link and the unit stays as
- * it is. Else this code's own dir.
+ * it is. The base as install.sh names it (`$HOME/.local/share/test-broker`, not resolved), so a home behind a symlink
+ * gets the same unit text from both. Else this code's own dir.
  */
-export function installRoot(root = CODE_ROOT): string {
-  if (basename(dirname(root)) !== 'releases') return root
-  const current = join(dirname(dirname(root)), 'current')
-  try {
-    if (realpathSync(current) === root) return current
-  } catch {}
+export function installRoot(root = CODE_ROOT, env = process.env): string {
+  const bases = [installBase(env), ...(basename(dirname(root)) === 'releases' ? [dirname(dirname(root))] : [])]
+  for (const b of bases) {
+    const current = join(b, 'current')
+    try {
+      if (realpathSync(current) === root) return current
+    } catch {}
+  }
   return root
+}
+
+/** a path a unit cannot hold as is: systemd splits ExecStart= at spaces and expands % specifiers */
+export const unsafeUnitPath = (p: string) => /[\s%]/.test(p)
+
+/** a unit's ExecStart program, or null */
+export function execStart(text: string): string | null {
+  const m = /^ExecStart=(\S+)/m.exec(text)
+  return m ? m[1] : null
 }
 
 /** the first `name` on `path` that is an executable file (not resolved: a link keeps its own path), else null */
@@ -57,7 +74,8 @@ export function renderUnit(template: string, bin: string, path: string): string 
   return template.replaceAll('@BIN@', bin).replaceAll('@PATH@', path)
 }
 
-export type UnitPlan = { unit: string; file: string; bin: string; text: string; old: string | null; changed: boolean }
+/** `moves`: the ExecStart an existing unit has, when the new one differs (another install) */
+export type UnitPlan = { unit: string; file: string; bin: string; text: string; old: string | null; changed: boolean; moves: string | null }
 
 // a function, not a constant: server.ts may still be loading when this module is (setup.ts imports both)
 const units = (): { unit: string; bin: string; template: string }[] => [
@@ -69,8 +87,10 @@ const units = (): { unit: string; bin: string; template: string }[] => [
 export function planUnits(o: { web: boolean; env?: NodeJS.ProcessEnv; code?: string }): UnitPlan[] {
   const env = o.env ?? process.env
   const code = o.code ?? CODE_ROOT
-  const root = installRoot(code)
+  const root = installRoot(code, env)
   const path = unitEnvPath(env.PATH ?? '')
+  if (unsafeUnitPath(root) || unsafeUnitPath(path))
+    throw new CliError(`a path has a space or a % (${unsafeUnitPath(root) ? root : `the unit's PATH: ${path}`}): systemd units cannot hold it as is. Install to a path without them, or move node`, EXIT_FAILED)
   return units().filter((u) => o.web || u.unit === UNIT).map((u) => {
     const bin = join(root, 'bin', u.bin)
     try {
@@ -83,7 +103,8 @@ export function planUnits(o: { web: boolean; env?: NodeJS.ProcessEnv; code?: str
     const text = renderUnit(readFileSync(tpl, 'utf8'), bin, path)
     const file = unitPath(env, u.unit)
     const old = existsSync(file) ? readFileSync(file, 'utf8') : null
-    return { unit: u.unit, file, bin, text, old, changed: old !== text }
+    const was = old === null ? null : execStart(old)
+    return { unit: u.unit, file, bin, text, old, changed: old !== text, moves: was && was !== bin ? was : null }
   })
 }
 
@@ -116,41 +137,62 @@ function ensureWebToken(): boolean {
   return true
 }
 
-/** `server install [--web] [--dry-run] [--json]` */
+/** where a unit file is written: a symlinked one through its link (the link stays), else the file itself */
+function writeTarget(file: string): string {
+  try {
+    if (lstatSync(file).isSymbolicLink()) return realpathSync(file)
+  } catch {}
+  return file
+}
+
+/** `server install [--web] [--force] [--dry-run] [--json]` */
 export async function cmdServerInstall(ctx: Ctx): Promise<number> {
   const web = !!ctx.values.web
   const plans = planUnits({ web })
-  const commands = [['daemon-reload'], ...plans.map((p) => ['enable', '--now', p.unit])].map((a) => `systemctl --user ${a.join(' ')}`)
+  const moves = plans.filter((p) => p.moves)
+  const moveText = moves.map((p) => `${p.unit}: ExecStart moves from ${p.moves} to ${p.bin}`)
+  const enableNow = (now: boolean) => [['daemon-reload'], ...plans.map((p) => ['enable', ...(now ? ['--now'] : []), p.unit])].map((a) => `systemctl --user ${a.join(' ')}`)
   if (ctx.values['dry-run']) {
-    if (ctx.json) ctx.out(`${JSON.stringify({ dryRun: true, units: plans.map((p) => ({ unit: p.unit, file: p.file, bin: p.bin, changed: p.changed, text: p.text })), commands })}\n`)
+    const commands = enableNow(true)
+    if (ctx.json) ctx.out(`${JSON.stringify({ dryRun: true, units: plans.map((p) => ({ unit: p.unit, file: p.file, bin: p.bin, changed: p.changed, moves: p.moves, text: p.text })), commands })}\n`)
     else {
       for (const p of plans) ctx.out(`${p.changed ? (p.old === null ? 'would write' : 'would change') : 'unchanged:'} ${p.file}\n${p.changed ? p.text.replace(/^/gm, '  ') : ''}`)
+      for (const m of moveText) ctx.out(`${m} (needs --force)\n`)
       ctx.out(`then: ${commands.join('; ')}\n(dry run: nothing written)\n`)
     }
     return 0
   }
+  // another install's unit (a clone's, another release dir): say where it moves, and only with --force
+  if (moves.length && !ctx.values.force)
+    throw new CliError(`${moveText.join('; ')}. The service would run other code from now on: add --force to install it anyway (or run 'test-broker server install' from the install you want)`, EXIT_FAILED)
   if (CODE_ROOT.startsWith(`${realpathSync(tmpdir())}/`)) note(ctx, `this install is under ${tmpdir()}: the unit stops working when that dir is cleaned. Install it for good first (docs: Install).`)
   // was it running before? Then a changed unit is not applied until a restart (which cancels remote runs)
   const before = await query(['is-active', '--quiet', UNIT])
   const wasActive = before?.code === 0
+  // a server that answers while the unit does not run: one in the foreground (`server run`); a second one would not
+  // start (the socket is taken) and would fail in a loop: enable the unit only, for the next login
+  const foreground = !wasActive ? await hello(1000) : null
+  const commands = enableNow(!foreground)
   const L: string[] = []
   for (const p of plans) {
     if (!p.changed) {
       L.push(`unchanged: ${home(p.file)}`)
       continue
     }
-    mkdirSync(dirname(p.file), { recursive: true })
-    writeFileSync(`${p.file}.tmp`, p.text)
-    renameSync(`${p.file}.tmp`, p.file)
+    const target = writeTarget(p.file)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(`${target}.tmp`, p.text)
+    renameSync(`${target}.tmp`, target)
     L.push(`${p.old === null ? 'wrote' : 'changed'}: ${home(p.file)} (runs ${home(p.bin)})`)
   }
+  L.push(...moveText)
   const madeToken = web && ensureWebToken()
   if (madeToken) L.push(`made the web view's token: ${home(join(configDir(), 'web-token'))}`)
   await systemctl('daemon-reload', null)
-  for (const p of plans) await systemctlArgs(['enable', '--now', p.unit])
+  for (const p of plans) await systemctlArgs(['enable', ...(foreground ? [] : ['--now']), p.unit])
   L.push(...commands.map((c) => `ran: ${c}`))
   const webPlan = plans.find((p) => p.unit === WEB_UNIT)
-  if (webPlan?.changed && webPlan.old !== null) {
+  if (!foreground && webPlan?.changed && webPlan.old !== null) {
     // the web view holds no runs: a restart costs nothing
     await systemctl('restart', WEB_UNIT)
     L.push(`ran: systemctl --user restart ${WEB_UNIT}`)
@@ -158,18 +200,20 @@ export async function cmdServerInstall(ctx: Ctx): Promise<number> {
   const tb = plans.find((p) => p.unit === UNIT)!
   const restartNeeded = wasActive && tb.changed
   // the server: wait (at most 15 s) for it to answer
-  let h: Record<string, unknown> | null = null
+  let h = foreground
   for (let i = 0; i < 30 && !h; i++) {
     h = await hello(1000)
     if (!h) await new Promise((r) => setTimeout(r, 500))
   }
+  const facts = h && !('old' in h) ? (h as Record<string, unknown>) : null
   const linger = lingerOn()
   if (ctx.json) {
-    ctx.out(`${JSON.stringify({ ok: true, units: plans.map((p) => ({ unit: p.unit, file: p.file, bin: p.bin, changed: p.changed })), commands, answers: !!h, ...(h ? { version: h.version, pid: h.pid } : {}), restartNeeded, linger, webToken: madeToken })}\n`)
+    ctx.out(`${JSON.stringify({ ok: true, units: plans.map((p) => ({ unit: p.unit, file: p.file, bin: p.bin, changed: p.changed, moves: p.moves })), commands, started: !foreground, answers: !!h, ...(facts ? { version: facts.version, pid: facts.pid } : {}), ...(h && 'old' in h ? { older: true } : {}), restartNeeded, linger, webToken: madeToken })}\n`)
   } else {
     ctx.out(`${L.join('\n')}\n`)
-    ctx.out(h ? `test-brokerd answers: ${String(h.version ?? 'unknown').split(/\s+/)[0]}, pid ${h.pid}, on ${socketPath()}\n` : `test-brokerd does not answer on ${socketPath()} yet: see test-broker server logs\n`)
+    ctx.out(facts ? `test-brokerd answers: ${String(facts.version ?? 'unknown').split(/\s+/)[0]}, pid ${facts.pid}, on ${socketPath()}\n` : h ? `test-brokerd answers on ${socketPath()}, but it is older than this client (no hello op)\n` : `test-brokerd does not answer on ${socketPath()} yet: see test-broker server logs\n`)
   }
+  if (foreground) note(ctx, `a server already answers on ${socketPath()}${facts ? ` (pid ${facts.pid})` : ''}, not from the unit (a foreground 'test-broker server run'?): the unit is enabled for the next login but not started now. To move to the service: stop that server, then test-broker server start`)
   if (restartNeeded) note(ctx, `test-brokerd was running when its unit changed: it runs the old one until a restart (which cancels its remote runs): test-broker server restart`)
   if (linger === false) note(ctx, `lingering is off for ${userInfo().username}: the service stops when you log out and does not start at boot. To keep it running: loginctl enable-linger ${userInfo().username}`)
   if (web && !ctx.json) ctx.out(`web view: http://127.0.0.1:18100/ui/ (the token: ${home(join(configDir(), 'web-token'))})\n`)
@@ -202,12 +246,6 @@ export async function cmdServerUninstall(ctx: Ctx): Promise<number> {
     ctx.out(`kept: the code (${home(kept[0])}), the config (${home(kept[1])}), the state and run history (${home(kept[2])}). Remove them by hand when you want.\n`)
   }
   return 0
-}
-
-/** the unit's ExecStart path, or null */
-function execStart(text: string): string | null {
-  const m = /^ExecStart=(\S+)/m.exec(text)
-  return m ? m[1] : null
 }
 
 /** doctor's service check: the unit is there, runs a file that is there, and is enabled (with a note on lingering) */

@@ -342,9 +342,10 @@ export const COMMANDS: Command[] = [
   {
     path: ['server', 'install'], group: 'Server', usage: 'server install [--web]',
     summary: 'install the service: the systemd user unit, started at login',
-    description: 'Writes ~/.config/systemd/user/test-brokerd.service (and with --web test-broker-web.service, the read-only web view, and its token) from the templates in scripts/, running this install\'s bin/test-brokerd (in the layout of scripts/install.sh: the current link, so an upgrade needs no new unit). Then systemctl --user daemon-reload and enable --now: the server starts now and at each login. A unit that changed while the server ran is applied at the next restart (a restart cancels remote runs). Says when lingering is off (then the service stops when you log out: loginctl enable-linger $USER). No root.',
+    description: 'Writes ~/.config/systemd/user/test-brokerd.service (and with --web test-broker-web.service, the read-only web view, and its token) from the templates in scripts/, running this install\'s bin/test-brokerd (in the layout of scripts/install.sh: the current link, so an upgrade needs no new unit). Then systemctl --user daemon-reload and enable --now: the server starts now and at each login. A unit that changed while the server ran is applied at the next restart (a restart cancels remote runs). A unit that runs another install (a clone, another dir) is replaced only with --force: it says where ExecStart moves from and to. A server that already answers but not from the unit (a foreground server run) is left alone: the unit is enabled for the next login, not started. Paths with a space or a % are refused. Says when lingering is off (then the service stops when you log out: loginctl enable-linger $USER). No root.',
     flags: [
       { name: 'web', type: 'boolean', summary: 'also the web view\'s unit (test-broker-web.service)' },
+      { name: 'force', type: 'boolean', summary: 'replace a unit that runs another install (ExecStart moves)' },
       { name: 'dry-run', type: 'boolean', summary: 'print the unit(s) and the commands; write and run nothing' },
       json,
     ],
@@ -352,7 +353,7 @@ export const COMMANDS: Command[] = [
       { cmd: 'test-broker server install', what: 'install and start the service' },
       { cmd: 'test-broker server install --web --dry-run', what: 'show both units first' },
     ],
-    exits: [{ code: 0, what: 'installed (see the notes)' }, { code: 1, what: 'it failed: an incomplete install, no user bus, systemctl failed' }],
+    exits: [{ code: 0, what: 'installed (see the notes)' }, { code: 1, what: 'it failed: an incomplete install, ExecStart moves without --force, a space or % in a path, no user bus, systemctl failed' }],
     handler: cmdServerInstall,
   },
   {

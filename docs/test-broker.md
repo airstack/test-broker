@@ -208,7 +208,10 @@ These work with the server down.
   test-broker completion zsh > "${fpath[1]}/_test-broker"                                # a dir on $fpath; or: source <(test-broker completion zsh) after compinit
   test-broker completion fish > ~/.config/fish/completions/test-broker.fish
   ```
-  Make the script again after an upgrade (a new command or flag).
+  Make the script again after an upgrade (a new command or flag). Values from the server or a repo's config are
+  never evaluated: bash compares them by prefix in plain bash (no `compgen -W`), zsh adds them with `compadd`, fish
+  prints them. Tested: the bash script is run by the tests (also with hostile values); the zsh and fish scripts are
+  only checked with `zsh -n` / `fish -n` where those shells are installed.
 
 **Server**
 
@@ -220,7 +223,7 @@ test-broker server restart [--yes]      # stop, then start (a new release, or a 
 test-broker server status [--json]      # up?, version, uptime, pid, socket, config file, state dir; leases, runs, boxes
 test-broker server reload [--json]      # read the machine config again and apply it; no run stops
 test-broker server logs [-f] [-n N]     # the last N lines (default 50) of test-brokerd.log; -f follows it
-test-broker server install [--web] [--dry-run] [--json]   # write the user unit(s), daemon-reload, enable --now
+test-broker server install [--web] [--force] [--dry-run] [--json] # write the user unit(s), daemon-reload, enable --now
 test-broker server uninstall [--yes] [--dry-run] [--json] # disable --now, remove the unit(s), daemon-reload
 ```
 
@@ -235,6 +238,16 @@ test-broker server uninstall [--yes] [--dry-run] [--json] # disable --now, remov
   restarts the web view. It prints a note when lingering is off for your user (`/var/lib/systemd/linger/<user>` is
   not there): the service then stops when you log out and does not start at boot; `loginctl enable-linger $USER`
   fixes that. `--dry-run` prints the unit(s) and the commands and changes nothing.
+  - The base is named as `install.sh` names it (`${XDG_DATA_HOME:-$HOME/.local/share}/test-broker/current`, not
+    resolved), so both write the same text, also with a home behind a symlink.
+  - A unit whose `ExecStart` names another program (a clone's `bin/`, another install) is not replaced silently: it
+    prints `ExecStart moves from <old> to <new>` and exits 1; `--force` replaces it.
+  - A server that already answers on the socket while the unit is not active (a foreground `server run`): the unit is
+    written and enabled for the next login, not started (a second server would fail on the taken socket); it says so.
+  - A path with a space or a `%` (systemd splits `ExecStart=` at spaces and expands `%`) is refused, by
+    `install.sh` too.
+  - A unit file that is a symlink is written through the link (the link stays).
+
 - `server uninstall` runs `systemctl --user disable --now` for each unit that is there, removes the unit files and
   runs `daemon-reload`. Like `stop`, it warns about the runs it cancels and needs `--yes` when stdin is not a
   terminal. It keeps the code, the config and the state, and says where they are.
@@ -736,9 +749,14 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   Boat reason as `Boat run <id> not started`, not `--no-boat` (that reason is only the caller's flag).
   State: `~/.local/state/test-broker/`. Socket: `$XDG_RUNTIME_DIR/test-broker.sock`.
 - Install or update: `scripts/install.sh` from an unpacked release tarball (`test-broker-vX.Y.Z.tar.gz` on the
-  GitHub release; no git clone) or from a clean checkout (no root; a user systemd unit). In a tarball install the
-  daemon restarts only when a file it runs differs from the release it runs now (compared file by file); in a
-  checkout, by `git diff`. `test-broker server install` writes only the units. Logs:
+  GitHub release; no git clone) or from a clean checkout (no root; a user systemd unit). From a tarball it first
+  checks the unpack against its `SHA256SUMS` (each file's sum, and no file more or less) and refuses a partial or
+  edited one. The release dir is made `go-w`. Both ways, test-brokerd restarts unless it is active, the release it
+  was started from is known (from `/proc/<MainPID>/cmdline`, under the resolved base) and there, its server code hash
+  (`scripts/server-tree.sh`, computed now from the files on disk of both dirs) equals the new release's, and its
+  unit did not change. The new release's hash is written as `SERVER_TREE`. With no user service manager (no login
+  session, no lingering) it installs the code and the command, skips the units and says so (use `test-broker server
+  run`, or `server install` later). `test-broker server install` writes only the units. Logs:
   `test-broker server logs` (the file in the state dir), or `journalctl --user -u test-brokerd`.
 - Code: `src/tb/`, on top of the shared `src/core/` (the Boat CLI wrapper, the box pool, the remote wrapper,
   snapshots and receipts). It never imports `src/ci/`.

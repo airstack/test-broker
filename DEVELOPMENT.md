@@ -31,9 +31,12 @@ For someone changing the code. What it does and how to use it: [README.md](READM
   PRs merged since the last tag. `install.sh` prints the version (`git describe`; a commit after the last tag
   shows as `v0.2.0-3-gabc1234`).
 - `release.sh` also attaches the release tarball, `test-broker-vX.Y.Z.tar.gz`, made by `scripts/pack.sh vX.Y.Z`:
-  `git archive` of the tag without `test/`, plus `VERSION` (the tag) and `RELEASE` (the commit). It is the install
-  with no clone (README, Install): unpack it and run its `scripts/install.sh`. Make one by hand with
-  `scripts/pack.sh <tag or commit> <out dir>`.
+  `git archive` of the tag without `test/`, plus `VERSION` (the tag), `RELEASE` (the commit) and `SHA256SUMS` (every
+  other file; `install.sh` refuses an unpack that does not match it). It is the install with no clone (README,
+  Install): unpack it and run its `scripts/install.sh`. Make one by hand with `scripts/pack.sh <tag or commit> <out
+  dir>`. The order in `release.sh`: the local tag, then the pack (a failure deletes the local tag; nothing is
+  public), then the push, then a **draft** release with the tarball in one step, then publish. So a public release
+  always has its tarball; a failure says what to run next.
 - Why not `npm install -g`: Node does not strip types from `.ts` files under `node_modules`
   (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), and test-broker has no build step. npm would also need a version
   in `package.json` (a version bump per release) and, with a system Node, root for its global prefix. The tarball

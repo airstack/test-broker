@@ -21,12 +21,18 @@ if [ -n "$last" ]; then
   [ "$(git rev-list -n1 "$last")" != "$(git rev-parse HEAD)" ] || { echo "release: HEAD is already $last" >&2; exit 1; }
 fi
 git tag -a "$v" -m "test-broker $v"
-git push -q origin "refs/tags/$v" || { echo "release: the push failed; the tag is local only. Fix it, then: git push origin $v, or git tag -d $v and run again" >&2; exit 1; }
-gh release create "$v" --verify-tag --title "$v" --generate-notes ${last:+--notes-start-tag "$last"} \
-  || { echo "release: $v is pushed but has no GitHub release; make it with: gh release create $v --verify-tag --title $v --generate-notes${last:+ --notes-start-tag $last}" >&2; exit 1; }
+# the tarball first, from the local tag: a pack that fails leaves nothing public (the tag is not pushed yet)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-tarball=$(scripts/pack.sh "$v" "$out")
-gh release upload "$v" "$tarball" \
-  || { echo "release: $v has no tarball; attach it with: scripts/pack.sh $v /tmp && gh release upload $v /tmp/test-broker-$v.tar.gz" >&2; exit 1; }
-echo "release: $v is $(git rev-parse --short HEAD)${last:+ (since $last)}; install it with scripts/install.sh"
+tarball=$(scripts/pack.sh "$v" "$out") || {
+  git tag -d "$v" >/dev/null
+  echo "release: scripts/pack.sh $v failed (above), so nothing was pushed and the local tag $v is deleted. Fix it, then run this again" >&2
+  exit 1
+}
+git push -q origin "refs/tags/$v" || { echo "release: the push failed; the tag is local only. Fix it, then: git push origin $v, or git tag -d $v and run again" >&2; exit 1; }
+# a draft with its tarball in one step (a draft is not public), then publish: a public release always has its tarball
+gh release create "$v" "$tarball" --draft --verify-tag --title "$v" --generate-notes ${last:+--notes-start-tag "$last"} \
+  || { echo "release: $v is pushed but has no GitHub release; make it with: scripts/pack.sh $v /tmp && gh release create $v /tmp/test-broker-$v.tar.gz --draft --verify-tag --title $v --generate-notes${last:+ --notes-start-tag $last} && gh release edit $v --draft=false" >&2; exit 1; }
+gh release edit "$v" --draft=false >/dev/null \
+  || { echo "release: $v is a draft release with its tarball, not published yet; publish it with: gh release edit $v --draft=false" >&2; exit 1; }
+echo "release: $v is $(git rev-parse --short HEAD)${last:+ (since $last)}, with $(basename "$tarball"); install it with scripts/install.sh"
