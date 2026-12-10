@@ -85,7 +85,12 @@ test-broker box resume <box> [--json]   # back in rotation
 test-broker box reset <box> [--json]    # one box: its quarantine, fail counts, hold (ssh: down mark, recheck counts)
 test-broker box reset --all [--json]    # every quarantined box back, fail counts cleared
 test-broker box probe <box> [--json]    # a speed and health check of an idle box now (also a paused one)
+test-broker box add ssh <name> --host <alias> --cpus N --mem-gb N [--user U] [--slots N] [--provider P]
+                    [--no-fsync] [--no-pin] [--enable] [--dry-run] [--no-check] [--json]
+test-broker box remove <box> [--dry-run] [--json]   # an ssh host out of the config
 ```
+
+`box add ssh` and `box remove` change the machine config file, then reload the server. See "Setup" below.
 
 `<box>` is a box's name, its Boat id, or the end of its name after a dash (`devops2` finds `ssh-devops2`). A name
 that matches more than one box lists them (exit 1).
@@ -114,6 +119,61 @@ The old names work until a later release, with their old output, after one note 
 list`), `reset` (now `box reset --all`), `box drain` (now `box pause`; it keeps its old behavior: a Boat box is
 deleted once free, an ssh host is kept) and `box undrain` (now `box resume`; it removes any drain, also an automatic
 one).
+
+**Setup**
+
+```
+test-broker config path [--json]          # where each file is: the machine config, state dir, socket, logs, DBs
+test-broker config show [--repo] [--json] # the machine config with every default filled in; --repo: this repo's
+test-broker config check [--repo] [--json] # parse the machine config and this repo's .test-broker.json
+test-broker doctor [--json]               # check the server, Boat, each ssh host and this repo
+```
+
+These work with the server down.
+
+- `config path`: the machine config (`$XDG_CONFIG_HOME/test-broker/config.json`, default
+  `~/.config/test-broker/config.json`) and whether it is there; the state dir, the socket, the server log, `runs.db`,
+  `boxes.db`, `box-flags.json`; in a git worktree, its `.test-broker.json`. When the server runs and reads another
+  config file (its unit has another `XDG_CONFIG_HOME`), a warning says so.
+- `config check`: one line per file. Exit 0 when all parse, 1 with each error on a line. Outside a worktree only the
+  machine config is checked; a repo with no `.test-broker.json` is fine (its commands run directly). `--repo`
+  checks only this repo's file (it must be there).
+- `doctor`: one line per check, `ok`, `warn` or `fail`, and a fix under each warn and fail. Exit 0 with no fail, 1
+  with a fail. `--json`: `[{ "check", "status", "detail", "fix" }]`. The checks:
+  1. `node`: Node 24 or later.
+  2. `config`: the machine config parses. `config path` (a warn): the server reads another file.
+  3. `server`: the server answers (a fail when it does not); a warn when it runs another version than this client,
+     or an older one with no `hello`.
+  4. `boat`: the Boat side is on and the `boat` CLI is signed in. Boat off (`boat.maxBoxes` 0, no `boat` CLI, or the
+     server says it runs with Boat off) is a warn, and a **fail** when `ssh.mode` is not `off`: ssh hosts need the
+     Boat side in this release (#72). Signed out is a warn (`boat login`). With the server up, its `hello` says
+     whether its Boat side runs; with the server down, doctor asks the `boat` CLI (`boat limits --json`, 20 s) as the
+     server's start does.
+  5. `ssh <name>`, for each host while `ssh.mode` is not `off`: `true` over ssh within 20 s, with the options
+     test-brokerd uses (`BatchMode=yes`, `StrictHostKeyChecking=yes`, …); then within 30 s `node -v`, `git
+     --version`, `nproc`, the free GB in the home and a writable `~/cib`. No connection or no writable `~/cib`: a
+     fail. Node older than 24 (or none), no git, `nproc` below the host's `cpus`, free disk below `ssh.minFreeGb`: a
+     warn.
+  6. `repo`, in a git worktree: its `.test-broker.json` parses, and its remote script is there and executable.
+- `box add ssh <name>`:
+  1. Refused (exit 1) when the Boat side is off, as in doctor check 4 (#72).
+  2. The values follow the config's rules (`--cpus` 2-256, a whole number; `--mem-gb` 1-4096; a name of lowercase
+     letters, digits and `-`; …). A bad value: exit 2.
+  3. A name or a `host` already listed: exit 1. `ssh.mode` `off` (or unset) with no other host: set to `on`, and
+     said. With other hosts listed: refused unless `--enable`, which says which hosts it brings back. A mode of
+     `trial` or `on` set by hand before the first host is kept (the host makes the config valid).
+  4. Unless `--no-check`: doctor check 5 for the host. A fail stops it (exit 1) with the fix; a warn is printed.
+  5. The new config must parse. `--dry-run` prints the new `ssh` part and writes nothing.
+  6. The write: a symlink is followed to its target (the link stays); a backup `config.json.bak-<UTC
+     yyyymmddThhmmss>` goes next to the target (the newest 5 are kept); a temp file with the old file's mode, then a
+     rename. The JSON has 2-space indents and keeps the key order. A file that changed since it was read (its mtime
+     or size): nothing is written, exit 1; run the command again. No file yet: it is made (`{}` plus the host; its
+     dir 0700, the file 0600).
+  7. The server up and reading this file: `server reload`, and its changes are printed. It reads another file: said,
+     and not reloaded. The server down: the change applies when it starts.
+- `box remove <box>` (`ssh-<name>` or `<name>`): steps 5-7 with the host taken out. The last host: `ssh.mode` is set
+  to `off`, and said. A Boat box is refused (exit 1): the pool manages Boat boxes; `box pause` keeps one out. The
+  host takes no new shard and goes once no shard of ours is on it (see "Reload").
 
 **Server**
 
@@ -811,17 +871,27 @@ On the dev box:
 9. Add an alias in `~/.ssh/config` (`Host godlike-ny`, `HostName <tailscale name>`, `User tb`).
 10. Connect once by hand (`ssh godlike-ny true`) to accept the host key. test-broker uses `BatchMode=yes` and
    `StrictHostKeyChecking=yes`: an unknown or changed host key fails, it never prompts or accepts.
-11. Check it as test-brokerd will: `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes godlike-ny 'bash -lc "node -v; git --version; nproc; df -h ~"'`.
+11. Add the host. `box add ssh` checks it as test-brokerd will (ssh with the same options, then node, git, CPUs, free
+   disk, a writable `~/cib`), writes the machine config and reloads the server:
+   ```bash
+   test-broker box add ssh godlike --host godlike-ny --cpus 8 --mem-gb 14 --dry-run   # see the change
+   test-broker box add ssh godlike --host godlike-ny --cpus 8 --mem-gb 14
+   ```
+   The Boat side must be on (#72). With `ssh.mode` off and no other host, it sets the mode to `on`; for a trial, set
+   `ssh.mode` to `trial` by hand first (below).
+12. Check every host at any time: `test-broker doctor`.
 
 ### Rollout
 
-1. Add the host with `mode: "trial"` (`trialShare` 0.2, `slots: 1`) and run `test-broker server reload`. The log says `box ssh-godlike: ssh
-   host …`. `test-broker box list` lists it.
+1. Add the host with `mode: "trial"` (`trialShare` 0.2, `slots: 1`): set `ssh.mode` to `trial` in the machine
+   config, then `test-broker box add ssh godlike --host godlike-ny --cpus 8 --mem-gb 14` (it reloads the server).
+   The log says `reload: ssh host godlike added …`. `test-broker box list` lists it.
 2. Probe it: `test-broker box probe ssh-godlike`. Look at the probe score against the Boat boxes of its size.
 3. Let trial runs go for a day. Compare the shard times: `test-broker box list` (run score: 1.0 = as fast as its peers)
    and `test-broker usage --runs --json` (shards with the ssh `provider` against the same shards on Boat).
 4. The pilot rule: keep the host only if it is at least as fast as a Boat large box per CPU (run and probe scores 1.0
    or less).
 5. Then set `mode: "on"` and `test-broker server reload`: ssh slots first for every run, Boat for the rest.
-6. To stop at any time: `mode: "off"` and `test-broker server reload`. The host takes no new shard; its row goes once
+6. To stop at any time: `mode: "off"` and `test-broker server reload` (or `test-broker box remove godlike`: the last
+   host removed sets `mode` to `off`). The host takes no new shard; its row goes once
    no shard of ours is on it. Boat runs everything as before.
