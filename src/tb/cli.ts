@@ -8,6 +8,7 @@ import { cmdBoxes, cmdBoxList, cmdBoxPause, cmdBoxProbe, cmdBoxReset, cmdBoxResu
 import { GROUPS } from './cmd/common.ts'
 import { cmdAsk, cmdHint, cmdRun, EXIT_ADVISED, EXIT_BUSY } from './cmd/run.ts'
 import { cmdSimple, cmdUsage, USAGE_HELP } from './cmd/runs.ts'
+import { cmdServerCtl, cmdServerLogs, cmdServerReload, cmdServerRun, cmdServerStatus } from './cmd/server.ts'
 
 // what other modules and the tests import from here (spec §3.2)
 export { askExit, EXIT_ADVISED, EXIT_BUSY, fallbackCpus, parseTtl, peekText } from './cmd/run.ts'
@@ -185,6 +186,64 @@ export const COMMANDS: Command[] = [
     flags: [json],
     exits: [{ code: 0, what: 'healthy' }, { code: 1, what: 'a fault, or no such box' }, { code: 2, what: 'bad arguments, or the server is not running' }],
     handler: cmdBoxProbe,
+  },
+  {
+    path: ['server', 'run'], group: 'Server',
+    summary: 'run the server in the foreground',
+    description: 'Runs test-brokerd in this process (the same code the service runs), with its log on stderr and in the server log. Ctrl-C (or SIGTERM) stops it and cancels its remote runs; SIGHUP reloads the config. For a machine with no systemd user service, or to watch it.',
+    exits: [{ code: 0, what: 'stopped' }, { code: 1, what: 'it could not start (another server answers on the socket, a bad config)' }],
+    handler: cmdServerRun,
+  },
+  {
+    path: ['server', 'start'], group: 'Server', usage: 'server start|stop|restart', synopsis: 'server start',
+    summary: 'control the background service',
+    description: `Starts the user service (systemctl --user start ${'test-brokerd.service'}) and waits for it to answer. 'server stop' and 'server restart' stop it too.`,
+    flags: [json],
+    exits: [{ code: 0, what: 'done' }, { code: 1, what: 'it failed: no service unit, no user bus (a login session or lingering is needed), systemctl failed' }],
+    handler: (ctx) => cmdServerCtl('start', ctx),
+  },
+  {
+    path: ['server', 'stop'], group: 'Server', hidden: true, synopsis: 'server stop [--yes]',
+    summary: 'stop the background service',
+    description: 'Stops the user service. A stop cancels every remote run and drops every lease here: with runs active it warns and asks; when stdin is not a terminal it needs --yes.',
+    flags: [{ name: 'yes', short: 'y', type: 'boolean', summary: 'stop even with runs active (they are cancelled)' }, json],
+    exits: [{ code: 0, what: 'stopped' }, { code: 1, what: 'it failed, or runs are active and there is no --yes' }],
+    handler: (ctx) => cmdServerCtl('stop', ctx),
+  },
+  {
+    path: ['server', 'restart'], group: 'Server', hidden: true, synopsis: 'server restart [--yes]',
+    summary: 'restart the background service',
+    description: "Restarts the user service, then waits for it to answer. A restart cancels every remote run and drops every lease here: with runs active it warns and asks; when stdin is not a terminal it needs --yes. A config change needs no restart: 'test-broker server reload'.",
+    flags: [{ name: 'yes', short: 'y', type: 'boolean', summary: 'restart even with runs active (they are cancelled)' }, json],
+    exits: [{ code: 0, what: 'restarted' }, { code: 1, what: 'it failed, or runs are active and there is no --yes' }],
+    handler: (ctx) => cmdServerCtl('restart', ctx),
+  },
+  {
+    path: ['server', 'status'], group: 'Server',
+    summary: 'is it up, its version, uptime, socket',
+    description: 'The server: its version (a warning when it differs from this client\'s), uptime, pid, socket, config file, state dir, whether Boat and the ssh hosts are on; then its leases, runs and boxes by state.',
+    flags: [{ ...json, summary: 'one JSON object: the server\'s facts, clientVersion, and counts of leases, runs and boxes by state' }],
+    exits: [{ code: 0, what: 'it is up' }, { code: 69, what: 'it is not running' }, { code: 70, what: 'it is older than this client' }],
+    handler: cmdServerStatus,
+  },
+  {
+    path: ['server', 'reload'], group: 'Server',
+    summary: 'apply config changes without stopping runs',
+    description: 'The server reads its machine config again and applies what changed, with no restart: runs keep going (a run that started keeps the values it started with). Some keys need a restart (boat.hostId, boatBin, boat.packing, boat.maxBoxes between 0 and more, ssh.sshBin, ssh.scpBin, and any ssh change when Boat is off): they are listed and left as they are. An ssh host taken out of the config takes no new shard and goes once no shard of ours is on it. A config that does not parse changes nothing.',
+    flags: [{ ...json, summary: 'one JSON object: ok, changes, restartNeeded, errors' }],
+    exits: [{ code: 0, what: 'applied (see the changes, and any key that needs a restart)' }, { code: 1, what: 'the config has errors: nothing changed' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (restart it)' }],
+    handler: cmdServerReload,
+  },
+  {
+    path: ['server', 'logs'], group: 'Server', usage: 'server logs [-f]',
+    summary: 'the server log',
+    description: 'The last lines of the server log (test-brokerd.log in the state dir). Reads the file: works with the server down. -f follows it.',
+    flags: [
+      { name: 'follow', short: 'f', type: 'boolean', summary: 'follow the log as it grows (Ctrl-C ends it)' },
+      { name: 'lines', short: 'n', type: 'string', value: 'n', summary: 'how many lines (default 50)' },
+    ],
+    exits: [{ code: 0, what: 'done' }, { code: 1, what: 'no server log yet' }, { code: 2, what: 'bad arguments' }],
+    handler: cmdServerLogs,
   },
   // the old names (spec §4.6): hidden, the old output exactly, one note on stderr first
   { path: ['boxes'], group: 'Boxes', hidden: true, aliasOf: 'box list', parse: 'raw', summary: 'the old name of box list', synopsis: 'boxes [--json]', handler: cmdBoxes },
