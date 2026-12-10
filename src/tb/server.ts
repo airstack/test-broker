@@ -4,7 +4,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, rmSync, s
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { dirname } from 'node:path'
 import type { Broker } from './broker.ts'
-import { brokerVersion } from './version.ts'
+import { brokerVersion, serverTree } from './version.ts'
 
 /** Boat runs as the server sees them (Release 2 fills this in). */
 export interface Runs {
@@ -170,7 +170,7 @@ export class BrokerServer {
         this.broker.done(String(r.lease), Number(r.code))
         return send({ t: 'ok' })
       case 'status':
-        return send({ t: 'status', box: this.broker.boxView(), leases: this.broker.leaseViews(), boat: this.runs?.status() ?? null, server: { version: brokerVersion(), pid: process.pid, startedAt: this.startedAt } })
+        return send({ t: 'status', box: this.broker.boxView(), leases: this.broker.leaseViews(), boat: this.runs?.status() ?? null, server: { version: brokerVersion(), serverTree: serverTree(), pid: process.pid, startedAt: this.startedAt } })
       case 'logs': {
         if (!this.runs) return send({ t: 'error', error: 'Boat is not set up on this machine' })
         // follow() replays what the run printed so far synchronously, then live events
@@ -239,7 +239,9 @@ export class BrokerServer {
         return send('error' in x ? { t: 'error', error: x.error } : { t: r.op, ...x })
       }
       case 'hello':
-        return send({ t: 'hello', version: brokerVersion(), pid: process.pid, startedAt: this.startedAt, ...(this.ctl?.hello() ?? {}) })
+        // version: the release the server started from; serverTree: the hash of its server-side code (a client-only
+        // release after it has another version but the same hash: the client then asks for no restart)
+        return send({ t: 'hello', version: brokerVersion(), serverTree: serverTree(), pid: process.pid, startedAt: this.startedAt, ...(this.ctl?.hello() ?? {}) })
       case 'reload': {
         if (!this.ctl) return send({ t: 'error', error: 'reload is not set up on this server' })
         return send({ t: 'reload', ...(await this.ctl.reload()) })
@@ -263,7 +265,10 @@ export function setServerLogFile(f: string | null) {
 
 export function serverLog(m: string) {
   const line = `${new Date().toISOString()} ${m}\n`
-  process.stderr.write(line)
+  // a closed terminal (`server run`) can make this write fail: the log file below still gets the line
+  try {
+    process.stderr.write(line)
+  } catch {}
   if (!logFile) return
   try {
     if (logBytes < 0) logBytes = existsSync(logFile) ? statSync(logFile).size : 0

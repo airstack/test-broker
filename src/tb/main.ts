@@ -11,8 +11,11 @@ import { reload } from './reload.ts'
 import { RunsDb } from './runs-db.ts'
 
 /** Start the server: listen on the socket, then run until SIGTERM or SIGINT (which exit the process). SIGHUP reloads
- *  the machine config (spec §7.2). Resolves once it listens. */
-export async function runServer(): Promise<void> {
+ *  the machine config (spec §7.2), except in a terminal (`hangupStops`, default: stdout or stderr is a TTY): there it
+ *  means the terminal closed, so the server stops, as on Ctrl-C (a server left running would write to a closed
+ *  terminal). Resolves once it listens. */
+export async function runServer(o: { hangupStops?: boolean } = {}): Promise<void> {
+  const hangupStops = o.hangupStops ?? !!(process.stdout.isTTY || process.stderr.isTTY)
   const cfg = loadMachineConfig()
   const dir = stateDir()
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -55,7 +58,7 @@ export async function runServer(): Promise<void> {
     }
   // the ssh hosts only now: a second daemon started by mistake exits at listen() before it touches them (#42)
   boat?.afterListen()
-  serverLog(`test-brokerd listening on ${sock} (budget ${cfg.budgetFactor} × nproc; boat ${boat ? 'on' : 'off'})`)
+  serverLog(`test-brokerd listening on ${sock} (budget ${cfg.budgetFactor} × nproc; boat ${boat ? 'on' : 'off'}${hangupStops ? '; in a terminal: SIGHUP stops it, test-broker server reload reloads' : ''})`)
   const stop = async (sig: string) => {
     serverLog(`${sig}: stopping`)
     await boat?.stop()
@@ -64,8 +67,14 @@ export async function runServer(): Promise<void> {
   }
   process.on('SIGTERM', () => void stop('SIGTERM'))
   process.on('SIGINT', () => void stop('SIGINT'))
-  // new in Release A (an older server dies on SIGHUP, so the CLI never sends it): the same as `server reload`
+  // new in Release A (an older server dies on SIGHUP, so the CLI never sends it): the same as `server reload`. In a
+  // terminal (`server run`) a SIGHUP is the terminal going away: stop, as on Ctrl-C
   process.on('SIGHUP', () => {
+    if (hangupStops) {
+      // the terminal is gone: a write to it may fail (EIO); the log file still gets every line
+      for (const st of [process.stdout, process.stderr]) st.on('error', () => {})
+      return void stop('SIGHUP (the terminal closed)')
+    }
     serverLog('SIGHUP: reloading the machine config')
     void doReload('SIGHUP').catch((e) => serverLog(`reload (SIGHUP): ${(e as Error).message}`))
   })

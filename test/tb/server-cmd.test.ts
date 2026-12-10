@@ -5,20 +5,22 @@ import '../tmp-root.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { join } from 'node:path'
 import { tmp } from '../harness.ts'
 import { tailLines } from '../../src/tb/cmd/server.ts'
+import { versionMatch } from '../../src/tb/version.ts'
 
 const REPO = join(import.meta.dirname, '..', '..')
 const BIN = join(REPO, 'bin', 'test-broker')
 
 type Env = Record<string, string>
 
-function cli(args: string[], env: Env): Promise<{ code: number; out: string; err: string }> {
+function cli(args: string[], env: Env, bin = BIN): Promise<{ code: number; out: string; err: string }> {
   return new Promise((resolve) => {
-    const p = spawn(BIN, args, { env: { ...process.env, NO_COLOR: '1', ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
+    const p = spawn(bin, args, { env: { ...process.env, NO_COLOR: '1', ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
     p.stdin.end()
     let out = ''
     let err = ''
@@ -67,6 +69,8 @@ test('server run: the server in the foreground; status, reload (a change, a rest
     assert.equal(s.pid, p.pid, 'the server runs in the CLI\'s own process')
     assert.deepEqual([s.socket, s.configPath, s.stateDir, s.boat, s.ssh], [m.env.TEST_BROKER_SOCKET, m.cfgFile, m.env.TEST_BROKER_STATE, 'off', 'needs-boat'])
     assert.deepEqual([s.leases, s.runs], [0, 0])
+    // a checkout has no SERVER_TREE: null, and the versions compare as they are (both unknown here: the same)
+    assert.deepEqual([s.serverTree, s.versionMatch], [null, 'same'])
     r = await cli(['server', 'status'], m.env)
     assert.equal(r.code, 0, r.err)
     assert.match(r.out, /^server: test-brokerd \S+, up \d+s, pid \d+/)
@@ -274,5 +278,127 @@ test('a server that takes the connection but does not answer: status and reload 
     assert.deepEqual(sc.calls(), ['--user stop test-brokerd.service'])
   } finally {
     srv.close()
+  }
+})
+
+/** a release dir as install.sh makes it: the code, VERSION and SERVER_TREE; returns its bin/test-broker */
+function release(version: string, tree: string | null): string {
+  const dir = tmp('tb-rel-')
+  for (const d of ['src', 'bin']) cpSync(join(REPO, d), join(dir, d), { recursive: true })
+  cpSync(join(REPO, 'package.json'), join(dir, 'package.json'))
+  writeFileSync(join(dir, 'VERSION'), `${version}\n`)
+  if (tree) writeFileSync(join(dir, 'SERVER_TREE'), `${tree}\n`)
+  return join(dir, 'bin', 'test-broker')
+}
+
+test('versionMatch (#78): the same version; another version with the same server tree is a client-only change; else (or a side with no tree) differs', () => {
+  assert.equal(versionMatch({ version: 'v0.11.1 extra' }, { version: 'v0.11.1', serverTree: null }), 'same')
+  assert.equal(versionMatch({ version: 'v0.11.0', serverTree: 'abc' }, { version: 'v0.11.1', serverTree: 'abc' }), 'client-only')
+  assert.equal(versionMatch({ version: 'v0.11.0', serverTree: 'abc' }, { version: 'v0.11.1', serverTree: 'def' }), 'differs')
+  assert.equal(versionMatch({ version: 'v0.11.0' }, { version: 'v0.11.1', serverTree: 'abc' }), 'differs', 'an older server sends no tree')
+  assert.equal(versionMatch({ version: 'v0.11.0', serverTree: 'abc' }, { version: 'v0.11.1', serverTree: null }), 'differs')
+  assert.equal(versionMatch({ version: null }, { version: 'unknown', serverTree: null }), 'same')
+})
+
+test('server status and doctor after a client-only release (#78): no restart asked when the server tree is the same; a warning when it differs', async () => {
+  const m = machine({ boat: { maxBoxes: 0 } })
+  const bin = release('v0.11.1', 'tree-a')
+  let tree = 'tree-a'
+  const now = Date.now()
+  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET, (op) =>
+    op === 'hello' ? { t: 'hello', version: 'v0.11.0', serverTree: tree, pid: 7, startedAt: now - 65_000, boat: 'off', ssh: 'off', configPath: m.cfgFile }
+    : op === 'status' ? { t: 'status', box: { nproc: 8, load1: 0, leasedCpus: 0, freeCpus: 8, memAvailGb: 9 }, leases: [], boat: null }
+    : { t: 'error', error: `unknown op ${op}` })
+  try {
+    let r = await cli(['server', 'status'], m.env, bin)
+    assert.equal(r.code, 0, r.err)
+    assert.equal(r.err, '', 'no warning')
+    assert.match(r.out, /^server: test-brokerd v0\.11\.0, up 1m, pid 7 \(this client: v0\.11\.1, a client-only change: no restart needed\)\n/)
+    r = await cli(['server', 'status', '--json'], m.env, bin)
+    assert.deepEqual([JSON.parse(r.out).versionMatch, JSON.parse(r.out).serverTree, JSON.parse(r.out).clientVersion], ['client-only', 'tree-a', 'v0.11.1'])
+    r = await cli(['doctor', '--json'], m.env, bin)
+    const server = JSON.parse(r.out).find((c: { check: string }) => c.check === 'server')
+    assert.equal(server.status, 'ok', JSON.stringify(server))
+    assert.match(server.detail, /test-brokerd v0\.11\.0, pid 7, .*\(this client: v0\.11\.1, a client-only change: no restart needed\)/)
+    // the server code differs: the warning, and doctor's warn
+    tree = 'tree-b'
+    r = await cli(['server', 'status'], m.env, bin)
+    assert.match(r.err, /warning: the server runs v0\.11\.0, this client is v0\.11\.1; restart it to run this version: test-broker server restart/)
+    assert.match(r.out, /pid 7 \(this client: v0\.11\.1\)\n/)
+    r = await cli(['doctor', '--json'], m.env, bin)
+    assert.deepEqual(JSON.parse(r.out).find((c: { check: string }) => c.check === 'server'), { check: 'server', status: 'warn', detail: 'the server runs v0.11.0, this client is v0.11.1', fix: 'test-broker server restart (runs the installed version)' })
+  } finally {
+    await srv.close()
+  }
+})
+
+test('scripts/server-tree.sh (#78): the same hash when only client files changed; another when a server file did', () => {
+  const root = tmp('tb-tree-')
+  const g = (...a: string[]) => execFileSync('git', ['-C', root, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' })
+  execFileSync('git', ['init', '-q', root])
+  mkdirSync(join(root, 'src', 'tb', 'cmd'), { recursive: true })
+  mkdirSync(join(root, 'src', 'core'), { recursive: true })
+  const put = (f: string, v: string) => writeFileSync(join(root, f), v)
+  put('src/tb/server.ts', '1')
+  put('src/tb/cli.ts', '1')
+  put('src/tb/cmd/box.ts', '1')
+  put('src/core/clikit.ts', '1')
+  put('src/core/boatpool.ts', '1')
+  put('README.md', '1')
+  g('add', '-A')
+  g('commit', '-qm', 'one')
+  const hash = (rev = 'HEAD') => execFileSync(join(REPO, 'scripts', 'server-tree.sh'), [root, rev], { encoding: 'utf8' }).trim()
+  const first = hash()
+  assert.match(first, /^[0-9a-f]{40,64}$/)
+  for (const f of ['src/tb/cli.ts', 'src/tb/cmd/box.ts', 'src/core/clikit.ts', 'README.md']) put(f, '2')
+  mkdirSync(join(root, 'test'))
+  put('test/x.test.ts', '1')
+  g('add', '-A')
+  g('commit', '-qm', 'client only')
+  assert.equal(hash(), first)
+  put('src/core/boatpool.ts', '2')
+  g('add', '-A')
+  g('commit', '-qm', 'server')
+  assert.notEqual(hash(), first)
+  assert.equal(hash('HEAD~2'), first, 'any commit, by name')
+})
+
+test('server start against an older server (no hello op, #78): says so at once, exit 0; no 15 s wait', async () => {
+  const m = machine({})
+  unit(m)
+  const sc = fakeSystemctl(m.root)
+  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET, (op) => (op === 'status' ? { t: 'status', box: { nproc: 8, load1: 0, leasedCpus: 0, freeCpus: 8, memAvailGb: 9 }, leases: [], boat: null } : { t: 'error', error: `unknown op ${op}` }))
+  try {
+    const t0 = Date.now()
+    let r = await cli(['server', 'start'], { ...m.env, PATH: sc.PATH })
+    assert.equal(r.code, 0, r.err)
+    assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0} ms`)
+    assert.equal(r.out, `test-brokerd runs, but it is older than this client (it has no hello op), on ${m.env.TEST_BROKER_SOCKET}: it was running already; test-broker server restart runs the installed version\n`)
+    r = await cli(['server', 'start', '--json'], { ...m.env, PATH: sc.PATH })
+    assert.deepEqual(JSON.parse(r.out), { verb: 'start', ok: true, answers: true, older: true })
+    r = await cli(['server', 'restart', '--yes'], { ...m.env, PATH: sc.PATH })
+    assert.match(r.out, /^test-brokerd restarted, but it is older than this client \(it has no hello op\), .*: the unit runs an older release; run scripts\/install\.sh\n$/)
+  } finally {
+    await srv.close()
+  }
+})
+
+test('server run in a terminal (#78): SIGHUP stops it, as Ctrl-C does (the terminal closed); without one it reloads (the test above)', async () => {
+  const m = machine({ boat: { maxBoxes: 0 } })
+  const main = join(REPO, 'src', 'tb', 'main.ts')
+  // a pipe is not a terminal: the option says what a TTY would
+  const p = spawn(process.execPath, ['--no-warnings', '-e', `import(${JSON.stringify(main)}).then((m) => m.runServer({ hangupStops: true }))`], { env: { ...process.env, ...m.env }, stdio: ['ignore', 'pipe', 'pipe'] })
+  try {
+    const said = await stderrUntil(p, /listening on .*; in a terminal: SIGHUP stops it, test-broker server reload reloads/)
+    assert.ok(said)
+    const exit = new Promise<number | null>((res) => p.once('exit', (c) => res(c)))
+    p.kill('SIGHUP')
+    assert.equal(await exit, 0)
+    const log = readFileSync(join(m.env.TEST_BROKER_STATE, 'test-brokerd.log'), 'utf8')
+    assert.match(log, /SIGHUP \(the terminal closed\): stopping/)
+    assert.doesNotMatch(log, /reloading the machine config/)
+    assert.equal((await cli(['server', 'status'], m.env)).code, 69, 'it stopped')
+  } finally {
+    p.kill('SIGKILL')
   }
 })

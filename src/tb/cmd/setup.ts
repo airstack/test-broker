@@ -12,7 +12,7 @@ import { SshHost } from '../../core/ssh.ts'
 import { configDir, loadMachineConfig, parseMachineConfig, socketPath, stateDir, type MachineConfig, type SshConfig, type SshHostConfig } from '../machine-config.ts'
 import { loadRepoConfig, REPO_CONFIG_FILE } from '../repo-config.ts'
 import { login } from '../ssh-hosts.ts'
-import { cliVersion } from '../version.ts'
+import { cliVersion, serverTree, versionMatch } from '../version.ts'
 import { CliError, Conn, EXIT_FAILED, request, within } from './common.ts'
 import type { Hello } from './server.ts'
 
@@ -340,8 +340,9 @@ export async function doctorChecks(): Promise<Check[]> {
   else if (srv.state === 'old') C.push({ check: 'server', status: 'warn', detail: 'the server is older than this client (it has no hello op)', fix: 'test-broker server restart' })
   else {
     const v = String(srv.hello.version ?? 'unknown').split(/\s+/)[0]
-    if (v !== client) C.push({ check: 'server', status: 'warn', detail: `the server runs ${v}, this client is ${client}`, fix: 'test-broker server restart (runs the installed version)' })
-    else C.push({ check: 'server', status: 'ok', detail: `test-brokerd ${v}, pid ${srv.hello.pid}, on ${srv.hello.socket ?? socketPath()}`, fix: null })
+    const match = versionMatch(srv.hello, { version: client, serverTree: serverTree() })
+    if (match === 'differs') C.push({ check: 'server', status: 'warn', detail: `the server runs ${v}, this client is ${client}`, fix: 'test-broker server restart (runs the installed version)' })
+    else C.push({ check: 'server', status: 'ok', detail: `test-brokerd ${v}, pid ${srv.hello.pid}, on ${srv.hello.socket ?? socketPath()}${match === 'client-only' ? ` (this client: ${client}, a client-only change: no restart needed)` : ''}`, fix: null })
     const sp = srv.hello.configPath
     if (sp && !samePath(sp, path)) {
       const i = C.findIndex((c) => c.check === 'config')
