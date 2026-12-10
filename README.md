@@ -179,7 +179,9 @@ with their old output, until a later release (`box drain` keeps its old behavior
 Boat runs a suite's shards in cloud sandboxes ("boxes"), so a big suite does not load your machine. test-broker
 keeps a small pool of boxes, reuses them across runs and repos, and stops idle ones.
 
-Boat is off by default. To turn it on:
+By default (`boat.enabled` unset: `"auto"`), Boat is on when the `boat` CLI answers at the server's start, and off
+when there is no `boat` CLI or it fails. Even then no repo goes to Boat until you name its owner in `boat.owners`. To
+use Boat:
 
 1. Install the Boat CLI and log in. Log in to `gh` too: test-broker sends only **private** GitHub repos to Boat, and
    it asks GitHub (with your `gh` login) whether a repo is private.
@@ -251,8 +253,8 @@ Boat" in [docs/test-broker.md](docs/test-broker.md#without-boat-72).
 
 `scripts/install.sh` also runs `test-broker-web`, a read-only web page of the daemon: live and recent runs, a run's
 log (it refreshes while the run goes on), the boxes (ssh hosts and Boat boxes) and usage. Its top line says when Boat
-is off, when `boat.enabled` is true but Boat is off (a FAIL), and when Boat boxes may still be up. It is its own service, so a fault in it never
-touches the daemon or its runs. It has no route that changes anything.
+is off, when `boat.enabled` is true but Boat is off (a FAIL), and when Boat boxes may still be up. It is its own
+service, so a fault in it never touches the daemon or its runs. It has no route that changes anything.
 
 - Open `http://127.0.0.1:18100/ui/` and enter the token from `~/.config/test-broker/web-token` (made at install).
   The browser keeps it.

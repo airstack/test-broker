@@ -194,8 +194,9 @@ export function boatSetting(cfg: MachineConfig): BoatSetting
 export const boatFail = (b: BoatState) => b.setting === 'on' && !b.on
 ```
 
-`keptRows`: hidden Boat rows in an up state (they may still be up). `status().providers`, `hello` (as fields
-`boat`, `boatWhy`, `boatSetting`, `boatCause`, `boatKeptRows`, `ssh`, `sshHosts`) and `doctor` all use it.
+`keptRows`: hidden Boat rows in an up state (they may still be up). The `status` reply's top-level `providers` (3.2),
+`hello` (as fields `boat`, `boatWhy`, `boatSetting`, `boatCause`, `boatKeptRows`, `ssh`, `sshHosts`) and `doctor` all
+use it.
 
 ### 2.7 How a test proves no Boat call
 
@@ -252,9 +253,9 @@ New text appears only when Boat is off. With Boat on, every line below is as tod
 
 | Command | ssh only |
 |---|---|
-| `ask` | The peek (`peek()`). A run is all ssh or not remote, so: every shard fits on a host (mode `on`): each `ssh` (`now on ssh host ssh-<name>`); else **every** shard `none` (`no box now (it would run here)`). `ssh.mode trial`: every shard `none`, and one more text line `ssh.mode trial: a share of the runs use the hosts (picked at the run)`. `pool` all zeros; `budget` null; a new field `boatOff: <why>`. The text says `ssh hosts: <n> shard(s)` instead of `boat: …`, and has no `pool:` or `budget:` line. Exit code by `askExit`, unchanged. |
+| `ask` | The peek (`peek()`). A run is all ssh or not remote, so: every shard fits on a host (mode `on`): each `ssh` (`now on ssh host ssh-<name>`); else **every** shard `none` (`no box now (it would run here)`). `ssh.mode trial`: every shard `none`, and one more text line `ssh.mode trial: a share of the runs use the hosts (picked at the run)`. `pool` all zeros; `budget` null; new fields `boatOff: <why>` and `sshMode` (the server's `ssh.mode`: the client prefers it to its own config for the trial line). The text says `ssh hosts: <n> shard(s)` instead of `boat: …`, and has no `pool:` or `budget:` line. Exit code by `askExit`, unchanged. |
 | `run` | Shards that fit go to the hosts; else the run goes here (a lease), or exit 75 busy, or 76 advised, as today. Every section 3.1 line of CLI v1 stays byte-for-byte (they say `Boat run <id>` also for a run on ssh hosts; Release B renames, operator decision 6). The `boat` answer gets a new field `boatOff: true` **only from a server with Boat off**; then two warn lines that are not frozen say `running on ssh hosts: <id> (<n> shard(s)); Ctrl-C cancels it` and `the remote run did not start in time; asking again to run here`. Without the field (Boat on, or an older server) the lines are today's `running on Boat: …` and `Boat did not start in time; asking again without Boat`. |
-| `status` | `--json`: `boat` is an object (it was null with Boat off; it stays null with no provider, 2.5): the same fields, `starts` null, `warm` `[]`, `outage` and `auth` at rest, plus `providers` (2.6). Text: the runs and boxes as with Boat; no `Boat paused` line; one line `remote: ssh hosts only (Boat off: <why>)`. `boatFail`: a line `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)`, red on a TTY. `keptRows` > 0: `warning: <n> Boat box(es) may still be up (they were up when Boat turned off)`. |
+| `status` | `--json`: `boat` is an object (it was null with Boat off; it stays null with no provider, 2.5): the same fields, `starts` null, `warm` `[]`, `outage` and `auth` at rest. `providers` (2.6) is a field at the **top level** of the `status` reply (`status.providers`, beside `box`, `leases` and `boat`), present whenever the server knows it, also when `boat` is null (no provider; the operator's decision at the PR 2 review). Text: the runs and boxes as with Boat; no `Boat paused` line; with ssh hosts on, one line `remote: ssh hosts only (Boat off: <why>)`. The `FAIL` and `warning` lines below print also with no provider (after `runs and boxes: Boat is not set up on this machine`). `boatFail`: a line `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)`, red on a TTY. `keptRows` > 0: `warning: <n> Boat box(es) may still be up (they were up when Boat turned off)`. |
 | `logs`, `cancel` | Work on ssh runs (the server now has `Runs` whenever a provider is on). |
 | `box list` | The hosts, as today. The `boxes` reply gets a new field `hiddenBoatRows: number` (0 with Boat on); the text adds `<n> Boat box row(s) not shown: Boat is off` when it is above 0. The old `boxes [--json]` alias strips `hiddenBoatRows` as it strips `view` (`cmd/box.ts`, `cmdBoxes`), so its output stays exact. |
 | `box show`, `pause`, `resume`, `reset <box>` / `--all`, `probe` | Work on hosts, as today. A hidden Boat box: `no box <q> in the pool (Boat is off on this machine; its Boat boxes are not managed)`, exit 1. |
@@ -280,8 +281,9 @@ New text appears only when Boat is off. With Boat on, every line below is as tod
 It reads `status` and `usage` (`web.ts`, `web/index.html`, `web-runs.ts`):
 
 - live runs: unchanged (`boat.runs` with `where.kind` `ssh`, already drawn).
-- pills: `Boat off` (muted) when `providers.boat.on` is false and ssh hosts are on; `Boat FAIL: enabled, but off`
-  (`bad`) when `boatFail`; `<n> Boat box(es) may still be up` (`bad`) when `keptRows` > 0.
+- pills: `Boat off` (muted) when `providers.boat.on` (the status' top-level `providers`) is false and ssh hosts are
+  on; `Boat FAIL: enabled, but off` (`bad`) when `boatFail`; `<n> Boat box(es) may still be up` (`bad`) when
+  `keptRows` > 0.
 - the boxes page: the heading `Boat boxes (n)` becomes `Boxes (n)`.
 - the run page: `The daemon keeps logs only for Boat runs` becomes `… only for remote runs`.
 - the usage page: the Boat tile is already left out when `configured` is false.
@@ -426,14 +428,15 @@ and 3 are merged and the full suite passes. The release notes carry section 5.2.
 1. **PR 1a, Boat off in the remote side.** `offBoat` and `BoatOffError` (`core/boat.ts`); `PoolDeps.hidden`
    (`core/boatpool.ts`, with reconcile's `known` from the DB); `boat.enabled` and `boatSetting()`
    (`machine-config.ts`, `providers.ts`); `BoatDeps.boatOff`, `boatOn`, every gate of 2.2, `refreshSpeed`'s `alive`
-   from the DB, `reconcileTick`/`sweepTick`/`planTick`, the `untracked` events (and `usage.ts` reading them), the
-   whys of 3.1, `peek` with Boat off; B1 (2.3: `boatOffFor`, `Run.boatOff`, `gateChecked`, `moveShard`, `waitForBox`,
-   the gate as a Boat-placement check with Boat on); `startBoat` never null (`boat-side.ts`, `main.ts`). Tests:
-   `test/fail-boat.ts`, `test/tb/ssh-only.test.ts` (2.7, with S1, S2 and B1), a `core` test of `hidden`.
-2. **PR 1b, what the server says.** `providers.ts` types in use; `status().providers`, `hiddenBoatRows` in the
-   `boxes` reply, `Runs.hasProviders()` and the no-provider answers (2.5); `hello` fields and the start log lines
-   (`main.ts`); `planReload`/`reload` (`reload.ts`); `BoatSide.boatOn` and the budget gate (`broker.ts`);
-   `boat.boatOff` on the answer. Tests: the reload cases in `test/tb/reload.test.ts`; `hello` in
+   from the DB, `reconcileTick`/`sweepTick`/`planTick`, the `untracked` events (and `usage.ts` reading them), the whys
+   of 3.1, `peek` with Boat off (with `boatOff` and `sshMode`); B1 (2.3: `boatOffFor`, `Run.boatOff`, `gateChecked`,
+   `moveShard`, `waitForBox`, the gate as a Boat-placement check with Boat on); `startBoat` never null
+   (`boat-side.ts`, `main.ts`). Tests: `test/fail-boat.ts`, `test/tb/ssh-only.test.ts` (2.7, with S1, S2 and B1), a
+   `core` test of `hidden`.
+2. **PR 1b, what the server says.** `providers.ts` types in use; `providers` at the top level of the `status` reply
+   (3.2), `hiddenBoatRows` in the `boxes` reply, `Runs.hasProviders()` and the no-provider answers (2.5); `hello`
+   fields and the start log lines (`main.ts`); `planReload`/`reload` (`reload.ts`); `BoatSide.boatOn` and the budget
+   gate (`broker.ts`); `boat.boatOff` on the answer. Tests: the reload cases in `test/tb/reload.test.ts`; `hello` in
    `test/tb/server-cmd.test.ts` (it expects `ssh: needs-boat` today); the budget check off with Boat off in
    `test/tb/broker.test.ts`. After PR 1a.
 3. **PR 2, the client, reports and docs.** `doctor` (`remoteSide`, check 4), `box add ssh` step 1 removed

@@ -157,9 +157,13 @@ These work with the server down.
      - Boat off by config, or no `boat` CLI, with ssh hosts on: ok (`runs go to ssh hosts, then here`).
      - No `boat` CLI (`auto`) and no ssh hosts: a warn (`no remote provider: every run is here`).
 
-     Then, each as its own warn: Boat boxes that may still be up (they were up when Boat turned off; they run until
-     their ttl: `boat stop` them, or start once with Boat on); Boat off with `ssh.mode` `trial` (only that share of
-     the runs uses the hosts).
+     When the machine config now turns Boat on or off but the server still runs as it started, the line adds a note:
+     a restart applies it (`test-broker server restart`; no `boat` call for it). Then, each on its own line: an
+     older server (v0.11, its `hello` says `ssh: needs-boat`) with ssh hosts listed and Boat off uses no host: a
+     **fail**, fixed by a restart on this release (check 5 checks the hosts, not that the server uses them); Boat
+     boxes that may still be up (a warn: they were up when Boat turned off; they run until their ttl: `boat stop`
+     them, or start once with Boat on); Boat off with `ssh.mode` `trial` (a warn: only that share of the runs uses
+     the hosts).
   5. `ssh <name>`, for each host while `ssh.mode` is not `off`: `true` over ssh within 20 s, with the options
      test-brokerd uses (`BatchMode=yes`, `StrictHostKeyChecking=yes`, …); then within 30 s `node -v`, `git
      --version`, `nproc`, the free GB in the home and a writable `~/cib`. No connection or no writable `~/cib`: a
@@ -427,6 +431,10 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   Boat" under ssh hosts), `boat.maxBoxes`, …; defaults in `src/tb/machine-config.ts`). `boat.sizes` (default all four)
   lists the box sizes this machine may use: a suite with a shard of another size runs locally, and idle or stopped
   boxes of that size are deleted within a minute.
+- **Boat setup: a Boat machine sets `boat.enabled: true`** (#72). Then a `boat` CLI that fails at a server start
+  shows as a FAIL in `status`, `server status`, `doctor` and the web view, not as a quiet switch to Boat off. The
+  default, `"auto"`, stays quiet: it is right for a machine that may or may not have Boat. Details: "Without Boat"
+  under ssh hosts.
 - Units: a shard may give `units` (1-4) instead of `size`. 1 unit = 2 CPUs + 4 GB; a small box holds 1, default 2,
   large 4. Without `units`, the size gives them; with only `units`, the box is the smallest size on this machine that
   holds them. `boat.packing` (machine config, default **off**): shards share boxes by units. A shard takes free units
@@ -824,8 +832,10 @@ and `ssh.scpBin` need a restart).
 
 ### Without Boat (#72)
 
-ssh hosts work with Boat off: a machine may have Boat only, ssh hosts only, both, or neither. While Boat is off, no
-`boat` call happens, and no `gh` call for the repo gate.
+ssh hosts work with Boat off: a machine may have Boat only, ssh hosts only, both, or neither. Boat off by config
+(`boat.enabled: false`, or `boat.maxBoxes` 0): no `boat` call at all. With `"auto"` (the default) the server calls
+`boat limits --json` once at its start; when that fails, Boat is off, and no other `boat` call happens until the next
+start. While Boat is off, no `gh` call is made for the repo gate.
 
 **Boat on or off** (`boat.enabled` in the machine config; Boat on or off needs a restart):
 
@@ -862,16 +872,18 @@ ssh hosts work with Boat off: a machine may have Boat only, ssh hosts only, both
 
 - `ask`: `ssh hosts: <n> shard(s)` instead of `boat: …`, each shard `now on ssh host ssh-<name>` (every shard fits)
   or `no box now (it would run here)`; no `pool:` or `budget:` line. With `ssh.mode` `trial`: `ssh.mode trial: a
-  share of the runs use the hosts (picked at the run)`. `--json`: the peek's `boat` has `boatOff: <why>`.
+  share of the runs use the hosts (picked at the run)`. `--json`: the peek's `boat` has `boatOff: <why>` and
+  `sshMode`.
 - `run`: the frozen lines do not change (they say `Boat run <id>` also for a run on ssh hosts). Two warn lines
   differ when the server says `boatOff: true` in its answer: `running on ssh hosts: <id> (<n> shard(s)); Ctrl-C
   cancels it` and `the remote run did not start in time; asking again to run here`.
-- `status`: one line `remote: ssh hosts only (Boat off: <why>)`; no `Boat paused` line. `boat.enabled: true` with
-  Boat off: `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)` (red on a terminal). Boat
-  boxes that were up when Boat turned off: `warning: <n> Boat box(es) may still be up (they were up when Boat turned
-  off)`. `--json`: `boat` is an object (null only with no provider at all), with `providers` (`boat`: `on`,
-  `setting`, `why`, `cause`, `keptRows`; `ssh`: `on`, `mode`, `hosts`). Read `providers.boat.on`, not `boat: null`,
-  to know whether Boat is on.
+- `status`: with ssh hosts on, one line `remote: ssh hosts only (Boat off: <why>)`; no `Boat paused` line.
+  `boat.enabled: true` with Boat off: `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)` (red
+  on a terminal). Boat boxes that were up when Boat turned off: `warning: <n> Boat box(es) may still be up (they were
+  up when Boat turned off)`. Both lines print also with no provider at all. `--json`: `boat` is an object (null only
+  with no provider at all); `providers` is at the top level, also when `boat` is null (`boat`: `on`, `setting`,
+  `why`, `cause`, `keptRows`; `ssh`: `on`, `mode`, `hosts`). Read `providers.boat.on`, not `boat: null`, to know
+  whether Boat is on.
 - `box list`: the hosts. Boat rows kept from a start with Boat on are not shown: `<n> Boat box row(s) not shown: Boat
   is off` (`--json`: `hiddenBoatRows`; the old `boxes` leaves it out). They stay in `boxes.db`, with their pauses,
   drains and speed marks, for the next start with Boat on. `box show`, `pause`, `resume`, `reset` and `probe` on one
@@ -880,8 +892,10 @@ ssh hosts work with Boat off: a machine may have Boat only, ssh hosts only, both
   log, `status`, `server status`, `doctor` and the web view say how many. Stop them with `boat stop <id>`, or start
   once with Boat on (`box list` then shows them). Their up-hours after Boat turned off are not in `usage`.
 - `server status`, `doctor`: see the CLI section. `usage`: the `boat` provider is listed with `configured: false`
-  when Boat is off by config, or with `auto` and no Boat data in the last 30 days; its text line goes when it has no
-  figures.
+  when Boat is off by config, or with `auto` when `runs.db` has no `boat limits` snapshot from the last 30 days
+  **and** no Boat box event in the report's window (`--days`); with `boat.enabled: true` it is always configured.
+  Its text line goes when it is not configured and has no figures in the window (no Boat pool row, no Boat hours
+  in a day).
 - `server reload`: ssh host changes apply with Boat off, as with Boat on.
 
 **Shared `boat.*` keys.** Some keys under `boat` apply to ssh hosts too: `startDeadlineSec`, `silentSec`,
