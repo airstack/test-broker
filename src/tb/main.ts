@@ -16,6 +16,9 @@ import { RunsDb } from './runs-db.ts'
  *  terminal). Resolves once it listens. */
 export async function runServer(o: { hangupStops?: boolean } = {}): Promise<void> {
   const hangupStops = o.hangupStops ?? !!(process.stdout.isTTY || process.stderr.isTTY)
+  // in a terminal: a write to it once it closed fails with an 'error' event (EIO, EPIPE), which would crash the
+  // server; the log file still gets every line
+  if (hangupStops) for (const st of [process.stdout, process.stderr]) st.on('error', () => {})
   const cfg = loadMachineConfig()
   const dir = stateDir()
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -70,11 +73,7 @@ export async function runServer(o: { hangupStops?: boolean } = {}): Promise<void
   // new in Release A (an older server dies on SIGHUP, so the CLI never sends it): the same as `server reload`. In a
   // terminal (`server run`) a SIGHUP is the terminal going away: stop, as on Ctrl-C
   process.on('SIGHUP', () => {
-    if (hangupStops) {
-      // the terminal is gone: a write to it may fail (EIO); the log file still gets every line
-      for (const st of [process.stdout, process.stderr]) st.on('error', () => {})
-      return void stop('SIGHUP (the terminal closed)')
-    }
+    if (hangupStops) return void stop('SIGHUP (the terminal closed)')
     serverLog('SIGHUP: reloading the machine config')
     void doReload('SIGHUP').catch((e) => serverLog(`reload (SIGHUP): ${(e as Error).message}`))
   })

@@ -118,9 +118,15 @@ again). Nothing to clear: a note, exit 0. It does not end a pause; without `--dr
 drain. `box reset --all` is today's reset of every quarantined box.
 
 **End an automatic drain.** `box reset <box> --drain` does what `box reset <box>` does, and also removes the box's
-automatic drain (retire, hang or install): the box takes shards again at once. Its slow mark goes, and its speed
-counts only shards and probes from now on (as when an ssh host's recheck passes), so old samples do not retire it
-again at once. A Boat box with an automatic drain is then kept, not deleted once free. An operator drain (the old
+automatic drain (retire, hang or install). Its slow mark goes, its speed counts only shards and probes from now on
+(`scoreFrom`), and its timeout, CPU-steal, slow-disk, hang and install-fault counts are cleared, so old samples or
+one more fault do not drain it again at once. It runs no probe: unlike a recheck, it does not check that the box is
+healthy or fast. An ssh host is then cleaned before its next shard, as at a server start: what is left in its slots
+is killed, and after an install drain the installs (`node_modules`) of the drain's repo are reset in each slot
+(every repo's, for a drain that names none). This never runs while a shard of ours is on the host, and the host
+takes no shard until it passes (a failure is logged and tried again by the sweep each minute). A Boat box gets no
+cleanup. It only helps a Boat box that still has work: a Boat box with an automatic drain is deleted as soon as it
+is free, so `--drain` keeps it only when it runs before that. An operator drain (the old
 `box drain`) shows as a pause: `box resume` ends it. The reply's `drain` is the drain it removed (null: none). It is
 a new socket op (`resetDrain`), so an older server answers that it is older than the client (exit 70) and changes
 nothing. Use it instead of `box undrain`, which goes in a later release.
@@ -572,7 +578,9 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   (see CLI, Pause); `test-broker box resume <box>` puts it back. A pause never deletes a box. The automatic drains
   (retire's, an install's and a hang's) take a Boat box out for good: no new shards, deleted once free (at once when
   it is free), and the pool makes a new one when it needs one; an ssh host is kept and rechecked (ssh hosts,
-  Recheck). `test-broker box reset <box> --drain` ends an automatic drain by hand (the box is then kept). The old
+  Recheck). `test-broker box reset <box> --drain` ends an automatic drain by hand (see CLI, End an automatic drain).
+  On a Boat box it helps only while the box still has work: a drained Boat box is deleted as soon as it is free,
+  so once it is gone there is nothing to keep. The old
   `test-broker box drain <box>` keeps its old behavior (a Boat box is deleted once free) and `box undrain` removes any
   drain. Pauses and drains are in `state/box-flags.json`. `test-broker box list` lists every box
   with its score, shards scored, slow time and why it is out, slowest first; `test-broker box show <box>` gives one box

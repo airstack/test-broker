@@ -265,7 +265,8 @@ export function setServerLogFile(f: string | null) {
 
 export function serverLog(m: string) {
   const line = `${new Date().toISOString()} ${m}\n`
-  // a closed terminal (`server run`) can make this write fail: the log file below still gets the line
+  // a write that throws at once must not cost the log file the line (a failed write to a closed terminal is an
+  // 'error' event instead: `server run` and runServer handle those)
   try {
     process.stderr.write(line)
   } catch {}

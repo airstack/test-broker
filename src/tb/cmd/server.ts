@@ -23,6 +23,9 @@ export const serverLogPath = (env = process.env) => join(stateDir(env), 'test-br
 
 /** `server run`: the server in this process, in the foreground (bin/test-brokerd runs the same code). Ctrl-C stops it. */
 export async function cmdServerRun(ctx: Ctx): Promise<number> {
+  // in the foreground, stdout and stderr are a terminal or a pipe that can close under it: a failed write is an
+  // 'error' event (EIO, EPIPE), and with no handler it would crash the server (the log file keeps every line)
+  for (const st of [process.stdout, process.stderr]) st.on('error', () => {})
   // the server's modules only here: the other commands never load them
   const { runServer } = await import('../main.ts')
   try {
