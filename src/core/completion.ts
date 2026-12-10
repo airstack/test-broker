@@ -106,7 +106,14 @@ function bash(m: Model): string {
     '  case $kind in',
     "    '' | -) ;;",
     '    =*) kind=${kind#=}; COMPREPLY=($(compgen -W "${kind//,/ }" -- "$cur")) ;;',
-    `    *) COMPREPLY=($(compgen -W "$(${m.app} __complete "$kind" 2>/dev/null)" -- "$cur")) ;;`,
+    // values from the server or a repo's config: never through compgen -W (it expands $(…) in them); a plain prefix
+    // compare, one line a value
+    '    *)',
+    '      local v',
+    '      local -a vals',
+    `      mapfile -t vals < <(${m.app} __complete "$kind" 2>/dev/null)`,
+    '      for v in "${vals[@]}"; do [[ $v == "$cur"* ]] && COMPREPLY+=("$v"); done',
+    '      ;;',
     '  esac',
     '}',
     `complete -F ${m.fn} ${m.app}`,

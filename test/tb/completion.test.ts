@@ -5,7 +5,7 @@ import '../tmp-root.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -89,7 +89,7 @@ test('bash: commands, subcommands, flags, a flag value, choices, help, box and s
     [['help', 'box', 'p'], 'pause probe'],
     [['completion', ''], 'bash zsh fish'],
     [['server', 'in'], 'install'],
-    [['server', 'install', '--'], '--web --dry-run --json --no-color --help'],
+    [['server', 'install', '--'], '--web --force --dry-run --json --no-color --help'],
     [['--v'], '--version'],
     [['st'], 'status'],
   ]
@@ -105,6 +105,33 @@ test('bash: commands, subcommands, flags, a flag value, choices, help, box and s
     const [opt, reply] = out[i].split('|')
     assert.equal(want.startsWith('compopt') ? opt : reply, want, `test-broker ${w.join(' ')}`)
   })
+})
+
+test('bash: a hostile box or suite name is a value, never code ($(…), backticks, globs, quotes)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tb-compl-'))
+  const bin = join(dir, 'bin')
+  mkdirSync(bin)
+  const pwned = join(dir, 'PWNED')
+  const hostile = [`a$(touch ${pwned})b`, `a\`touch ${pwned}\`c`, 'a*', "a'q", 'b-other']
+  writeFileSync(join(dir, 'values'), `${hostile.join('\n')}\n`)
+  writeFileSync(join(bin, 'test-broker'), `#!/bin/sh\n[ "$1" = __complete ] && cat ${JSON.stringify(join(dir, 'values'))}\nexit 0\n`)
+  chmodSync(join(bin, 'test-broker'), 0o755)
+  writeFileSync(join(dir, 'c.bash'), completionScript(app(), 'bash'))
+  const script = [
+    `source ${JSON.stringify(join(dir, 'c.bash'))}`,
+    `cd ${JSON.stringify(dir)}`,
+    'for w in box run; do',
+    '  if [ $w = box ]; then COMP_WORDS=(test-broker box show a); else COMP_WORDS=(test-broker run a); fi',
+    '  COMP_CWORD=3; [ $w = run ] && COMP_CWORD=2',
+    '  _test_broker',
+    '  printf "%s\\n" "${COMPREPLY[@]}"',
+    '  echo ---',
+    'done',
+  ].join('\n')
+  const out = execFileSync('bash', ['-c', script], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } })
+  const want = `${hostile.filter((v) => v.startsWith('a')).join('\n')}\n---\n`
+  assert.equal(out, want + want, 'each value as it is, and only those that start with the word')
+  assert.ok(!existsSync(pwned), 'nothing ran')
 })
 
 test('__complete: suite names from this repo; box names from a fast server; nothing (exit 0) when it is down or slow', async () => {
