@@ -402,3 +402,61 @@ test('broker: same code: a third run of an unchanged failing worktree is advised
   assert.equal(c.decision, 'local')
   b.release('c2')
 })
+
+test('broker: earlierPass: an advise-mode same-tree hit names the earlier pass in the answer, not in runs.db; log mode and same code give none', async () => {
+  const root = tmp('tb-steer-')
+  const { work } = makeOrigin(join(root, 'origins'), 'me/app')
+  const usage = new RunsDb(':memory:')
+  const tree = (await worktreeTree(work))!
+  const head = execFileSync('git', ['-C', work, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  const now = Date.now()
+  const end = now - H + 60_000
+  usage.startRun({ id: 'old', repo: 'me/app', root: work, suite: 'unit', shape: 'whole', argsN: 0, whereRan: 'local', boatWhy: null, startedAt: now - H, cpus: 8, shards: null })
+  usage.endRun('old', { endedAt: end, exitCode: 0, endedHow: 'done', cpuMin: 60, planHours: 0 })
+  usage.setGit('old', { head, tree })
+  const repoCfg = parseRepoConfig({ suites: { unit: { local: { cpus: 2 } } } }, work)
+  const cfg = structuredClone(MACHINE_DEFAULTS)
+  cfg.steer.mode = 'advise'
+  const b = new Broker({ cfg, stateDir: join(root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', loadConfig: () => repoCfg, log: () => {}, usage })
+  const a = await b.ask({ root: work, suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
+  assert.equal(a.decision, 'advise')
+  if (a.decision === 'advise') assert.deepEqual(a.advise.earlierPass, { suite: 'unit', at: new Date(end).toISOString(), run: 'old' })
+  const rec = usage.runsSince(0).find((r) => r.whereRan === 'advised')!
+  assert.deepEqual(Object.keys(rec.steer!).sort(), ['advised', 'confirm', 'medianCpuMin', 'reasons'], 'not stored in runs.db')
+  // the same tree in log mode: no earlierPass
+  const q = { repo: 'me/app', root: work, suite: repoCfg.suites.unit, shape: 'whole' as const, argsKey: '-', head, now }
+  const l = await judge(usage, cfgOf({ mode: 'log' }), q, async () => tree)
+  assert.equal(l.reasons[0].check, 'sameTree')
+  assert.equal(l.earlierPass, undefined)
+  assert.equal((await judge(usage, cfgOf({ checks: { sameTree: 'log' } }), q, async () => tree)).earlierPass, undefined)
+  // advised by same code only (failed runs, not a pass): none
+  const f = new RunsDb(':memory:')
+  for (const [i, ago] of [[1, 40], [2, 20]]) {
+    f.startRun({ id: `f${i}`, repo: 'me/app', root: work, suite: 'unit', shape: 'whole', argsN: 0, argsKey: '-', whereRan: 'local', boatWhy: null, startedAt: now - ago * 60_000, cpus: 8, shards: null })
+    f.endRun(`f${i}`, { endedAt: now - ago * 60_000 + 60_000, exitCode: 1, endedHow: 'done', cpuMin: 60, planHours: 0 })
+    f.setGit(`f${i}`, { tree })
+  }
+  const sc = await judge(f, cfgOf({ checks: { sameCode: 'advise' } }), q, async () => tree)
+  assert.equal(sc.advised, true)
+  assert.equal(sc.earlierPass, undefined)
+})
+
+test('broker: a local answer carries runId, its runs.db row; none without runs.db, and none for a peek', async () => {
+  const root = tmp('tb-runid-')
+  const { work } = makeOrigin(join(root, 'origins'), 'me/app')
+  const repoCfg = parseRepoConfig({ suites: { unit: { local: { cpus: 2 } } } }, work)
+  const usage = new RunsDb(':memory:')
+  const mk = (u: RunsDb | null, n: string) => new Broker({ cfg: structuredClone(MACHINE_DEFAULTS), stateDir: join(root, `state-${n}`), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', loadConfig: () => repoCfg, log: () => {}, usage: u })
+  const b = mk(usage, 'u')
+  const a = await b.ask({ root: work, suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
+  assert.equal(a.decision, 'local')
+  if (a.decision === 'local') {
+    assert.ok(a.local.runId?.startsWith(`${a.local.lease}-`), a.local.runId)
+    assert.deepEqual(usage.runsSince(0).map((r) => r.id), [a.local.runId])
+  }
+  b.release('c1')
+  const p = await b.ask({ root: work, suite: 'unit', flags: {}, pid: 2, args: [] }, 'c2', true)
+  assert.ok(p.decision === 'local' && p.local.runId === undefined)
+  const n = await mk(null, 'n').ask({ root: work, suite: 'unit', flags: {}, pid: 3, args: [] }, 'c3')
+  assert.ok(n.decision === 'local' && !('runId' in n.local))
+})

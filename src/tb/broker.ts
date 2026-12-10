@@ -7,7 +7,7 @@ import { availableParallelism, freemem, hostname, loadavg } from 'node:os'
 import { admitLocal, freeCpus, leasedCpus, type AskFlags, type Box, type BusyReason, type Lease } from './admit.ts'
 import { History } from './history.ts'
 import type { RunsDb, UsageSteer } from './runs-db.ts'
-import { adviceText, heavyClass, judge, pickAdvice, type SteerVerdict } from './steer.ts'
+import { adviceText, heavyClass, judge, pickAdvice, type EarlierPass, type SteerVerdict } from './steer.ts'
 import { buildSnapshot } from '../core/snapshot.ts'
 import type { MachineConfig } from './machine-config.ts'
 import { loadRepoConfig, pickPassEnv, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
@@ -20,11 +20,13 @@ export type BoxView = { nproc: number; load1: number; leasedCpus: number; freeCp
 
 export type Answer =
   | { decision: 'boat'; boat: { run: string; shards: number; follow: string }; box: BoxView }
-  | { decision: 'local'; local: { lease: string; cpus: number; locks: string[] }; box: BoxView; boatWhy?: string; peek?: PeekInfo }
+  /** runId: the run's runs.db row (none when nothing was recorded) */
+  | { decision: 'local'; local: { lease: string; cpus: number; locks: string[]; runId?: string }; box: BoxView; boatWhy?: string; peek?: PeekInfo }
   | { decision: 'busy'; busy: { reasons: BusyReason[]; retryAfterSec: number; boatWhy?: string; noFallback?: true }; box: BoxView; peek?: PeekInfo }
   | { decision: 'error'; error: string }
   /** steered: not run; `message` is the facts and the repo's advice; rerun with TEST_BROKER_CONFIRM to run it */
-  | { decision: 'advise'; advise: { message: string; checks: string[] } }
+  /** earlierPass: the earlier pass an advise-mode sameTree check found (the result file's `earlierPass`) */
+  | { decision: 'advise'; advise: { message: string; checks: string[]; earlierPass?: EarlierPass } }
 
 /** a peek's extra answer (`test-broker ask`): what Boat would give now, and the steering checks as they would judge */
 export type PeekInfo = { boat: BoatPeek | null; steer: { check: string; mode: string; message: string }[] }
@@ -186,7 +188,7 @@ export class Broker {
           if (t) this.d.usage!.setGit(rid, { tree: t })
           void gitInfo(req.root).then((g) => this.record(() => this.d.usage!.setGit(rid, g)))
         })
-        return { decision: 'advise', advise: { message: adviceText(v, pickAdvice(suite.advice, cfg.advice, suite.name), suite.name), checks: v.reasons.filter((r) => r.mode === 'advise').map((r) => r.check) } }
+        return { decision: 'advise', advise: { message: adviceText(v, pickAdvice(suite.advice, cfg.advice, suite.name), suite.name), checks: v.reasons.filter((r) => r.mode === 'advise').map((r) => r.check), ...(v.earlierPass ? { earlierPass: v.earlierPass } : {}) } }
       }
     }
     // #31: a heavy suite whose Boat run did not start does not fall back to this machine, unless the caller allows it.
@@ -252,6 +254,7 @@ export class Broker {
       return { decision: 'busy', busy: { reasons: a.reasons, retryAfterSec: a.retryAfterSec, ...(boatWhy ? { boatWhy } : {}) }, box: this.boxView(box), ...(dryRun ? { peek: peekInfo() } : {}) }
     }
     let id = 'peek'
+    let runId: string | undefined
     if (!dryRun) {
       id = `L-${++this.n}`
       const fallbackOf = typeof req.flags.fallbackOf === 'string' ? req.flags.fallbackOf : undefined
@@ -263,6 +266,7 @@ export class Broker {
         this.leaseRun.set(id, rid)
         lease.runId = rid
         this.d.usage!.startRun({ id: rid, repo, root: req.root, suite: suite.name, shape, argsN: (req.args ?? []).length, argsKey: ak, whereRan: 'local', boatWhy: boatWhy ?? null, startedAt: this.d.now(), cpus: a.cpus, shards: null })
+        runId = rid
         if (verdict) this.d.usage!.setSteer(rid, verdict.heavy, strip(verdict))
         void gitInfo(req.root).then((g) => {
           if (g.branch) lease.branch = g.branch
@@ -273,7 +277,7 @@ export class Broker {
         else if (this.cfg.steer.mode !== 'off') void tree().then((t) => t && this.record(() => this.d.usage!.setGit(rid, { tree: t })))
       })
     }
-    return { decision: 'local', local: { lease: id, cpus: a.cpus, locks: a.locks }, box: this.boxView(box), ...(boatWhy ? { boatWhy } : {}), ...(dryRun ? { peek: peekInfo() } : {}) }
+    return { decision: 'local', local: { lease: id, cpus: a.cpus, locks: a.locks, ...(runId ? { runId } : {}) }, box: this.boxView(box), ...(boatWhy ? { boatWhy } : {}), ...(dryRun ? { peek: peekInfo() } : {}) }
   }
 
   /**

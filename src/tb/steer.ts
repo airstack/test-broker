@@ -21,7 +21,9 @@ export const CONFIRM_MIN = 15
 
 /** argsKey: the hash of the suite args (argsKey in eta.ts; '-': none): "already passed" needs the same args */
 export type SteerAsk = { repo: string; root: string; suite: Suite; shape: 'whole' | 'narrowed'; argsKey: string; head: string | null; now: number; confirm?: string | null }
-export type SteerVerdict = UsageSteer & { heavy: boolean | null }
+/** an earlier pass of this exact tree (an advise-mode sameTree hit): `at` is its end, ISO UTC. Not stored in runs.db */
+export type EarlierPass = { suite: string; at: string; run: string }
+export type SteerVerdict = UsageSteer & { heavy: boolean | null; earlierPass?: EarlierPass }
 
 const median = (a: number[]) => {
   if (!a.length) return null
@@ -69,11 +71,13 @@ export async function judge(db: RunsDb, cfg: SteerConfig, q: SteerAsk, tree: () 
   if (checkMode(cfg, 'sameTree') !== 'off' && q.head && db.passedAtHead(q.repo, q.suite.name, q.head, q.now - cfg.sameTreeHours * H)) {
     const t = await tree().catch(() => null)
     const hit = t ? db.passedOnTree(q.repo, q.suite.name, t, q.now - cfg.sameTreeHours * H, q.argsKey) : null
-    if (hit)
+    if (hit) {
+      if (checkMode(cfg, 'sameTree') === 'advise') v.earlierPass = { suite: q.suite.name, at: new Date(hit.endedAt!).toISOString(), run: hit.id }
       v.reasons.push({
         check: 'sameTree', mode: checkMode(cfg, 'sameTree'),
         message: `This exact code already passed \`${q.suite.name}\`${q.argsKey !== '-' ? ' with the same args' : ''}${cost} at ${hhmm(hit.endedAt!)} UTC (${hit.id}, ${hit.whereRan}${hit.root !== q.root ? `, from ${hit.root}` : ''}). Running it again tests nothing new.`,
       })
+    }
   }
 
   if (checkMode(cfg, 'sameCode') !== 'off') {
