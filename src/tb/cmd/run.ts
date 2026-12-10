@@ -4,7 +4,11 @@ import type { BoatPeek } from '../boat-side.ts'
 import type { Answer, PeekInfo } from '../broker.ts'
 import { execFileSync, spawn } from 'node:child_process'
 import { availableParallelism } from 'node:os'
-import { resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { closeSync, fchmodSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
+import type { EarlierPass } from '../steer.ts'
+import { brokerVersion } from '../version.ts'
 import { socketPath } from '../machine-config.ts'
 import { loadRepoConfig, pickPassEnv } from '../repo-config.ts'
 import { parseDuration, type Ctx } from '../../core/clikit.ts'
@@ -27,22 +31,89 @@ export function parseTtl(v: string, maxMin = 1440): number | null {
   return parseDuration(v, maxMin)
 }
 
+/** `run`'s look at the flags before the suite name: the argv for parseFlags (null: help), the result file */
+export type RunPrescan = { argv: string[] | null; resultFile?: string; error?: string }
+
 /**
  * `run`'s own look at the flags before the suite name (new in v1): `-h`/`--help` prints the help, `--no-color` is
- * taken out. After the suite name both stay suite args, as before. Returns null for help.
+ * taken out, `--here` is `--no-boat`, `--result-file <path>` is taken out. After the suite name they all stay suite
+ * args, as before. `error`: a `--result-file` with no value (the run then exits 2).
  */
-export function runPrescan(argv: string[]): string[] | null {
+export function runPrescanAll(argv: string[]): RunPrescan {
   const out: string[] = []
+  const r: RunPrescan = { argv: out }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
-    if (a === '--' || !a.startsWith('-')) return [...out, ...argv.slice(i)]
-    if (a === '-h' || a === '--help') return null
+    if (a === '--' || !a.startsWith('-')) {
+      r.argv = [...out, ...argv.slice(i)]
+      return r
+    }
+    if (a === '-h' || a === '--help') return { ...r, argv: null }
     if (a === '--no-color') continue
+    if (a === '--here') {
+      out.push('--no-boat')
+      continue
+    }
+    if (a === '--result-file' || a.startsWith('--result-file=')) {
+      const inline = a.startsWith('--result-file=')
+      const v = inline ? a.slice('--result-file='.length) : argv[i + 1]
+      const bad = v === undefined || v === '' || (!inline && v.startsWith('--'))
+      if (!inline && !bad) i++
+      if (bad) {
+        r.error = '--result-file needs a value: <path>'
+        delete r.resultFile
+      } else if (!r.error) r.resultFile = v
+      continue
+    }
     out.push(a)
     if (a === '--cpus' && i + 1 < argv.length) out.push(argv[++i])
   }
-  return out
+  return r
 }
+
+/** the argv for parseFlags, or null for help (throws for a bad --result-file) */
+export function runPrescan(argv: string[]): string[] | null {
+  const p = runPrescanAll(argv)
+  if (p.argv && p.error) throw new UsageError(p.error)
+  return p.argv
+}
+
+export const RESULT_SCHEMA = 'test-broker-result/1'
+export type RunOutcome = 'pass' | 'fail' | 'local-pass' | 'local-fail' | 'busy' | 'no-result' | 'refused' | 'direct' | 'error' | 'interrupted'
+/** the result file (spec §5.1.1): every field is always present, null when it does not apply */
+export type RunResult = {
+  schema: typeof RESULT_SCHEMA; outcome: RunOutcome; exitCode: number; suite: string | null; run: string | null
+  remoteRun: string | null; where: 'here' | 'remote' | null; retrySec: number | null; earlierPass: EarlierPass | null
+  leaseLost: boolean; reason: string | null; brokerVersion: string | null
+}
+
+/** Write `r` to `path` (absolute): a temp file in the same dir, mode 0600, then a rename. A failure is one warning. */
+export function writeResultFile(path: string, r: RunResult): boolean {
+  const tmp = join(dirname(path), `.${basename(path)}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`)
+  let fd: number | null = null
+  try {
+    fd = openSync(tmp, 'wx', 0o600)
+    fchmodSync(fd, 0o600)
+    writeSync(fd, `${JSON.stringify(r)}\n`)
+    closeSync(fd)
+    fd = null
+    renameSync(tmp, path)
+    return true
+  } catch (e) {
+    if (fd != null)
+      try {
+        closeSync(fd)
+      } catch {}
+    try {
+      unlinkSync(tmp)
+    } catch {}
+    warn(`warning: cannot write the result file ${path}: ${(e as Error).message}`)
+    return false
+  }
+}
+
+const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const
+type Sig = keyof typeof SIGNALS
 
 /** Run `cmd` here and return its exit code (128+n for a signal). Signals to us go to it; we wait for it. */
 function runHere(cmd: string[], env: NodeJS.ProcessEnv): Promise<number> {
@@ -64,9 +135,10 @@ function runHere(cmd: string[], env: NodeJS.ProcessEnv): Promise<number> {
 
 /**
  * Follow a Boat run to its end. `fallback`: a run that ends not started goes on here, so its receipt has no RESULT
- * line (the run here gives the RESULT; #3).
+ * line (the run here gives the RESULT; #3). `stopped`: a signal closed the connection (no "lost" line then).
+ * `receipt`: the done event's receipt; none: the connection was lost first.
  */
-async function followRun(c: Conn, run: string, fallback = false): Promise<{ code: number; notStarted: boolean }> {
+async function followRun(c: Conn, run: string, fallback = false, stopped = () => false): Promise<{ code: number; notStarted: boolean; receipt?: string }> {
   const partial = new Map<string, string>()
   const out = (shard: string, data: string) => {
     const s = (partial.get(shard) ?? '') + data
@@ -77,7 +149,7 @@ async function followRun(c: Conn, run: string, fallback = false): Promise<{ code
   for (;;) {
     const m = await c.next()
     if (!m) {
-      warn(`lost the daemon while following ${run}`)
+      if (!stopped()) warn(`lost the daemon while following ${run}`)
       return { code: 2, notStarted: false }
     }
     if (m.t !== 'run') continue
@@ -89,29 +161,95 @@ async function followRun(c: Conn, run: string, fallback = false): Promise<{ code
       const notStarted = !!(e as { notStarted?: boolean }).notStarted
       const receipt = notStarted && fallback ? e.receipt?.replace(/^RESULT: .*$/m, `Boat run ${run} not started: asking again without Boat`) : e.receipt
       if (receipt) process.stdout.write(`\n${receipt}\n`)
-      return { code: e.code, notStarted }
+      return { code: e.code, notStarted, receipt: e.receipt ?? '' }
     }
   }
 }
 
+/** the first advise check's message, from the advice text (its `  - <message>` lines), else the check's name */
+function firstAdvice(a: { message: string; checks?: string[] }): string | null {
+  const m = /^ {2}- (.+)$/m.exec(a.message)
+  return m ? m[1] : a.checks?.[0] ?? null
+}
+
+type RunState = { here: boolean; sig: number | null; conn: Conn | null }
+
+/**
+ * `run`: ask, then run here, follow the remote run, or exit 75/76 (spec §3.1). With `--result-file` or
+ * TEST_BROKER_RESULT_FILE it writes `test-broker-result/1` when it ends, by any path (spec §5.1.1).
+ */
 export async function cmdRun(ctx: Ctx): Promise<number> {
-  const argv = runPrescan(ctx.argv)
-  if (!argv) {
+  const pre = runPrescanAll(ctx.argv)
+  if (!pre.argv) {
     process.stdout.write(ctx.help())
     return 0
   }
+  // the flag wins; a bad flag value: the env var's path, else nowhere. Relative: against the current dir
+  const file = pre.resultFile ?? (process.env.TEST_BROKER_RESULT_FILE || undefined)
+  const path = file ? resolve(file) : null
+  // the command never sees it: a nested `test-broker run` must not write over this one's file
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env.TEST_BROKER_RESULT_FILE
+  const r: RunResult = {
+    schema: RESULT_SCHEMA, outcome: 'error', exitCode: 2, suite: null, run: null, remoteRun: null, where: null,
+    retrySec: null, earlierPass: null, leaseLost: false, reason: null, brokerVersion: brokerVersion()?.split(/\s+/)[0] || null,
+  }
+  // SIGINT, SIGTERM and SIGHUP for run's whole life: while the command runs here they go to it (runHere); while run
+  // waits for an answer or follows a remote run, the connection closes (the server cancels the run) and run exits
+  // 128 + n, `interrupted`
+  const st: RunState = { here: false, sig: null, conn: null }
+  const onSig = (s: Sig) => () => {
+    if (st.here || st.sig != null) return
+    st.sig = SIGNALS[s]
+    st.conn?.close()
+  }
+  const handlers = (Object.keys(SIGNALS) as Sig[]).map((s) => [s, onSig(s)] as const)
+  for (const [s, h] of handlers) process.on(s, h)
+  try {
+    if (pre.error) throw new UsageError(pre.error)
+    const code = await runInner(pre.argv, env, r, st)
+    r.exitCode = code
+    return code
+  } catch (e) {
+    Object.assign(r, { outcome: 'error', exitCode: 2, where: null, run: null, remoteRun: null, reason: (e as Error).message })
+    throw e
+  } finally {
+    for (const [s, h] of handlers) process.off(s, h)
+    if (path) writeResultFile(path, r)
+  }
+}
+
+/** cmdRun's paths; each sets the result's outcome (spec §5.1.1) and returns the exit code */
+async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult, st: RunState): Promise<number> {
   const { flags, rest, cmd } = parseFlags(argv)
   if (!rest.length || !cmd.length) throw new UsageError('usage: test-broker run [flags] <suite> [suite args…] -- <command…>')
   const [suite, ...args] = rest
-  const direct = (why: string) => {
+  r.suite = suite
+  const set = (o: Partial<RunResult>) => Object.assign(r, o)
+  const interrupted = (where: RunResult['where'], run: string | null = null) => {
+    set({ outcome: 'interrupted', where, run })
+    return 128 + st.sig!
+  }
+  // a Boat run that did not start: the run here gives the RESULT line, and names it (#3)
+  let notStartedRun: string | null = null
+  /** a run here ended: pass/fail, or local-pass/local-fail after a remote run that did not start (else `o.outcome`) */
+  const here = (code: number, o: Partial<RunResult> = {}) => {
+    set({ where: 'here', ...o })
+    if (notStartedRun) set({ outcome: code === 0 ? 'local-pass' : 'local-fail', remoteRun: notStartedRun, reason: null })
+    else if (!o.outcome) set({ outcome: code === 0 ? 'pass' : 'fail' })
+    return code
+  }
+  const direct = async (why: string) => {
     warn(`${why}; running the command directly`)
-    return runHere(cmd, process.env)
+    st.here = true
+    return here(await runHere(cmd, baseEnv), { outcome: 'direct', reason: why })
   }
   // the daemon is up but gave no usable answer: run here, at a capped CPU share (the daemon can't count this run)
-  const capped = (why: string) => {
+  const capped = async (why: string) => {
     const cpus = fallbackCpus(availableParallelism())
     warn(`${why}; running the command directly with TEST_BROKER_CPUS=${cpus}`)
-    return runHere(cmd, { ...process.env, TEST_BROKER_CPUS: String(cpus) })
+    st.here = true
+    return here(await runHere(cmd, { ...baseEnv, TEST_BROKER_CPUS: String(cpus) }), { outcome: 'direct', reason: why })
   }
   let root: string
   try {
@@ -120,7 +258,12 @@ export async function cmdRun(ctx: Ctx): Promise<number> {
     return direct((e as Error).message)
   }
   const c = await Conn.open()
+  if (st.sig != null) {
+    c?.close()
+    return interrupted(null)
+  }
   if (!c) return direct(`test-brokerd is not running (no answer on ${socketPath()})`)
+  st.conn = c
   let noBoat = !!flags.noBoat
   // the caller's values of the repo's boat.passEnv names go to a Boat run (#8); an unreadable config passes none (the
   // daemon reads it too, and says why)
@@ -128,8 +271,6 @@ export async function cmdRun(ctx: Ctx): Promise<number> {
   try {
     env = pickPassEnv(loadRepoConfig(root), process.env)
   } catch {}
-  // a Boat run that did not start: the run here gives the RESULT line, and names it (#3)
-  let notStartedRun: string | null = null
   const result = (code: number) => {
     // LOCAL-PASS / LOCAL-FAIL: a script that reads `RESULT: PASS|FAIL` as a gate result does not take this one (#31)
     if (notStartedRun) process.stdout.write(`\nRESULT: LOCAL-${code === 0 ? 'PASS' : 'FAIL'} (local fallback; Boat run ${notStartedRun} not started)\n`)
@@ -141,9 +282,11 @@ export async function cmdRun(ctx: Ctx): Promise<number> {
     // the daemon answers in about a second; a slow one must not hold the dev up (closing drops what it would grant)
     const answer = c.next()
     let m = await within(answer, SLOW_ANSWER_MS)
+    if (st.sig != null) return interrupted(null)
     if (m === undefined && ANSWER_TIMEOUT_MS > SLOW_ANSWER_MS) {
       warn(`test-brokerd has not answered in ${SLOW_ANSWER_MS / 1000}s; waiting up to ${ANSWER_TIMEOUT_MS / 1000}s`)
       m = await within(answer, ANSWER_TIMEOUT_MS - SLOW_ANSWER_MS)
+      if (st.sig != null) return interrupted(null)
     }
     if (!m || m.t !== 'answer') {
       c.close()
@@ -158,6 +301,7 @@ export async function cmdRun(ctx: Ctx): Promise<number> {
     if (a.decision === 'advise') {
       c.close()
       process.stderr.write(`${a.advise.message}\n`)
+      set({ outcome: 'refused', where: null, earlierPass: a.advise.earlierPass ?? null, reason: firstAdvice(a.advise) })
       return EXIT_ADVISED
     }
     if (a.decision === 'busy') {
@@ -167,31 +311,40 @@ export async function cmdRun(ctx: Ctx): Promise<number> {
       for (const r of a.busy.reasons) warn(`  ${describeReason(r)}`)
       if (a.busy.boatWhy) warn(`  boat: ${a.busy.boatWhy}`)
       warn(`  ${boxLine(a)}`)
+      if (a.busy.noFallback) set({ outcome: 'no-result', where: 'remote', run: notStartedRun, retrySec: a.busy.retryAfterSec, reason: a.busy.boatWhy ?? `Boat run ${notStartedRun} gave no test result, and this heavy suite does not run here instead` })
+      else set({ outcome: 'busy', where: null, remoteRun: notStartedRun, retrySec: a.busy.retryAfterSec })
       return EXIT_BUSY
     }
     if (a.decision === 'local') {
+      st.here = true
       warn(`running here with ${a.local.cpus} CPU(s) (lease ${a.local.lease}${a.local.locks.length ? `, locks ${a.local.locks.join(', ')}` : ''})${a.boatWhy ? `; boat: ${a.boatWhy}` : ''}`)
       let lost = false
       c.s.once('close', () => (lost = true))
-      const code = await runHere(cmd, { ...process.env, TEST_BROKER_CPUS: String(a.local.cpus), TEST_BROKER_LEASE: a.local.lease })
+      const code = await runHere(cmd, { ...baseEnv, TEST_BROKER_CPUS: String(a.local.cpus), TEST_BROKER_LEASE: a.local.lease })
       if (lost) warn('the daemon went away during the run; the lease was lost')
       else {
         c.send({ op: 'done', lease: a.local.lease, code })
         await c.next()
       }
       c.close()
-      return result(code)
+      return here(result(code), { run: a.local.runId ?? null, leaseLost: lost })
     }
     warn(`running on Boat: ${a.boat.run} (${a.boat.shards} shard(s)); Ctrl-C cancels it`)
-    const r = await followRun(c, a.boat.run, !noBoat)
-    if (r.notStarted && !noBoat) {
+    const f = await followRun(c, a.boat.run, !noBoat, () => st.sig != null)
+    if (st.sig != null) return interrupted('remote', a.boat.run)
+    if (f.notStarted && !noBoat) {
       warn('Boat did not start in time; asking again without Boat')
       noBoat = true
       notStartedRun = a.boat.run
       continue
     }
     c.close()
-    return r.code
+    set({ where: 'remote', run: a.boat.run })
+    if (f.receipt === undefined) set({ outcome: 'error', reason: `lost the daemon while following ${a.boat.run}` })
+    else if (f.code === 0) set({ outcome: 'pass' })
+    else if (f.code === 2) set({ outcome: 'error', reason: /test-broker error: (.*)/.exec(f.receipt)?.[1] ?? 'the remote run ended in a test-broker error' })
+    else set({ outcome: 'fail' })
+    return f.code
   }
 }
 
