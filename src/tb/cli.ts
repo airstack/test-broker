@@ -6,7 +6,7 @@ import type { PeekInfo } from './broker.ts'
 import { execFileSync, spawn } from 'node:child_process'
 import { createConnection, type Socket } from 'node:net'
 import { availableParallelism } from 'node:os'
-import { socketPath, stateDir } from './machine-config.ts'
+import { loadMachineConfig, MACHINE_DEFAULTS, socketPath, stateDir, type MachineConfig } from './machine-config.ts'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { RunsDb } from './runs-db.ts'
@@ -577,47 +577,72 @@ async function cmdSimple(op: 'status' | 'logs' | 'cancel', argv: string[]): Prom
 
 const USAGE_HELP = `test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 
-What tests cost on this machine and on Boat, from ~/.local/state/test-broker/runs.db (read directly: works with
-the daemon down). Times are UTC; days are UTC days.
+What tests cost on this machine and on each provider (Boat, ssh hosts), from ~/.local/state/test-broker/runs.db
+(read directly: works with the daemon down) and the machine config. Times are UTC; days are UTC days.
 
   --days N     the last N days, today included (default 7, at most 366)
-  --repo R     only owner/name R
+  --repo R     only owner/name R (days, suites, checks, runs; providers and pools are this machine's whole state)
   --runs       also list every run, newest first
-  --json       one JSON object instead of the tables (the interface for agents and scripts)
+  --json       one JSON object instead of the tables: test-broker-usage/2, the interface for agents and scripts
 
-Plan hours: what Boat bills. 1 = 4 CPUs for an hour (a default box for an hour); a large box costs 2 an hour.
-  shard-h  the CPUs each Boat shard held, for its run time
-  box-h    each box's up time (creating, resuming, idle, busy), idle tail included, charged to the repo it last
-           ran: this is what Boat bills, and what the daily budget counts
+Units: Boat bills plan hours (1 = 4 CPUs for an hour: a default box; a large box costs 2 an hour; idle up time
+counts). busyHours are wall-clock hours a box or host ran tests, the same for every provider. billedUnits are in
+the provider's billing.unit; null for a flat price.
 
-JSON (fields are added, never renamed; read this, not runs.db, whose schema may change):
-  from, to                 the window (UTC days)
-  days[]                   { day, repos: { "<owner/name>": { runs, boat, local, failed, cpuMin, shardHours, boxHours } } }
-  suites[]                 { repo, suite, shape, runs, medianCpuMin, shardHours, boat, local, heavy }, costliest first
-  today                    { day, boxHours, target, hoursLeft, daysLeft, boatLast24h, at }
-                           target: today's plan hours (hours left at the day's first Boat snapshot over the days left; again from a top-up)
-  steer[]                  { repo, check, advised, wouldAdvise, confirmed } per steering check (sameTree,
-                           sameCode, perWorktree (log only), budget): advised = not run (exit 76); wouldAdvise = log mode, ran;
-                           confirmed = ran on a TEST_BROKER_CONFIRM reason
-  runs[] (with --runs)     one per run test-broker admitted (or advised):
-    id, repo, worktree (the caller's worktree root: match it to an agent's session), branch, head, tree
+JSON (schema "test-broker-usage/2"; read this, not runs.db). Rules: later versions only add fields; ignore fields
+you do not know; every enum is open (accept values you do not know); a documented field is always present (null =
+unknown or not applicable), except runs[] without --runs; arrays are never null; instants are ISO UTC ("Z"); from
+and to are inclusive UTC days, a window's end is exclusive; details objects are free-form and unstable (display only).
+
+  schema, generatedAt, brokerVersion (the installed release or null), machine { id }, dayBoundary ("UTC"), from, to
+  providers[]   the state now, one per bill:
+    id, kind (boat | ssh), account (a label from the machine config's providers.<id>.account, else "default"),
+    configured (false: only in history), at (the provider snapshot it is from, or null)
+    billing { model (plan | flat | hourly | metered), unit (planHour | hour | null), billsIdle, period { start, end } or
+      null, price { amount, currency, per (unit | month) } or null }
+    funds[] { kind (plan | wallet), unit, left, total, expiresAt }
+    meters[] one per metric, window and scope:
+      metric (billedUnits | busyHours | upHours | starts | cost), unit (planHour | hour | start | a currency),
+      scope (account: the provider's figure for the whole account, the same on every machine; machine: this
+      machine's own use), window { size (minute | hour | day | month | period), rolling, start, end },
+      used, left (room before policy.cap, else providerLimit), providerLimit,
+      policy { target, cap, overCap (refuse | allow), reserve, enforced (test-broker acts on all of it) } or null,
+      state (ok | overTarget | overCap, or null with no target or cap), source (provider | computed | config), at
+      Boat: starts per minute, hour and day (account; the day keeps boat.startsReserve), starts per day (machine),
+      billedUnits per period and the last 24 h (account), billedUnits per day (machine; target: today's plan
+      hours, the hours left at the day's first Boat snapshot over the days left), busyHours per day (machine).
+      ssh: busyHours per day (machine). Each configured limit adds or sets a machine meter.
+    hosts[] { id }, details {}
+  days[]        { day, totals { busyHours, cost[] { currency, amount } },
+                  providers[] { id, runs, shards, busyHours, upHours, billedUnits, starts, cost },
+                  repos[] { repo, runs, failed, cpuMin, where { remote, local, advised },
+                            providers[] { id, runs, busyHours, billedUnits } } }
+                hours from box and host state changes; a box's hours go to the repo it last ran
+  suites[]      { repo, suite, shape, runs, medianCpuMin, heavy, where {...}, providers[] { id, runs, billedUnits } },
+                costliest first (billedUnits here: the plan hours the shards held, idle time not included)
+  checks[]      { repo, name, advised, wouldAdvise, confirmed } per steering check (sameTree, sameCode, perWorktree
+                (log only), budget): advised = not run (exit 76); wouldAdvise = log mode, ran; confirmed = ran on a
+                TEST_BROKER_CONFIRM reason
+  pools[]       per provider pool and day: { provider, day, waits, waitMedianSec, startsAvoided, gaveUp,
+                notStartedAfterGiveUp, starts, hours { busy, gap, tail, earlyTail, starting, idleShare }, earlyStops,
+                earlyStopsThenStart } (plan hours; earlyTail and earlyStops: the warm pool stopped an idle box past
+                its target early; ThenStart: a box start of that size followed within 10 min)
+  runs[] (with --runs) one per run test-broker admitted (or advised):
+    machine, id, repo, worktree (the caller's worktree root: match it to an agent's session), branch, head, tree
     suite, shape (whole | narrowed: suite args were given), argsN
-    where (boat | local | advised), boatWhy (why a run went local)
-    startedAt, endedAt (ISO), secs, exitCode (75 busy and 76 advised never reach here as runs; 3 = Boat did not
-      start in time, or no test failed and only Boat or box faults ended it: the caller then usually ran it local,
-      as the next run), endedHow (done | released | not started | infra | error | advised)
-    cpus, cpuMin (CPUs x minutes), planHours (Boat shards), heavy (the learned class at the ask)
-    steer { checks[] { check, mode (log | advise), message }, advised, confirm } or null
-    shards[] { name, box, size, units, memMb, secs, code, peakRamMb, cpuMean, cpuP95, how (reused | shared |
-      resumed | created), waitSecs (it waited for a busy box), waitGaveUp, log } (Boat runs)
+    where (remote | local | advised), whereReason (suiteLocalOnly | remoteOff | remoteNotStarted | remoteNotSetUp |
+      remoteUnavailable | remoteError | notTried | steered; null on a remote run), whereMessage (the text)
+    startedAt, endedAt, secs, exitCode (75 busy and 76 advised never reach here as runs; 3 = the remote run did not
+      start in time, or no test failed and only provider or box faults ended it: the caller then usually ran it
+      local, as the next run), endedHow (done | released | not started | infra | error | advised)
+    cpus, cpuMin (CPUs x minutes), heavy (the learned class at the ask)
+    checks[] { name, mode (log | advise), message }, advised, confirm
+    providers[] { id, shards, busyHours, billedUnits } (a run split over providers lists each)
+    shards[] { name, code, provider, host, box, size, units, memMb, secs, peakRamMb, cpuMean, cpuP95, how (reused |
+      shared | resumed | created | ssh | wait), waitSecs (it waited for a busy box), waitGaveUp, log }
       log: its output in short, kept after the log file is compressed or deleted: { bytes, lines, phases[] { name,
         secs } (the remote script's timed steps), tests { passed, failed, skipped } or null, failing[] (test
         names, at most 20), sources[] { source, bytes } (vitest console blocks by file, biggest first, and "(rest)") }
-  pool[]                   per day, the Boat pool: { day, waits, waitMedianSec, startsAvoided, gaveUp,
-                           notStartedAfterGiveUp, starts, hours { busy, gap, tail, earlyTail, starting, idleShare },
-                           earlyStops, earlyStopsThenStart } (plan hours; earlyTail and earlyStops: the warm pool
-                           stopped an idle box past its target early; ThenStart: a box start of that size followed
-                           within 10 min)
 
 Not recorded: runs that bypass test-broker (TEST_BROKER_OFF, *-direct recipes, a bare pytest or vitest), and the
 client's own direct runs when the daemon is down or does not answer.
@@ -646,9 +671,16 @@ function cmdUsage(argv: string[]): number {
     warn(`no usage recorded yet (${file} does not exist)`)
     return 1
   }
+  let cfg: MachineConfig
+  try {
+    cfg = loadMachineConfig()
+  } catch (e) {
+    warn(`${(e as Error).message}; using the defaults`)
+    cfg = structuredClone(MACHINE_DEFAULTS)
+  }
   const db = new RunsDb(file, { readOnly: true })
   try {
-    const u = usageReport(db, { days, repo, runs })
+    const u = usageReport(db, { days, repo, runs, cfg })
     process.stdout.write(json ? `${JSON.stringify(u)}\n` : `${formatUsage(u)}${runs ? `\n\n${formatRuns(u.runs ?? [])}` : ''}\n`)
   } finally {
     db.close()

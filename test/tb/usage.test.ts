@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { RunsDb } from '../../src/tb/runs-db.ts'
-import { boxHours, formatUsage, parseResources, poolDays, shardPlanHours, usageReport } from '../../src/tb/usage.ts'
+import { boxHours, formatUsage, parseResources, poolDays, shardPlanHours, usageReport, type UsageReport } from '../../src/tb/usage.ts'
 import { Broker } from '../../src/tb/broker.ts'
 import { MACHINE_DEFAULTS } from '../../src/tb/machine-config.ts'
 import { parseRepoConfig } from '../../src/tb/repo-config.ts'
@@ -12,6 +12,11 @@ import { tmp } from '../harness.ts'
 
 const H = 3_600_000
 const T0 = Date.UTC(2026, 10, 18, 0, 0, 0)
+
+const boat = (u: UsageReport) => u.providers.find((p) => p.id === 'boat')!
+const dayRow = (u: UsageReport) => boat(u).meters.find((m) => m.metric === 'billedUnits' && m.scope === 'machine' && m.window.size === 'day')
+const target = (u: UsageReport) => dayRow(u)?.policy?.target ?? null
+const repoOf = (u: UsageReport, repo: string) => u.days[0]?.repos.find((r) => r.repo === repo)
 
 test('a shard costs its CPUs for its time: 2 units for an hour is 1 plan hour (4 CPUs)', () => {
   assert.equal(shardPlanHours(2, 3600), 1)
@@ -54,16 +59,18 @@ test('usage report: per day and repo, the costliest suites, and the day target f
   db.boxEvent({ t: T0 + 2 * H, box: 'b1', size: 'large', state: 'busy', repo: 'o/a' })
   db.boxEvent({ t: T0 + 3 * H, box: 'b1', size: 'large', state: 'stopped', repo: 'o/a' })
   const u = usageReport(db, { days: 1, now })
+  assert.equal(u.schema, 'test-broker-usage/2')
   assert.equal(u.days.length, 1)
-  assert.deepEqual(u.days[0].repos['o/a'], { runs: 2, boat: 1, ssh: 0, local: 1, failed: 1, cpuMin: 312, shardHours: 1, boxHours: 2, sshHours: 0 })
-  assert.equal(u.days[0].repos['o/b'].runs, 1)
-  assert.deepEqual(u.suites[0], { repo: 'o/a', suite: 'test-all', shape: 'whole', runs: 2, medianCpuMin: 240, shardHours: 1, boat: 1, local: 1, heavy: null })
+  // the box was busy 1 h: 1 busy hour, 2 plan hours (large); the runs have no shards, so no provider runs
+  assert.deepEqual(repoOf(u, 'o/a'), { repo: 'o/a', runs: 2, failed: 1, cpuMin: 312, where: { remote: 1, local: 1, advised: 0 }, providers: [{ id: 'boat', runs: 0, busyHours: 1, billedUnits: 2 }] })
+  assert.equal(repoOf(u, 'o/b')!.runs, 1)
+  assert.deepEqual(u.suites[0], { repo: 'o/a', suite: 'test-all', shape: 'whole', runs: 2, medianCpuMin: 240, heavy: null, where: { remote: 1, local: 1, advised: 0 }, providers: [] })
   // the day's target: 100 h left at the first snapshot over the 10 days left then
-  assert.equal(u.today.target, 10)
-  assert.equal(u.today.hoursLeft, 90)
-  assert.equal(u.today.boxHours, 2)
+  assert.equal(dayRow(u)!.policy!.target, 10)
+  assert.equal(dayRow(u)!.used, 2)
+  assert.deepEqual(boat(u).funds[0], { kind: 'plan', unit: 'planHour', left: 90, total: null, expiresAt: new Date(T0 + H + 10 * 24 * H).toISOString() })
   assert.match(formatUsage(u), /o\/a .* 2 .* 1 .* 1 .* 1/)
-  assert.equal(usageReport(db, { days: 1, now, repo: 'o/b' }).days[0].repos['o/a'], undefined)
+  assert.equal(repoOf(usageReport(db, { days: 1, now, repo: 'o/b' }), 'o/a'), undefined)
 })
 
 test('usage: a local lease is recorded (whole/narrowed, its CPUs × time), and a released one too', async () => {
@@ -107,7 +114,10 @@ test('test-broker usage reads runs.db with the daemon down; --json is the report
   const j = await run(['usage', '--json', '--days', '1'])
   assert.equal(j.code, 0)
   const u = JSON.parse(j.out)
-  assert.equal(u.days[0].repos['o/a'].runs, 1)
+  assert.equal(u.schema, 'test-broker-usage/2')
+  assert.equal(u.days[0].repos[0].runs, 1)
+  const withRuns = JSON.parse((await run(['usage', '--json', '--runs', '--days', '1'])).out)
+  assert.equal(withRuns.runs[0].where, 'remote')
   const txt = await run(['usage'])
   assert.match(txt.out, /costliest suites/)
   const help = await run(['usage', '--help'])
@@ -119,40 +129,41 @@ test('the day target counts the wallet: plan hours used up, the wallet still pay
   const db = new RunsDb(':memory:')
   db.plan({ t: T0 + H, hoursLeft: 0, periodEnd: T0 + H + 10 * 24 * H, last24hHours: 50, startsUsed: 3, active: 2, walletHours: 200 })
   const u = usageReport(db, { now: T0 + 2 * H, days: 1 })
-  assert.equal(u.today.target, 20)
-  assert.equal(u.today.walletHours, 200)
-  assert.match(formatUsage(u), /0 plan h \+ 200 wallet h left over/)
+  assert.equal(target(u), 20)
+  assert.deepEqual(boat(u).funds.map((f) => [f.kind, f.left]), [['plan', 0], ['wallet', 200]])
+  assert.match(formatUsage(u), /wallet: 200\.0 planHour left/)
   // an old snapshot (no wallet column read): the plan alone
   db.plan({ t: T0 + 3 * H, hoursLeft: 100, periodEnd: T0 + 3 * H + 10 * 24 * H, last24hHours: 50, startsUsed: 3, active: 2 })
-  assert.equal(usageReport(db, { now: T0 + 2 * H, days: 1 }).today.target, 20, 'the day goes by its first snapshot')
+  assert.equal(target(usageReport(db, { now: T0 + 2 * H, days: 1 })), 20, 'the day goes by its first snapshot')
 })
 
 test('the day target rises when hours are bought during the day (not the next day), and never falls on usage', () => {
   const db = new RunsDb(':memory:')
   const end = T0 + 10 * 24 * H
   db.plan({ t: T0, hoursLeft: 0, periodEnd: end, last24hHours: 50, startsUsed: 3, active: 2, walletHours: 0 })
-  assert.equal(usageReport(db, { now: T0 + H, days: 1 }).today.target, 0, 'out of hours at the day start')
+  assert.equal(target(usageReport(db, { now: T0 + H, days: 1 })), 0, 'out of hours at the day start')
   // 6 h in, 240 wallet hours bought: 9.75 days left from then
   db.plan({ t: T0 + 6 * H, hoursLeft: 0, periodEnd: end, last24hHours: 50, startsUsed: 3, active: 2, walletHours: 240 })
-  assert.equal(usageReport(db, { now: T0 + 7 * H, days: 1 }).today.target, Math.round((240 / 9.75) * 100) / 100)
+  assert.equal(target(usageReport(db, { now: T0 + 7 * H, days: 1 })), Math.round((240 / 9.75) * 100) / 100)
   // use after that lowers the hours left: the target stays
   db.plan({ t: T0 + 8 * H, hoursLeft: 0, periodEnd: end, last24hHours: 50, startsUsed: 3, active: 2, walletHours: 200 })
-  assert.equal(usageReport(db, { now: T0 + 9 * H, days: 1 }).today.target, Math.round((240 / 9.75) * 100) / 100)
+  assert.equal(target(usageReport(db, { now: T0 + 9 * H, days: 1 })), Math.round((240 / 9.75) * 100) / 100)
   // a reserve comes off the bought hours too
-  assert.equal(usageReport(db, { now: T0 + 9 * H, days: 1, reserveHours: 40 }).today.target, Math.round((200 / 9.75) * 100) / 100)
+  assert.equal(target(usageReport(db, { now: T0 + 9 * H, days: 1, cfg: { ...structuredClone(MACHINE_DEFAULTS), steer: { ...MACHINE_DEFAULTS.steer, reserveHours: 40 } } })), Math.round((200 / 9.75) * 100) / 100)
 })
 
-test('runs.db v2 → v4: the plan table gains wallet_hours (old rows read with none), box_events a reason', async () => {
+test('runs.db v2 → v5: the plan table gains wallet_hours, plan_hours and starts (old rows read with none), box_events a reason', async () => {
   const { DatabaseSync } = await import('node:sqlite')
   const file = join(tmp('tb-runsdb-'), 'runs.db')
   const raw = new DatabaseSync(file)
   raw.exec(`CREATE TABLE plan (t INTEGER PRIMARY KEY, hours_left REAL NOT NULL, period_end INTEGER, last24h_hours REAL, starts_used INTEGER, active INTEGER); INSERT INTO plan VALUES (1, 5, 2, NULL, NULL, NULL); CREATE TABLE box_events (id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER NOT NULL, box TEXT NOT NULL, size TEXT NOT NULL, state TEXT NOT NULL, repo TEXT); INSERT INTO box_events (t, box, size, state, repo) VALUES (1, 'b', 'large', 'idle', NULL); PRAGMA user_version = 2`)
   raw.close()
   const db = new RunsDb(file)
-  assert.equal((db.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 4)
-  assert.equal(db.lastPlan()!.walletHours, null)
-  db.plan({ t: 3, hoursLeft: 0, periodEnd: 4, last24hHours: null, startsUsed: null, active: null, walletHours: 7 })
-  assert.equal(db.lastPlan()!.walletHours, 7)
+  assert.equal((db.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 5)
+  assert.deepEqual([db.lastPlan()!.walletHours, db.lastPlan()!.planHours, db.lastPlan()!.starts], [null, null, null])
+  const starts = { day: { used: 80, remaining: 120, limit: 200 }, hour: { used: 1, remaining: 59, limit: 60 }, minute: { used: 0, remaining: 12, limit: 12 } }
+  db.plan({ t: 3, hoursLeft: 0, periodEnd: 4, last24hHours: null, startsUsed: null, active: null, walletHours: 7, planHours: 555.5, starts })
+  assert.deepEqual([db.lastPlan()!.walletHours, db.lastPlan()!.planHours, db.lastPlan()!.starts], [7, 555.5, starts])
   db.boxEvent({ t: 2, box: 'b', size: 'large', state: 'stopping', repo: null, reason: 'idle (past the warm target)' })
   assert.deepEqual(db.boxEventsSince(0).map((e) => [e.state, e.reason]), [['idle', null], ['stopping', 'idle (past the warm target)']])
   db.close()

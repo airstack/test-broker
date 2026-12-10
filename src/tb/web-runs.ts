@@ -2,6 +2,8 @@
 // at a time. The sort and the filters work on every run in the range, not only on the page shown. Also the live
 // runs card: this machine's live runs from the daemon's status (liveRuns).
 import type { RunsDb, UsageRun } from './runs-db.ts'
+import { MACHINE_DEFAULTS, type MachineConfig } from './machine-config.ts'
+import { runView } from './usage.ts'
 
 const DAY = 86_400_000
 const DATE = /^\d{4}-\d{2}-\d{2}$/
@@ -23,7 +25,8 @@ export function runResult(r: Pick<UsageRun, 'whereRan' | 'exitCode' | 'endedAt' 
 
 export type RunRow = {
   id: string; repo: string; worktree: string; branch: string | null; head: string | null
-  suite: string; shape: string; argsN: number; where: string; boatWhy: string | null
+  /** where, whereReason, whereMessage and providers (ids) as in test-broker-usage/2 runs[] */
+  suite: string; shape: string; argsN: number; where: string; whereReason: string | null; whereMessage: string | null; providers: string[]
   startedAt: string; secs: number | null; exitCode: number | null; endedHow: string | null; result: RunResult
   planHours: number | null
   /** the sum over its shards; null: no shard printed a test count (a local run, typecheck, lint) */
@@ -34,7 +37,8 @@ export type RunRow = {
   shardCodes: { name: string; code: number | null }[]
 }
 
-export function runRow(r: UsageRun): RunRow {
+export function runRow(r: UsageRun, cfg: MachineConfig = MACHINE_DEFAULTS): RunRow {
+  const v = runView(r, cfg)
   let tests: RunRow['tests'] = null
   for (const s of r.shards ?? []) {
     const t = s.log?.tests
@@ -46,7 +50,7 @@ export function runRow(r: UsageRun): RunRow {
     }
   }
   return {
-    id: r.id, repo: r.repo, worktree: r.root, branch: r.branch, head: r.head, suite: r.suite, shape: r.shape, argsN: r.argsN, where: r.whereRan, boatWhy: r.boatWhy,
+    id: r.id, repo: r.repo, worktree: r.root, branch: r.branch, head: r.head, suite: r.suite, shape: r.shape, argsN: r.argsN, where: v.where, whereReason: v.whereReason, whereMessage: v.whereMessage, providers: v.providers.map((p) => p.id),
     startedAt: new Date(r.startedAt).toISOString(), secs: r.endedAt != null ? Math.round((r.endedAt - r.startedAt) / 1000) : null,
     exitCode: r.exitCode, endedHow: r.endedHow, result: runResult(r), planHours: r.planHours == null ? null : Math.round(r.planHours * 100) / 100,
     tests, boxes: (r.shards ?? []).map((s) => s.box), shardCodes: (r.shards ?? []).map((s) => ({ name: s.name, code: s.code ?? null })),
@@ -114,11 +118,11 @@ export type RunsPage = {
   repos: string[]
 }
 
-export function runsPage(db: RunsDb, q: RunsQuery, now = Date.now()): RunsPage {
+export function runsPage(db: RunsDb, q: RunsQuery, now = Date.now(), cfg: MachineConfig = MACHINE_DEFAULTS): RunsPage {
   const lo = Date.parse(q.from)
   const hi = Date.parse(q.to) + DAY
   const repo = q.repo?.toLowerCase()
-  const rows = db.runsBetween(lo, hi).filter((r) => !repo || r.repo.toLowerCase() === repo).map(runRow)
+  const rows = db.runsBetween(lo, hi).filter((r) => !repo || r.repo.toLowerCase() === repo).map((r) => runRow(r, cfg))
   const counts = { all: rows.length, failed: 0, advised: 0, passed: 0, running: 0, other: 0 }
   for (const r of rows) counts[r.result]++
   const want = q.result ? rows.filter((r) => r.result === q.result) : rows

@@ -6,7 +6,7 @@
 //   GET /healthz        {"ok":true} (no data; no token needed)
 //   GET /api/status     the daemon's status, plus `live`: its live runs for the page (liveRuns in web-runs.ts)
 //   GET /api/boxes      the pool's boxes with speed and drains
-//   GET /api/usage      ?days=1..366 &repo=owner/name &runs=1: the same JSON as `test-broker usage --json`
+//   GET /api/usage      ?days=1..366 &repo=owner/name &runs=1: the same JSON as `test-broker usage --json` (test-broker-usage/2)
 //   GET /api/log        ?run=<id>: the run's log so far, the last 2 MB
 //   GET /api/runs       ?from=&to= (UTC days, YYYY-MM-DD) &repo= &result= &sort= &dir= &limit= &offset=: the runs
 //                       table, sorted and filtered over the whole range (src/tb/web-runs.ts)
@@ -21,7 +21,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Conn, type Msg } from './cli.ts'
-import { configDir, socketPath, stateDir } from './machine-config.ts'
+import { configDir, loadMachineConfig, MACHINE_DEFAULTS, socketPath, stateDir, type MachineConfig } from './machine-config.ts'
 import { RunsDb } from './runs-db.ts'
 import { runView, usageReport } from './usage.ts'
 import { liveRuns, parseRunsQuery, runsPage, type LiveStatus } from './web-runs.ts'
@@ -110,10 +110,19 @@ export function logView(run: string, msgs: Msg[]): LogView {
   return { run, text, truncated, done }
 }
 
-export type WebDeps = { token: string; socket: string; runsDb: string; html: string; log?: (m: string) => void }
+/** machineConfig: read on each usage request (the config can change while this runs); a bad config gives the defaults */
+export type WebDeps = { token: string; socket: string; runsDb: string; html: string; log?: (m: string) => void; machineConfig?: () => MachineConfig }
 
 export function webHandler(d: WebDeps): (req: IncomingMessage, res: ServerResponse) => void {
   const base = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' }
+  const machineConfig = () => {
+    try {
+      return d.machineConfig ? d.machineConfig() : structuredClone(MACHINE_DEFAULTS)
+    } catch (e) {
+      d.log?.(`test-broker-web: machine config: ${(e as Error).message}; using the defaults`)
+      return structuredClone(MACHINE_DEFAULTS)
+    }
+  }
   const json = (res: ServerResponse, code: number, v: unknown) => {
     res.writeHead(code, { ...base, 'Content-Type': 'application/json; charset=utf-8' })
     res.end(JSON.stringify(v))
@@ -167,9 +176,9 @@ export function webHandler(d: WebDeps): (req: IncomingMessage, res: ServerRespon
       if (!existsSync(d.runsDb)) return json(res, 404, { error: 'no usage recorded yet' })
       const db = new RunsDb(d.runsDb, { readOnly: true })
       try {
-        if (rq) return json(res, 200, runsPage(db, rq))
+        if (rq) return json(res, 200, runsPage(db, rq, Date.now(), machineConfig()))
         const r = db.run(run)
-        return r ? json(res, 200, runView(r)) : json(res, 404, { error: `no run ${run} in runs.db` })
+        return r ? json(res, 200, runView(r, machineConfig())) : json(res, 404, { error: `no run ${run} in runs.db` })
       } finally {
         db.close()
       }
@@ -182,7 +191,7 @@ export function webHandler(d: WebDeps): (req: IncomingMessage, res: ServerRespon
       if (!existsSync(d.runsDb)) return json(res, 404, { error: 'no usage recorded yet' })
       const db = new RunsDb(d.runsDb, { readOnly: true })
       try {
-        return json(res, 200, usageReport(db, { days, repo, runs: q.get('runs') === '1' }))
+        return json(res, 200, usageReport(db, { days, repo, runs: q.get('runs') === '1', cfg: machineConfig() }))
       } finally {
         db.close()
       }
@@ -227,7 +236,7 @@ export function listenAll(handler: ReturnType<typeof webHandler>, addrs: string[
 export function main(): void {
   const log = (m: string) => console.error(m)
   const cfg = loadWebConfig()
-  const handler = webHandler({ token: loadToken(), socket: socketPath(), runsDb: join(stateDir(), 'runs.db'), html: pageHtml(cfg.bridgeApi), log })
+  const handler = webHandler({ token: loadToken(), socket: socketPath(), runsDb: join(stateDir(), 'runs.db'), html: pageHtml(cfg.bridgeApi), log, machineConfig: () => loadMachineConfig() })
   listenAll(handler, cfg.listen, log)
 }
 

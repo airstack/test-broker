@@ -31,7 +31,7 @@ For someone changing the code. What it does and how to use it: [README.md](READM
   PRs merged since the last tag. `install.sh` prints the version (`git describe`; a commit after the last tag
   shows as `v0.2.0-3-gabc1234`).
 - Bump: patch for fixes, minor for new features or behavior changes, major once there is a stable interface to
-  break (`test-broker usage --json`, the CLI's exit codes).
+  break (`test-broker usage --json`, schema `test-broker-usage/2`: only add fields to it; the CLI's exit codes).
 
 ## Layout
 

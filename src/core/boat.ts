@@ -42,13 +42,24 @@ export function envInjects(e: any): string[] {
   return out
 }
 
+const nOrNull = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+function startWindow(w: any): StartWindow {
+  return { used: nOrNull(w?.used), remaining: nOrNull(w?.remaining), limit: nOrNull(w?.limit) }
+}
+
 /** Boat states that mean "has a machine right now". */
 export const RUNNING_STATES = ['provisioned', 'cloning', 'ready', 'idle', 'running']
 
 /** starts left now; dayLimit: the day's limit, when Boat says it (the warm pool's starts guard) */
 export type Starts = { day: number; hour: number; minute: number; dayLimit?: number }
-/** hoursLeft: the plan's included hours left; walletHours: what the wallet buys once they are used up */
-export type PlanInfo = { hoursLeft: number; periodEnd: number | null; last24hHours: number | null; startsUsed: number | null; active: number | null; walletHours?: number | null }
+/** one start window of `boat limits`: used, remaining and the limit (null when Boat leaves one out) */
+export type StartWindow = { used: number | null; remaining: number | null; limit: number | null }
+/** hoursLeft: the plan's included hours left; walletHours: what the wallet buys once they are used up; planHours: the
+ *  plan's included hours for the period; starts: the start windows (the usage report's account meters) */
+export type PlanInfo = {
+  hoursLeft: number; periodEnd: number | null; last24hHours: number | null; startsUsed: number | null; active: number | null; walletHours?: number | null
+  planHours?: number | null; starts?: { day: StartWindow; hour: StartWindow; minute: StartWindow } | null
+}
 
 /** timeoutSec: give up after this long and report exit code 124. */
 export type ExecOpts = { onData?: (s: string) => void; signal?: AbortSignal; timeoutSec?: number }
@@ -236,6 +247,8 @@ export class CliBoat implements Boat {
       startsUsed: typeof d.starts?.day?.used === 'number' ? d.starts.day.used : null,
       active: typeof d.activeSandboxes === 'number' ? d.activeSandboxes : null,
       walletHours: typeof d.packBalanceHours === 'number' ? d.packBalanceHours : typeof d.creditBalanceHours === 'number' ? d.creditBalanceHours : null,
+      planHours: typeof d.planIncluded.vmHours === 'number' ? d.planIncluded.vmHours : null,
+      starts: d.starts && typeof d.starts === 'object' ? { day: startWindow(d.starts.day), hour: startWindow(d.starts.hour), minute: startWindow(d.starts.minute) } : null,
     }
   }
 
