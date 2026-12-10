@@ -24,6 +24,7 @@ import { SIZE_UNITS, UNIT_MEM_MB, boxUnits, loadRepoConfig, type BoatShard, type
 import { argsKey, EtaModel, type EtaKey } from './eta.ts'
 import { dayTarget, repoBoxHours } from './usage.ts'
 import type { RunEvent, Runs } from './server.ts'
+import { boxView, recheckUsable, usable, type BoxCtx } from './boxstate.ts'
 import { Activity, EARLY_STOP_REASON, RECENT_MS, p90, pastTarget, startsGuard, unitsPerAgent, warmUnits } from './warm.ts'
 import { LogSummer } from './logsum.ts'
 import { pruneSeeds, readRunLog, tidyRuns } from './housekeep.ts'
@@ -658,7 +659,7 @@ export class BoatRuns implements BoatSide, Runs {
       let best: { box: string; slot: number; slow: boolean; spare: number; spareMem: number } | null = null
       for (const b of this.pool.boxes()) {
         if (!isSshRow(b) || !this.sshClean.has(b.name) || exclude.has(b.name) || (b.state !== 'idle' && b.state !== 'busy')) continue
-        if (this.flags.drain(b.name) || this.sshDown.has(b.name) || this.stealHigh(b.name) || (strict && this.isSlow(b.name))) continue
+        if (!usable(b, this.boxCtx()) || this.stealHigh(b.name) || (strict && this.isSlow(b.name))) continue
         if (b.state === 'busy' && b.infraFails >= Math.max(1, failLimit - 1)) continue
         const cap = this.ssh.cap(b.name)
         if (!cap || s.units > cap.units || s.memMb > cap.memMb) continue
@@ -849,7 +850,9 @@ export class BoatRuns implements BoatSide, Runs {
     if (!w || w.done) return
     const b = this.pool.d.db.box(box)
     const failLimit = poolConfig(this.d.cfg).cfg.infraFailLimit
-    if (!b || b.state !== 'busy' || b.infraFails >= Math.max(1, failLimit - 1) || !w.only.allow(b)) return this.giveUp(w, `box ${box} is ${b ? (b.state !== 'busy' ? b.state : !w.only.allow(b) ? 'no longer fit for the pool' : 'failing') : 'gone'}`)
+    // fit: the claim's own filter (the suite's box rules) and nothing keeps the box out (usable)
+    const fit = (x: BoxRow) => w.only.allow(x) && usable(x, this.boxCtx(), { byState: false })
+    if (!b || b.state !== 'busy' || b.infraFails >= Math.max(1, failLimit - 1) || !fit(b)) return this.giveUp(w, `box ${box} is ${b ? (b.state !== 'busy' ? b.state : !fit(b) ? 'no longer fit for the pool' : 'failing') : 'gone'}`)
     const cap = this.capOf(box).units
     const slot = freeSlot(this.occ.get(box) ?? new Array<string | null>(cap).fill(null), w.units)
     if (slot < 0 || this.memFree(box) < w.memMb) return
@@ -2381,11 +2384,16 @@ export class BoatRuns implements BoatSide, Runs {
     return { slow: (runSlow && !probeClears) || (probeSlow && !runClears) || stealSlow || diskSlow || timeoutSlow, runSlow, probeSlow, stealSlow, diskSlow, timeoutSlow }
   }
 
-  /** the pool's filter for a suite: no drained box, no box under high CPU steal (#22), and no slow box for an avoidSlow
-   *  suite */
+  /** the pool's filter for a suite: a usable box (not drained; boxstate.ts), no box under high CPU steal (#22), and no
+   *  slow box for an avoidSlow suite. The DB state is the pool's (place() picks by state; a peek counts quarantined) */
   private boxRules(g: BoxFilter, suite: Suite): BoxFilter {
     const strict = !!suite.boat?.avoidSlow
-    return { ...g, allow: (b) => g.allow(b) && !this.flags.drain(b.name) && !this.stealHigh(b.name) && !(strict && this.isSlow(b.name)) }
+    return { ...g, allow: (b) => g.allow(b) && usable(b, this.boxCtx(), { byState: false }) && !this.stealHigh(b.name) && !(strict && this.isSlow(b.name)) }
+  }
+
+  /** what boxView and usable read besides a box's row */
+  private boxCtx(): BoxCtx {
+    return { flags: this.flags, down: this.sshDown, now: this.d.now() }
   }
 
   /** high CPU steal now (steal.ts): such a box gets no new shards until a newer sample clears it, or its sample ages out */
@@ -2511,6 +2519,7 @@ export class BoatRuns implements BoatSide, Runs {
   boxesView() {
     const c = this.d.cfg.boat.speed
     const now = this.d.now()
+    const ctx = this.boxCtx()
     const boxes = this.pool.boxes().map((b) => {
       const sc = this.scores.get(b.name)
       const since = this.flags.slowSince(b.name)
@@ -2521,6 +2530,7 @@ export class BoatRuns implements BoatSide, Runs {
         slowMin: since != null ? Math.round((now - since) / 60_000) : null, drain: this.flags.drain(b.name), infraFails: b.infraFails,
         steal: ((st) => (st ? { pct: st.pct, src: st.src, min: Math.round((now - st.t) / 60_000) } : null))(this.steal.latest(b.name, now, c)),
         ...this.sshView(b),
+        view: boxView(b, ctx),
       }
     })
     boxes.sort((x, y) => Math.max(y.score ?? 0, y.probe?.score ?? 0) - Math.max(x.score ?? 0, x.probe?.score ?? 0) || x.name.localeCompare(y.name))
@@ -2552,11 +2562,11 @@ export class BoatRuns implements BoatSide, Runs {
   /** a box a probe may run on now: idle and running, no shard on it or waiting for it, not drained, not probing */
   /** an ssh host only once its startup cleanup is done (an earlier daemon's shards may still run there) */
   private probeable(b: BoxRow): boolean {
-    return b.state === 'idle' && !!b.boatId && !this.occ.has(b.name) && !this.claims.has(b.name) && !this.flags.drain(b.name) && !this.probing.has(b.name) && !(isSshRow(b) && (!this.sshClean.has(b.name) || this.sshDown.has(b.name)))
+    return b.state === 'idle' && usable(b, this.boxCtx()) && !!b.boatId && !this.occ.has(b.name) && !this.claims.has(b.name) && !this.probing.has(b.name) && !(isSshRow(b) && !this.sshClean.has(b.name))
   }
   /** a quarantined ssh host a recheck probe may run on: nothing of ours on it, not drained, not probing */
   private recheckable(b: BoxRow): boolean {
-    return b.state === 'quarantined' && isSshRow(b) && !!b.boatId && !this.occ.has(b.name) && !this.flags.drain(b.name) && !this.probing.has(b.name)
+    return recheckUsable(b, this.boxCtx()) && isSshRow(b) && !!b.boatId && !this.occ.has(b.name) && !this.probing.has(b.name)
   }
 
   /**
@@ -2738,7 +2748,7 @@ export class BoatRuns implements BoatSide, Runs {
     if (!c) return {}
     const now = this.d.now()
     const d = this.sshDown.get(b.name)
-    const r = this.flags.drain(b.name) ? null : this.recheckPlan(b)
+    const r = recheckUsable(b, this.boxCtx()) ? this.recheckPlan(b) : null
     return {
       kind: 'ssh', host: sshHostName(b.name)!, units: c.units, unitsUsed: (this.occ.get(b.name) ?? []).filter((x) => x !== null).length, memMb: c.memMb, memUsedMb: c.memMb - this.memFree(b.name), slots: c.slots,
       down: d ? { min: Math.round((now - d.since) / 60_000), why: d.why } : null,
@@ -2752,7 +2762,7 @@ export class BoatRuns implements BoatSide, Runs {
       ssh: { mode: this.ssh.cfg.mode, ...(this.ssh.cfg.mode === 'trial' ? { trialShare: this.ssh.cfg.trialShare } : {}), hosts: this.ssh.on ? this.ssh.cfg.hosts.map((h) => h.name) : [] },
       agents: this.activity.active(now).map((a) => ({ repo: a.repo, worktree: a.root, source: a.source })),
       warm: this.warmPlan(),
-      boxes: this.pool.boxes().map((b) => ({ name: b.name, env: b.env, size: b.size, state: b.state, lastRepo: b.lastRepo, reason: b.reason, speed: this.scores.get(b.name)?.score ?? null, slow: this.isSlow(b.name), drained: this.flags.drain(b.name)?.by ?? null, ...(isSshRow(b) ? this.sshView(b) : this.d.cfg.boat.packing ? { units: SIZE_UNITS[b.size] ?? 1, unitsUsed: (this.occ.get(b.name) ?? []).filter((x) => x !== null).length, memMb: (SIZE_UNITS[b.size] ?? 1) * UNIT_MEM_MB, memUsedMb: (SIZE_UNITS[b.size] ?? 1) * UNIT_MEM_MB - this.memFree(b.name) } : {}) })),
+      boxes: this.pool.boxes().map((b) => ({ name: b.name, env: b.env, size: b.size, state: b.state, lastRepo: b.lastRepo, reason: b.reason, speed: this.scores.get(b.name)?.score ?? null, slow: this.isSlow(b.name), drained: this.flags.drain(b.name)?.by ?? null, view: boxView(b, this.boxCtx()), ...(isSshRow(b) ? this.sshView(b) : this.d.cfg.boat.packing ? { units: SIZE_UNITS[b.size] ?? 1, unitsUsed: (this.occ.get(b.name) ?? []).filter((x) => x !== null).length, memMb: (SIZE_UNITS[b.size] ?? 1) * UNIT_MEM_MB, memUsedMb: (SIZE_UNITS[b.size] ?? 1) * UNIT_MEM_MB - this.memFree(b.name) } : {}) })),
       runs: [...this.runs.values()].map((r) => ({ id: r.id, repo: r.repo, suite: r.suite, done: r.done, startedAt: r.startedAt, root: r.root, ...(r.branch ? { branch: r.branch } : {}), where: this.runWhere(r), shards: r.shards.map((s) => ({ name: s.shard.name, box: s.box, ...(this.isSsh(s.box) ? { kind: 'ssh', host: sshHostName(s.box) } : {}), slot: s.slot, units: s.shard.units, memMb: s.shard.memMb, started: s.started, ...(s.wait ? { waiting: { etaSec: Math.round(s.wait.etaSec), limitSec: Math.round(s.wait.limitSec) } } : s.waitedSecs != null ? { waitedSecs: s.waitedSecs } : {}) })) })),
       packing: this.d.cfg.boat.packing,
       starts: this.pool.lastStarts,
@@ -2963,7 +2973,7 @@ export class BoatRuns implements BoatSide, Runs {
       const cur = this.pool.d.db.box(name)
       // still the same quarantine, and still nothing of ours on it nor a drain
       if (!cur || cur.state !== 'quarantined' || cur.since !== r.q) return
-      if (!why && !this.flags.drain(name) && !this.occ.has(name)) {
+      if (!why && recheckUsable(cur, this.boxCtx()) && !this.occ.has(name)) {
         const was = cur.reason
         this.pool.unquarantine(name)
         this.sshRecheck.delete(name)
