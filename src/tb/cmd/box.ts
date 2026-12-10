@@ -340,10 +340,13 @@ function currentConfig(cf: ConfigFile, adding?: Record<string, unknown>): Machin
   try {
     return parseMachineConfig(cf.exists ? cf.doc : undefined, cf.target)
   } catch (e) {
-    if (adding && cf.exists)
+    // only the "mode needs a host" error, and only with ssh a plain object whose hosts is absent or a list: any other
+    // shape (hosts as an object, say) would be dropped by the write
+    const raw = cf.doc.ssh as Record<string, unknown> | undefined
+    const needsHost = /\.ssh\.mode: (on|trial) needs at least one host in /.test((e as Error).message)
+    if (adding && cf.exists && needsHost && raw && typeof raw === 'object' && !Array.isArray(raw) && (raw.hosts === undefined || Array.isArray(raw.hosts)))
       try {
-        const { ssh, hosts } = rawSsh(cf.doc)
-        return parseMachineConfig({ ...cf.doc, ssh: { ...ssh, hosts: [...hosts, adding] } }, cf.target)
+        return parseMachineConfig({ ...cf.doc, ssh: { ...raw, hosts: [...((raw.hosts as unknown[] | undefined) ?? []), adding] } }, cf.target)
       } catch {}
     throw new CliError(`${(e as Error).message}; fix the config first (test-broker config check): nothing written`)
   }
@@ -432,6 +435,12 @@ export async function cmdBoxRemove(ctx: Ctx): Promise<number> {
   }
   const gone = String(hosts[i].name)
   const rest = hosts.filter((_, j) => j !== i)
+  // its provider's entry (usage billing) would name no host once it is gone: never dropped silently
+  const pid = (h: Record<string, unknown>) => String(h.provider ?? h.name)
+  const provs = cf.doc.providers && typeof cf.doc.providers === 'object' ? (cf.doc.providers as Record<string, unknown>) : {}
+  const id = pid(hosts[i])
+  if (id in provs && !rest.some((h) => pid(h) === id))
+    throw new CliError(`ssh host ${gone} is the last host on the provider "${id}", and providers.${id} is set in ${cf.target} (its billing and limits): remove that entry, or move it to another provider id, first`)
   let next: Record<string, unknown> = { ...ssh, hosts: rest }
   const notes: string[] = []
   if (!rest.length && ssh.mode !== undefined && ssh.mode !== 'off') {

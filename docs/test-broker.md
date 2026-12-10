@@ -172,7 +172,8 @@ These work with the server down.
   7. The server up and reading this file: `server reload`, and its changes are printed. It reads another file: said,
      and not reloaded. The server down: the change applies when it starts.
 - `box remove <box>` (`ssh-<name>` or `<name>`): steps 5-7 with the host taken out. The last host: `ssh.mode` is set
-  to `off`, and said. A Boat box is refused (exit 1): the pool manages Boat boxes; `box pause` keeps one out. The
+  to `off`, and said. The last host on a provider id that has a `providers.<id>` entry is refused (exit 1): remove
+  or move that entry first (its billing is never dropped silently). A Boat box is refused (exit 1): the pool manages Boat boxes; `box pause` keeps one out. The
   host takes no new shard and goes once no shard of ours is on it (see "Reload").
 
 **Server**

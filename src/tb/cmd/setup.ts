@@ -4,7 +4,7 @@
 // target, a backup, a temp file and a rename, nothing written when the file changed meanwhile), then a reload.
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { closeSync, constants, copyFileSync, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from 'node:fs'
+import { closeSync, constants, copyFileSync, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { isUnauthorized, CliBoat } from '../../core/boat.ts'
 import type { Ctx } from '../../core/clikit.ts'
@@ -192,7 +192,8 @@ export async function boatCli(bin: string, timeoutSec = 20): Promise<BoatCli> {
  * starts its Boat side and waits for a login).
  */
 export async function boatSide(cfg: MachineConfig, srv: ServerState, cli?: () => Promise<BoatCli>): Promise<{ on: boolean; why: string; cli: BoatCli | null }> {
-  if (cfg.boat.maxBoxes === 0) return { on: false, why: 'boat.maxBoxes is 0 in the machine config', cli: null }
+  if (cfg.boat.maxBoxes === 0)
+    return { on: false, why: srv.state === 'up' && srv.hello.boat === 'on' ? 'boat.maxBoxes is 0 in the machine config: Boat is off from the next restart (the server runs its Boat side until then)' : 'boat.maxBoxes is 0 in the machine config', cli: null }
   if (srv.state === 'up' && srv.hello.boat) {
     if (srv.hello.boat === 'off') return { on: false, why: 'the server runs with Boat off (no boat CLI, or it failed when the server started: test-broker server logs)', cli: null }
     return { on: true, why: 'the server runs its Boat side', cli: cli ? await cli() : null }
@@ -417,7 +418,11 @@ export function readConfigFile(file: string): ConfigFile {
   let st
   try {
     st = fstatSync(fd)
+    if (!st.isFile()) throw new CliError(`${target}: not a regular file; nothing written`, EXIT_FAILED)
     text = readFileSync(fd, 'utf8')
+  } catch (e) {
+    if (e instanceof CliError) throw e
+    throw new CliError(`reading ${target} failed: ${(e as Error).message}; nothing written`, EXIT_FAILED)
   } finally {
     closeSync(fd)
   }
@@ -463,43 +468,68 @@ function unchanged(cf: ConfigFile): boolean {
  * `<name>.bak-<UTC yyyymmddThhmmss>` next to it first; the newest KEEP_BACKUPS kept. A file changed since it was read
  * (mtime or size): nothing written. Returns the backup's path (none for a new file).
  */
-export function writeConfigFile(cf: ConfigFile, doc: Record<string, unknown>, now = new Date()): { backup: string | null } {
+export function writeConfigFile(cf: ConfigFile, doc: Record<string, unknown>, now = new Date()): { backup: string | null; warnings: string[] } {
   const dir = dirname(cf.target)
-  if (!cf.exists) mkdirSync(dir, { recursive: true, mode: 0o700 })
+  /** a file system error at one step: which file, which step; the config as it was */
+  const fsError = (step: string, file: string, e: unknown) =>
+    e instanceof CliError ? e : new CliError(`${step} ${file} failed: ${(e as Error).message.replace(/^[A-Z]+: /, '')}. Nothing written: ${cf.target} is as it was.`, EXIT_FAILED)
+  if (!cf.exists)
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+    } catch (e) {
+      throw fsError('making the dir', dir, e)
+    }
   if (!unchanged(cf)) throw changedError(cf)
   const tmp = join(dir, `.${basename(cf.target)}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`)
   const mode = cf.exists ? cf.mode : 0o600
-  const fd = openSync(tmp, 'wx', mode)
-  try {
-    fchmodSync(fd, mode)
-    writeSync(fd, `${JSON.stringify(doc, null, 2)}\n`)
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
-  }
   let backup: string | null = null
+  let step = 'writing the temp file'
+  let at = tmp
   try {
+    const fd = openSync(tmp, 'wx', mode)
+    try {
+      fchmodSync(fd, mode)
+      // writeFileSync on an fd writes it all (it loops on short writes)
+      writeFileSync(fd, `${JSON.stringify(doc, null, 2)}\n`)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
     // the last look, right before the backup and the rename
     if (!unchanged(cf)) throw changedError(cf)
     if (cf.exists) {
       const stem = join(dir, `${basename(cf.target)}.bak-${backupStamp(now)}`)
-      backup = stem
-      for (let n = 2; existsSync(backup); n++) backup = `${stem}-${n}`
-      copyFileSync(cf.target, backup, constants.COPYFILE_EXCL)
+      let b = stem
+      for (let n = 2; existsSync(b); n++) b = `${stem}-${n}`
+      step = 'the backup'
+      at = b
+      copyFileSync(cf.target, b, constants.COPYFILE_EXCL)
+      backup = b
     }
+    step = 'renaming the temp file over'
+    at = cf.target
     renameSync(tmp, cf.target)
   } catch (e) {
     rmSync(tmp, { force: true })
-    throw e
+    // a backup made for a write that did not happen goes too
+    if (backup) rmSync(backup, { force: true })
+    throw fsError(step, at, e)
   }
-  if (cf.exists) {
-    const all = backupsOf(cf.target)
-    for (const old of all.slice(0, Math.max(0, all.length - KEEP_BACKUPS)))
-      try {
-        unlinkSync(old)
-      } catch {}
-  }
-  return { backup }
+  // the write is done: pruning old backups is best effort (a warning only)
+  const warnings: string[] = []
+  if (cf.exists)
+    try {
+      const all = backupsOf(cf.target)
+      for (const old of all.slice(0, Math.max(0, all.length - KEEP_BACKUPS)))
+        try {
+          unlinkSync(old)
+        } catch (e) {
+          warnings.push(`could not remove the old backup ${old}: ${(e as Error).message}`)
+        }
+    } catch (e) {
+      warnings.push(`could not list the old backups next to ${cf.target}: ${(e as Error).message}`)
+    }
+  return { backup, warnings }
 }
 
 /** what a change to the config file did, for the text and JSON output */
@@ -523,8 +553,8 @@ export async function applyConfigChange(ctx: Ctx, cf: ConfigFile, doc: Record<st
     }
     return 0
   }
-  const { backup } = writeConfigFile(cf, doc)
-  const out: ConfigChange = { file: cf.target, backup, notes: o.notes, reload: null, notReloaded: null }
+  const { backup, warnings } = writeConfigFile(cf, doc)
+  const out: ConfigChange = { file: cf.target, backup, notes: [...o.notes, ...warnings], reload: null, notReloaded: null }
   const say: string[] = [`${o.done} in ${cf.target}${backup ? ` (backup: ${basename(backup)})` : ' (a new file)'}`]
   let code = 0
   const srv = await serverHello(5000)
@@ -535,18 +565,27 @@ export async function applyConfigChange(ctx: Ctx, cf: ConfigFile, doc: Record<st
   } else if (srv.hello.configPath && !samePath(srv.hello.configPath, cf.target)) {
     out.notReloaded = `the server reads another config file (${srv.hello.configPath}): not reloaded`
   } else {
-    const m = await request({ op: 'reload' })
-    if (m.t !== 'reload') throw new CliError(`written, but the reload failed: ${m.t === 'error' ? m.error : 'an unexpected reply'}`, EXIT_FAILED)
-    if (!m.ok) {
+    // the file is written whatever the reload does: a failure says so (and the backup), exit 1
+    let m: Awaited<ReturnType<typeof request>> | null = null
+    let why: string | null = null
+    try {
+      m = await request({ op: 'reload' })
+    } catch (e) {
+      why = (e as Error).message
+    }
+    if (m && m.t === 'reload' && m.ok) out.reload = { changes: m.changes, restartNeeded: m.restartNeeded }
+    else {
       code = EXIT_FAILED
-      out.notReloaded = `the server's reload failed: ${m.errors.join('; ')}`
-    } else out.reload = { changes: m.changes, restartNeeded: m.restartNeeded }
+      const detail = why ?? (m?.t === 'reload' ? m.errors.join('; ') : m?.t === 'error' ? m.error : 'an unexpected reply')
+      out.notReloaded = `the file is written${backup ? ` (backup: ${backup})` : ''}, but the server's reload failed: ${detail}`
+    }
   }
   if (ctx.json) {
     ctx.out(`${JSON.stringify({ ok: code === 0, ...o.json, ...out })}\n`)
     return code
   }
   for (const n of o.notes) ctx.err(`test-broker: note: ${n}\n`)
+  for (const w of warnings) warnLine(ctx, w)
   ctx.out(`${say.join('\n')}\n`)
   if (out.reload) {
     ctx.out(out.reload.changes.length ? `reloaded: ${out.reload.changes.length} change(s)\n${out.reload.changes.map((c) => `  ${c}\n`).join('')}` : 'reloaded: no changes\n')

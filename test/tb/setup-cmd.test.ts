@@ -501,3 +501,57 @@ test('box remove: an ssh host out; the last one sets ssh.mode off; a Boat box is
     await srv.close()
   }
 })
+
+test('box add ssh: a config that fails for another reason than "mode needs a host" is refused (hosts as an object is never dropped)', async () => {
+  const m = machine()
+  const text = JSON.stringify({ ...base(m), ssh: { mode: 'on', sshBin: m.ssh.ssh, hosts: { devops2: { name: 'devops2', host: 'd2', cpus: 2, memGb: 2 } } } }, null, 2)
+  m.write(text)
+  const r = await m.cli(['box', 'add', 'ssh', 'devops3', '--host', 'd3', '--cpus', '2', '--mem-gb', '2', '--no-check'])
+  assert.equal(r.code, 1)
+  assert.match(r.err, /ssh\.hosts: must be a list .*; fix the config first \(test-broker config check\): nothing written/)
+  assert.equal(readFileSync(m.cfgFile, 'utf8'), text)
+})
+
+test('box add ssh: a read-only config dir: exit 1, a clean message (also as JSON), no temp file, the file as it was', { skip: process.getuid?.() === 0 ? 'root writes anywhere' : false }, async () => {
+  const m = machine()
+  m.write(base(m))
+  const before = readFileSync(m.cfgFile, 'utf8')
+  const dir = join(m.root, 'config', 'test-broker')
+  chmodSync(dir, 0o500)
+  try {
+    let r = await m.cli(['box', 'add', 'ssh', 'h1', '--host', 'h1', '--cpus', '2', '--mem-gb', '2', '--no-check'])
+    assert.equal(r.code, 1)
+    assert.match(r.err, /^test-broker box add ssh: writing the temp file .*\.tmp-\S+ failed: .*permission denied.*\. Nothing written: .*config\.json is as it was\.\n$/i)
+    assert.doesNotMatch(r.err, /\n\s+at /, 'no stack trace')
+    r = await m.cli(['box', 'add', 'ssh', 'h1', '--host', 'h1', '--cpus', '2', '--mem-gb', '2', '--no-check', '--json'])
+    assert.equal(r.code, 1)
+    assert.match(JSON.parse(r.out).error, /Nothing written/)
+  } finally {
+    chmodSync(dir, 0o700)
+  }
+  assert.deepEqual(readdirSync(dir), ['config.json'])
+  assert.equal(readFileSync(m.cfgFile, 'utf8'), before)
+})
+
+test('box remove: the last host on a provider with a providers entry is refused (billing never dropped); a reload that fails after the write says so', async () => {
+  const m = machine()
+  m.write({ ...base(m, { mode: 'on', hosts: [{ name: 'h1', host: 'h1', cpus: 2, memGb: 2 }, { name: 'h2', host: 'h2', cpus: 2, memGb: 2, provider: 'vps' }, { name: 'h3', host: 'h3', cpus: 2, memGb: 2, provider: 'vps' }] }), providers: { h1: { account: 'a' }, vps: { account: 'b' } } })
+  let r = await m.cli(['box', 'remove', 'h1'])
+  assert.equal(r.code, 1)
+  assert.match(r.err, /ssh host h1 is the last host on the provider "h1", and providers\.h1 is set in .*: remove that entry, or move it to another provider id, first/)
+  assert.equal(m.read().ssh.hosts.length, 3)
+  // another host still bills to vps: removed; the reload fails after the write: said, with the backup, exit 1
+  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET, (q) => (q.op === 'hello' ? hello({ configPath: m.cfgFile }) : { t: 'reload', ok: false, changes: [], restartNeeded: [], errors: ['boom'] }))
+  try {
+    r = await m.cli(['box', 'remove', 'h2'])
+    assert.equal(r.code, 1)
+    assert.match(r.out, /^removed ssh host h2 in .* \(backup: config\.json\.bak-/)
+    assert.match(r.err, /error: the file is written \(backup: .*config\.json\.bak-\d{8}T\d{6}\), but the server's reload failed: boom/)
+    assert.deepEqual(m.read().ssh.hosts.map((h: { name: string }) => h.name), ['h1', 'h3'])
+  } finally {
+    await srv.close()
+  }
+  r = await m.cli(['box', 'remove', 'h3'])
+  assert.equal(r.code, 1)
+  assert.match(r.err, /providers\.vps is set/)
+})
