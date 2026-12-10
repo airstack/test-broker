@@ -431,11 +431,13 @@ export async function runCli(app: App, argv: string[], io: Io = defaultIo()): Pr
       }
       return await c.handler(ctx)
     }
-    const p = parseStandard(c, rest)
-    if (p.values.help) {
+    // help wins over any other argument (a missing one, an unknown flag)
+    const opts = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest
+    if (opts.includes('-h') || opts.includes('--help')) {
       io.out(ctx.help())
       return 0
     }
+    const p = parseStandard(c, rest)
     Object.assign(ctx, p)
     return await c.handler(ctx)
   } catch (e) {
