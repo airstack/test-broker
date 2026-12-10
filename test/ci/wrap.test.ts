@@ -69,7 +69,8 @@ test('a new run first kills the group a lost run left in the slot', async () => 
   const r = spawnSync('bash', [join(d, 'cib-wrap.sh'), 's'], { encoding: 'utf8' })
   assert.equal(r.status, 0)
   assert.match(r.stdout, /second/)
-  assert.equal(alive(g), false)
+  // the kill is sent before the new run starts; the group's processes may take a moment to exit (a busy CI host)
+  await until(() => !alive(g), 'the lost run\'s group to exit', 5000)
   await new Promise((res) => (lost.exitCode !== null ? res(null) : lost.on('close', res)))
 })
 
