@@ -358,8 +358,10 @@ export async function runCli(app: App, argv: string[], io: Io = defaultIo()): Pr
     words.push({ w: a, i })
   }
   // global flags anywhere before `--` count for errors and help; they are parsed again by the command
-  const json = argv.slice(0, argv.includes('--') ? argv.indexOf('--') : argv.length).includes('--json')
-  const noColor = seen.has('--no-color')
+  const head = argv.slice(0, argv.includes('--') ? argv.indexOf('--') : argv.length)
+  const json = head.includes('--json')
+  // --no-color counts anywhere before `--`, also after a command's own flags (`box reset --all --no-color`)
+  const noColor = head.includes('--no-color')
   const color = { out: useColor({ noColor, json, env: io.env, isTTY: io.outTTY }), err: useColor({ noColor, json, env: io.env, isTTY: io.errTTY }) }
   const fail = (prefix: string, msg: string, code: number, more?: string) => {
     if (json) io.out(`${JSON.stringify({ error: msg })}\n`)

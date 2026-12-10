@@ -21,8 +21,8 @@ import { MACHINE_DEFAULTS } from '../../src/tb/machine-config.ts'
 
 const REPO = join(import.meta.dirname, '..', '..')
 const BIN = join(REPO, 'bin', 'test-broker')
-/** the commit before CLI v1: the old code paths the aliases are pinned against */
-const BASE = '8c799a6b6220c77f3ce37d289507957f90ef12c0'
+/** the last release before CLI v1 (v0.10.0, on main): the old code paths the aliases are pinned against */
+const BASE = 'b8a16079fcae48fdf550238f2ed19c81f6185dc2'
 const ESC = '\x1b'
 
 type Reply = (req: Record<string, unknown>, send: (o: unknown) => void, n: number) => unknown
@@ -259,7 +259,11 @@ const replies = (newer: boolean): Reply => (r, send) => {
 
 test('the old names: stdout byte-for-byte as before v1 (also with FORCE_COLOR=1), the same exit code, one note on stderr first', async (t) => {
   const old = oldClient()
-  if (!old) return t.skip(`commit ${BASE} is not in this clone`)
+  // CI fetches the full history (test.yml: fetch-depth 0): there a missing base is a failure, never a silent skip
+  if (!old) {
+    if (process.env.CI) assert.fail(`commit ${BASE} is not in this clone: the alias pin cannot run`)
+    return t.skip(`commit ${BASE} is not in this clone`)
+  }
   const oldS = await fakeServer(replies(false))
   const newS = await fakeServer(replies(true))
   const notes: Record<string, string> = {

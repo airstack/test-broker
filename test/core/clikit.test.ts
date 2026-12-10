@@ -180,6 +180,11 @@ test('standard parsing: flags, values, multiple, positionals, --, and our own er
   const g = await run(['--no-color', 'box', 'pause', 'x'])
   assert.equal(g.ctx.noColor, true)
   assert.deepEqual(g.ctx.args, ['x'])
+  // --no-color after a command's own flags turns color off too (FORCE_COLOR and a TTY would turn it on)
+  const late = await run(['box', 'pause', 'x', '--for', '2h', '--no-color'], { FORCE_COLOR: '1' }, true)
+  assert.equal(late.ctx.noColor, true)
+  assert.deepEqual(late.ctx.color, { out: false, err: false })
+  assert.deepEqual((await run(['box', 'pause', 'x', '--for', '2h'], { FORCE_COLOR: '1' }, true)).ctx.color, { out: true, err: true })
   const bad = async (argv: string[]) => {
     const r = await run(argv)
     assert.equal(r.code, 2, argv.join(' '))
