@@ -46,7 +46,7 @@ not installed by default. See [ci/README.md](ci/README.md).
    ```
 4. Check it:
    ```bash
-   test-broker status
+   test-broker doctor
    ```
 
 To update, run `git checkout main && git pull` and then `scripts/install.sh` again. To install a given release, check out its tag first
@@ -63,6 +63,22 @@ rm -f ~/.config/systemd/user/test-brokerd.service ~/.local/bin/test-broker
 rm -rf ~/.local/share/test-broker        # the releases
 rm -rf ~/.local/state/test-broker        # optional: run history and logs
 ```
+
+## Quick start
+
+1. Install (above): `scripts/install.sh`. It starts the server as a systemd user service.
+2. Start the server if it is not up (or, with no systemd user service, `test-broker server run` in a terminal):
+   ```bash
+   test-broker server start
+   ```
+3. Check the setup. Each check prints `ok`, `warn` or `fail`, and a fix for each warn and fail:
+   ```bash
+   test-broker doctor
+   ```
+4. In a repo with a `.test-broker.json` (next section), run a first suite:
+   ```bash
+   test-broker run unit -- npm test
+   ```
 
 ## Use it in a repo
 
@@ -134,6 +150,14 @@ Boxes
   box resume <box>            put it back in rotation
   box reset <box> | --all     clear a quarantine and its fail counts
   box probe <box>             run a speed and health check now
+  box add ssh <name>          add an ssh host (--host, --cpus, --mem-gb)
+  box remove <box>            take an ssh host out of the config
+
+Setup
+  config path                 where each config file is
+  config show [--repo]        the config in effect, with defaults filled in
+  config check                validate the machine config and this repo's config
+  doctor                      check the server, Boat, each ssh host and this repo
 
 Server
   server run                  run the server in the foreground
@@ -172,6 +196,16 @@ Boat is off by default. To turn it on:
 
 Code goes to a box as a git bundle of your working tree (a snapshot), never from GitHub. The boxes' Boat environment
 injects no secrets.
+
+### ssh hosts
+
+An ssh host is an always-on machine (a VPS) that runs shards over ssh, before Boat. Add one with
+`test-broker box add ssh <name> --host <alias> --cpus N --mem-gb N`: it checks the host, writes the machine config
+and reloads the server. `test-broker doctor` checks each host. Setup and details: [docs/test-broker.md](docs/test-broker.md#ssh-hosts-42).
+
+**Limit in this release (#72):** ssh hosts run inside the Boat side of the server. With Boat off (`boat.maxBoxes` 0,
+or no `boat` CLI), no ssh host is used: `box add ssh` refuses, and `doctor` fails its Boat check while ssh hosts are
+on.
 
 ## Web view (read-only)
 

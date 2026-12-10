@@ -1,8 +1,12 @@
-// The "Boxes" group: box list, box show, box pause, box resume, box reset, box probe; and the old names (boxes, reset,
-// box drain, box undrain) as hidden aliases with their old output, exactly, after one note on stderr (spec §4.6).
+// The "Boxes" group: box list, box show, box pause, box resume, box reset, box probe, box add ssh, box remove; and the
+// old names (boxes, reset, box drain, box undrain) as hidden aliases with their old output, exactly, after one note on
+// stderr (spec §4.6).
 import { paint, parseDuration, type Ctx } from '../../core/clikit.ts'
 import { boxView, type BoxView } from '../boxstate.ts'
-import { ago, CliError, Conn, oldNotRunning, request, UsageError, warn } from './common.ts'
+import { ago, CliError, Conn, oldNotRunning, request, UsageError, warn, within } from './common.ts'
+import { parseMachineConfig, type MachineConfig, type SshHostConfig } from '../machine-config.ts'
+import { login } from '../ssh-hosts.ts'
+import { applyConfigChange, boatSide, machineConfigPath, readConfigFile, serverHello, sshHostCheck, type ConfigFile } from './setup.ts'
 
 /** the one stderr line an old name prints first */
 export function noteText(old: string, now: string, more = ''): string {
@@ -319,4 +323,140 @@ export async function cmdBoxShow(ctx: Ctx): Promise<number> {
   const x = await ask({ op: 'box', box: ctx.args[0] })
   ctx.out(ctx.json ? `${JSON.stringify(x)}\n` : boxShowText(x as unknown as BoxDetail, Date.now(), ctx.color.out))
   return 0
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// box add ssh, box remove (spec §8.3): change the machine config file, then reload the server when it reads that file
+
+/** an error about the new host (parsed alone, as `new`), said with the flag it came from */
+function flagError(msg: string): string {
+  const flags: Record<string, string> = { name: '<name>', host: '--host', user: '--user', cpus: '--cpus', memGb: '--mem-gb', slots: '--slots', provider: '--provider' }
+  return msg.replace(/^new\.ssh\.hosts(?:\[0\]\.(\w+))?/, (_m, k?: string) => (k ? (flags[k] ?? k) : '<name>'))
+}
+
+/** the config as it is now; a file that does not parse: fix it first. `adding`: a host about to be added, so a file
+ *  that fails only for want of it (`ssh.mode` trial with no host yet, set by hand for the first host) is accepted */
+function currentConfig(cf: ConfigFile, adding?: Record<string, unknown>): MachineConfig {
+  try {
+    return parseMachineConfig(cf.exists ? cf.doc : undefined, cf.target)
+  } catch (e) {
+    // only the "mode needs a host" error, and only with ssh a plain object whose hosts is absent or a list: any other
+    // shape (hosts as an object, say) would be dropped by the write
+    const raw = cf.doc.ssh as Record<string, unknown> | undefined
+    const needsHost = /\.ssh\.mode: (on|trial) needs at least one host in /.test((e as Error).message)
+    if (adding && cf.exists && needsHost && raw && typeof raw === 'object' && !Array.isArray(raw) && (raw.hosts === undefined || Array.isArray(raw.hosts)))
+      try {
+        return parseMachineConfig({ ...cf.doc, ssh: { ...raw, hosts: [...((raw.hosts as unknown[] | undefined) ?? []), adding] } }, cf.target)
+      } catch {}
+    throw new CliError(`${(e as Error).message}; fix the config first (test-broker config check): nothing written`)
+  }
+}
+
+/** the raw `ssh` object and its hosts, as in the file (the key order kept) */
+function rawSsh(doc: Record<string, unknown>): { ssh: Record<string, unknown>; hosts: Record<string, unknown>[] } {
+  const ssh = (doc.ssh && typeof doc.ssh === 'object' ? doc.ssh : {}) as Record<string, unknown>
+  const hosts = (Array.isArray(ssh.hosts) ? ssh.hosts : []) as Record<string, unknown>[]
+  return { ssh, hosts }
+}
+
+/** `ssh` with its mode set: an existing key keeps its place, a new one goes first */
+const withMode = (ssh: Record<string, unknown>, mode: string) => ('mode' in ssh ? { ...ssh, mode } : { mode, ...ssh })
+
+/** `box add ssh <name> --host H --cpus N --mem-gb N [...]` */
+export async function cmdBoxAddSsh(ctx: Ctx): Promise<number> {
+  const v = ctx.values
+  const name = ctx.args[0]
+  for (const f of ['host', 'cpus', 'mem-gb']) if (v[f] === undefined) throw new UsageError(`missing --${f}`)
+  const entry: Record<string, unknown> = { name, host: v.host }
+  if (v.user !== undefined) entry.user = v.user
+  entry.cpus = Number(v.cpus)
+  entry.memGb = Number(v['mem-gb'])
+  if (v.slots !== undefined) entry.slots = Number(v.slots)
+  if (v['no-fsync']) entry.fsync = false
+  if (v['no-pin']) entry.pin = false
+  if (v.provider !== undefined) entry.provider = v.provider
+  const cf = readConfigFile(machineConfigPath())
+  const cfg = currentConfig(cf, entry)
+  // 1. the Boat side (#72)
+  const side = await boatSide(cfg, await serverHello(5000))
+  if (!side.on) throw new CliError(`ssh hosts need the Boat side in this release (#72), and Boat is off: ${side.why}. Turn Boat on (boat.maxBoxes above 0, the boat CLI on the PATH and signed in), then test-broker server restart.`)
+  // 2. the values, by the config's own rules (the host alone in a config)
+  let host: SshHostConfig
+  try {
+    host = parseMachineConfig({ ssh: { hosts: [entry] } }, 'new').ssh.hosts[0]
+  } catch (e) {
+    throw new UsageError(flagError((e as Error).message))
+  }
+  // 4, before the check (no ssh call for a host refused anyway): a name or host already listed; ssh.mode off
+  const { ssh, hosts } = rawSsh(cf.doc)
+  if (hosts.some((h) => h.name === host.name)) throw new CliError(`ssh host ${host.name} is already listed in ${cf.target}`)
+  const same = hosts.find((h) => h.host === host.host)
+  if (same) throw new CliError(`host ${host.host} is already listed in ${cf.target}, as ${String(same.name)}`)
+  const notes: string[] = []
+  let next: Record<string, unknown> = { ...ssh, hosts: [...hosts, entry] }
+  const mode = typeof ssh.mode === 'string' ? ssh.mode : 'off'
+  if (mode === 'off') {
+    const others = hosts.map((h) => String(h.name))
+    if (others.length && !v.enable) throw new CliError(`ssh.mode is off, and ${others.length} other host(s) are listed (${others.join(', ')}): --enable turns ssh on, and brings them back too`)
+    next = withMode(next, 'on')
+    notes.push(others.length ? `ssh.mode was off: set to on; this also brings back ${others.join(', ')}` : 'ssh.mode was off: set to on')
+  }
+  // 3. the host, as doctor checks it (a fail stops here)
+  if (!v['no-check']) {
+    const c = await sshHostCheck(host, cfg.ssh)
+    if (c.status === 'fail') throw new CliError(`${c.detail}\nfix: ${c.fix}\n(--no-check adds it anyway)`)
+    if (c.status === 'warn') ctx.err(`${ctx.style('err', 'yellow', 'warning:')} ${c.detail}${c.fix ? `\n  fix: ${c.fix}` : ''}\n`)
+    else if (!ctx.json) ctx.err(`test-broker: checked ${c.detail}\n`)
+  }
+  // 5-7
+  return applyConfigChange(ctx, cf, { ...cf.doc, ssh: next }, { done: `added ssh host ${host.name} (${login(host)}, ${host.cpus} CPUs, ${host.memGb} GB)`, notes, json: { added: host.name } })
+}
+
+/** a box name as an ssh host's name: `ssh-<name>`, `ssh:<name>` or `<name>` */
+const hostNameOf = (box: string) => box.replace(/^ssh[-:]/, '')
+
+/** `box remove <box>`: an ssh host out of the config (a Boat box: the pool manages it) */
+export async function cmdBoxRemove(ctx: Ctx): Promise<number> {
+  const box = ctx.args[0]
+  const cf = readConfigFile(machineConfigPath())
+  currentConfig(cf)
+  const { ssh, hosts } = rawSsh(cf.doc)
+  const want = hostNameOf(box)
+  let i = hosts.findIndex((h) => h.name === want || h.name === box)
+  if (i < 0) {
+    // a unique end of a name (`devops2` for `prod-devops2`)
+    const m = hosts.flatMap((h, j) => (typeof h.name === 'string' && h.name.endsWith(`-${want}`) ? [j] : []))
+    if (m.length > 1) throw new CliError(`${box} matches ${m.map((j) => String(hosts[j].name)).join(', ')}: say which`)
+    if (m.length === 1) i = m[0]
+  }
+  if (i < 0) {
+    if (await isBoatBox(box)) throw new CliError(`${box} is a Boat box: the pool manages Boat boxes; use 'box pause' to keep it out`)
+    throw new CliError(`no ssh host ${box} in ${cf.target}${hosts.length ? ` (listed: ${hosts.map((h) => String(h.name)).join(', ')})` : ''}`)
+  }
+  const gone = String(hosts[i].name)
+  const rest = hosts.filter((_, j) => j !== i)
+  // its provider's entry (usage billing) would name no host once it is gone: never dropped silently
+  const pid = (h: Record<string, unknown>) => String(h.provider ?? h.name)
+  const provs = cf.doc.providers && typeof cf.doc.providers === 'object' ? (cf.doc.providers as Record<string, unknown>) : {}
+  const id = pid(hosts[i])
+  if (id in provs && !rest.some((h) => pid(h) === id))
+    throw new CliError(`ssh host ${gone} is the last host on the provider "${id}", and providers.${id} is set in ${cf.target} (its billing and limits): remove that entry, or move it to another provider id, first`)
+  let next: Record<string, unknown> = { ...ssh, hosts: rest }
+  const notes: string[] = []
+  if (!rest.length && ssh.mode !== undefined && ssh.mode !== 'off') {
+    next = withMode(next, 'off')
+    notes.push(`${gone} was the last ssh host: ssh.mode set to off`)
+  }
+  return applyConfigChange(ctx, cf, { ...cf.doc, ssh: next }, { done: `removed ssh host ${gone}`, notes, json: { removed: gone } })
+}
+
+/** a Boat box the server knows by this name, its Boat id or the end of its name (no server: false) */
+async function isBoatBox(box: string): Promise<boolean> {
+  const c = await Conn.open()
+  if (!c) return false
+  c.send({ op: 'boxes' })
+  const m = await within(c.next(), 5000)
+  c.close()
+  if (!m || m.t !== 'boxes' || !Array.isArray(m.boxes)) return false
+  return (m.boxes as { name: string; size: string; boatId?: string }[]).some((b) => b.size !== 'ssh' && (b.name === box || b.boatId === box || b.name.endsWith(`-${box}`)))
 }

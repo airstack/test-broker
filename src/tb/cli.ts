@@ -4,7 +4,8 @@
 // repo's config) it runs the command directly with a one-line warning.
 import { runCli, type App, type Command } from '../core/clikit.ts'
 import { cliVersion } from './version.ts'
-import { cmdBoxes, cmdBoxList, cmdBoxPause, cmdBoxProbe, cmdBoxReset, cmdBoxResume, cmdBoxShow, cmdDrainAlias, cmdReset, cmdUndrainAlias } from './cmd/box.ts'
+import { cmdBoxAddSsh, cmdBoxes, cmdBoxList, cmdBoxPause, cmdBoxProbe, cmdBoxRemove, cmdBoxReset, cmdBoxResume, cmdBoxShow, cmdDrainAlias, cmdReset, cmdUndrainAlias } from './cmd/box.ts'
+import { cmdConfigCheck, cmdConfigPath, cmdConfigShow, cmdDoctor, MIN_NODE, SSH_CONNECT_SEC } from './cmd/setup.ts'
 import { GROUPS } from './cmd/common.ts'
 import { cmdAsk, cmdHint, cmdRun, EXIT_ADVISED, EXIT_BUSY } from './cmd/run.ts'
 import { cmdSimple, cmdUsage, USAGE_HELP } from './cmd/runs.ts'
@@ -186,6 +187,73 @@ export const COMMANDS: Command[] = [
     flags: [json],
     exits: [{ code: 0, what: 'healthy' }, { code: 1, what: 'a fault, or no such box' }, { code: 2, what: 'bad arguments, or the server is not running' }],
     handler: cmdBoxProbe,
+  },
+  {
+    path: ['box', 'add', 'ssh'], group: 'Boxes', usage: 'box add ssh <name>', synopsis: 'box add ssh <name> --host <alias> --cpus <n> --mem-gb <n> [options]',
+    summary: 'add an ssh host (--host, --cpus, --mem-gb)',
+    description: `Adds an ssh host to the machine config and reloads the server (no restart). First: the Boat side must be on (ssh hosts run inside it in this release, #72); the values must be valid; the host must pass doctor's ssh check (ssh with BatchMode and a known host key within ${SSH_CONNECT_SEC}s, then node, git, CPUs, free disk, a writable ~/cib). ssh.mode off with no other host: set to on. ssh.mode off with other hosts listed: refused unless --enable (which brings them back too). The file is written safely: a backup next to it (the newest 5 kept), a temp file and a rename, nothing written when it changed meanwhile. When the server reads another config file it is not reloaded.`,
+    args: [{ name: 'name', required: true }],
+    flags: [
+      { name: 'host', type: 'string', value: 'alias', summary: 'an ssh alias (~/.ssh/config) or a host name (a Tailscale name)' },
+      { name: 'cpus', type: 'string', value: 'n', summary: 'the CPUs shards may use there (2 per unit)' },
+      { name: 'mem-gb', type: 'string', value: 'n', summary: 'the RAM shards may use there (leave some for the system)' },
+      { name: 'user', type: 'string', value: 'login', summary: 'the login (default: the alias\'s, else yours)' },
+      { name: 'slots', type: 'string', value: 'n', summary: 'the most shards at once (default 1, or as many as fit with boat.packing)' },
+      { name: 'provider', type: 'string', value: 'id', summary: 'the bill it is on, for the usage report (default: its name)' },
+      { name: 'no-fsync', type: 'boolean', summary: 'run shards with fsync off (eatmydata), for a slow disk' },
+      { name: 'no-pin', type: 'boolean', summary: 'do not pin a slot\'s shard to its CPUs' },
+      { name: 'enable', type: 'boolean', summary: 'ssh.mode is off with other hosts listed: turn it on (brings them back too)' },
+      { name: 'dry-run', type: 'boolean', summary: 'print the new ssh part of the config; write nothing' },
+      { name: 'no-check', type: 'boolean', summary: 'skip the ssh check of the host' },
+      json,
+    ],
+    examples: [
+      { cmd: 'test-broker box add ssh devops3 --host devops3 --cpus 8 --mem-gb 14', what: 'check the host, add it, and reload' },
+      { cmd: 'test-broker box add ssh devops3 --host devops3 --cpus 8 --mem-gb 14 --dry-run', what: 'show the change only' },
+    ],
+    exits: [{ code: 0, what: 'added (and reloaded, when the server reads this file)' }, { code: 1, what: 'refused: Boat is off (#72), the check failed, already listed, ssh.mode off without --enable, the file changed meanwhile, or the reload failed' }, { code: 2, what: 'bad arguments or values' }],
+    handler: cmdBoxAddSsh,
+  },
+  {
+    path: ['box', 'remove'], group: 'Boxes', usage: 'box remove <box>',
+    summary: 'take an ssh host out of the config',
+    description: 'Removes an ssh host from the machine config and reloads the server: the host takes no new shard and goes once no shard of ours is on it. <box>: ssh-<name> or <name>. The last host: ssh.mode is set to off. A Boat box is refused (the pool manages Boat boxes: box pause keeps one out). The file is written as box add ssh writes it.',
+    args: [{ name: 'box', required: true }],
+    flags: [{ name: 'dry-run', type: 'boolean', summary: 'print the new ssh part of the config; write nothing' }, json],
+    exits: [{ code: 0, what: 'removed (and reloaded, when the server reads this file)' }, { code: 1, what: 'no such ssh host, a Boat box, the file changed meanwhile, or the reload failed' }, { code: 2, what: 'bad arguments' }],
+    handler: cmdBoxRemove,
+  },
+  {
+    path: ['config', 'path'], group: 'Setup',
+    summary: 'where each config file is',
+    description: 'The machine config ($XDG_CONFIG_HOME/test-broker/config.json, default ~/.config/test-broker/config.json) and whether it is there; the state dir, the socket, the server log, runs.db, boxes.db, box-flags.json; in a git worktree, its .test-broker.json. A warning when the server reads another config file (its XDG_CONFIG_HOME differs). Works with the server down.',
+    flags: [json],
+    exits: [{ code: 0, what: 'done' }],
+    handler: cmdConfigPath,
+  },
+  {
+    path: ['config', 'show'], group: 'Setup', usage: 'config show [--repo]',
+    summary: 'the config in effect, with defaults filled in',
+    description: 'The machine config as the server reads it, with every default filled in, as JSON. --repo: this repo\'s .test-broker.json as parsed. Works with the server down.',
+    flags: [{ name: 'repo', type: 'boolean', summary: 'this repo\'s .test-broker.json instead' }, { ...json, summary: 'one line of JSON' }],
+    exits: [{ code: 0, what: 'done' }, { code: 1, what: 'the config does not parse, or --repo outside a worktree' }],
+    handler: cmdConfigShow,
+  },
+  {
+    path: ['config', 'check'], group: 'Setup',
+    summary: 'validate the machine config and this repo\'s config',
+    description: 'Parses the machine config and, in a git worktree, its .test-broker.json (with --repo: that one only). One line per file; each error on a line. Works with the server down.',
+    flags: [{ name: 'repo', type: 'boolean', summary: 'this repo\'s .test-broker.json only' }, { ...json, summary: 'one JSON object: ok, files [{ what, path, ok, note, error }]' }],
+    exits: [{ code: 0, what: 'valid' }, { code: 1, what: 'an error (each on a line)' }],
+    handler: cmdConfigCheck,
+  },
+  {
+    path: ['doctor'], group: 'Setup',
+    summary: 'check the server, Boat, each ssh host and this repo',
+    description: `One line per check (ok, warn, fail), with a fix for each warn and fail: Node ${MIN_NODE} or later; the machine config parses (and is the file the server reads); the server answers (and runs this version); Boat (the boat CLI on the PATH and signed in; Boat off is a warn, and a fail when ssh hosts are on: they need the Boat side in this release, #72); each ssh host (ssh within ${SSH_CONNECT_SEC}s, then node, git, CPUs, free disk, a writable ~/cib); in a git worktree, its .test-broker.json and remote script.`,
+    flags: [{ ...json, summary: 'a JSON list: [{ check, status, detail, fix }]' }],
+    exits: [{ code: 0, what: 'no check failed (warns allowed)' }, { code: 1, what: 'a check failed' }],
+    handler: cmdDoctor,
   },
   {
     path: ['server', 'run'], group: 'Server',
