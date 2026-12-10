@@ -14,12 +14,14 @@ export type Out = { kind: OutKind; by: 'you' | 'broker'; why: string | null; unt
 export type BoxView = { shown: Shown; db: BoxRow['state']; out: Out[] }
 
 /** what a box's view reads besides its row: the drains and pauses, the ssh hosts that do not answer, an ssh host's
- *  next recheck (at: when; stopped: no more automatic rechecks), the time */
+ *  next recheck (at: when; stopped: no more automatic rechecks), the time; removing: the ssh hosts taken out of the
+ *  config by a reload, kept until no shard of ours is on them (none: no host is) */
 export type BoxCtx = {
   flags: { drain(box: string): Drain | null; pause?(box: string): Pause | null }
   down: { get(box: string): { since: number; why: string } | undefined }
   recheck?: { get(box: string): { at: number; stopped?: boolean } | null }
   now: number
+  removing?: { get(box: string): { why: string } | undefined }
 }
 
 type Row = Pick<BoxRow, 'name' | 'size' | 'state' | 'reason'>
@@ -36,6 +38,9 @@ export function outOf(row: Row, ctx: BoxCtx): Out[] {
   // an operator drain (the `box drain` alias) shows as paused, by you; the broker's own drains (retire, hang, an
   // incomplete install) as retired
   if (d?.by === 'operator') out.push({ kind: 'drained', by: 'you', why: d.reason, until: null })
+  // taken out of the config (a reload): the operator's act
+  const rm = ctx.removing?.get(row.name)
+  if (rm) out.push({ kind: 'removing', by: 'you', why: rm.why, until: null })
   if (row.state === 'quarantined') out.push({ kind: 'quarantined', by: 'broker', why: row.reason ?? null, until: null })
   const down = isSshRow(row) ? ctx.down.get(row.name) : undefined
   if (down) out.push({ kind: 'down', by: 'broker', why: down.why, until: null })

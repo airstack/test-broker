@@ -35,7 +35,7 @@ import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
 import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain, type Pause } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
-import { SSH_SIZE, SshHosts, isSshRow, sshHostName, sshKillAllCommand, sshSlotPrepCommand } from './ssh-hosts.ts'
+import { SSH_SIZE, SshHosts, dropRow, login, isSshRow, sshBoxName, sshHostName, sshKillAllCommand, sshSlotPrepCommand, type SshReconfig } from './ssh-hosts.ts'
 
 const slotDir = (slot: number) => `/home/user/cib/${slot}`
 /** one unit of a box: 2 CPUs + 4 GB (small = 1 unit, default 2, large 4) */
@@ -54,6 +54,17 @@ const MAX_SNAPSHOT_FILE_MB = 50
 /** after a box's hydrate wait ends, a late shard has this long more to be running (startDeadline) */
 export const HYDRATE_GRACE_MS = 20_000
 const MAX_REPLAY = 8_000_000
+
+/** a box's units (occ) at `cap` units: a missing one empty; one that grew padded; one that shrank cut after its last
+ *  unit in use */
+function fitUnits(u: (string | null)[] | undefined, cap: number): (string | null)[] {
+  if (!u) return new Array<string | null>(cap).fill(null)
+  if (u.length === cap) return u
+  if (u.length < cap) return [...u, ...new Array<string | null>(cap - u.length).fill(null)]
+  let end = u.length
+  while (end > cap && u[end - 1] === null) end--
+  return u.slice(0, end)
+}
 
 /** The few settings BoatPool reads, mapped from test-broker's machine config. */
 export function poolConfig(cfg: MachineConfig): { cfg: PoolCfg; resource: PoolResource } {
@@ -184,6 +195,9 @@ type Run = {
   tree?: { head: string; commit: string; dirty: boolean }
   /** the run puts its shards on ssh hosts first (#42): at the ask, and when a shard is placed again */
   ssh: boolean
+  /** the machine config when the run started: a reload does not change a run that started (its deadlines, waits,
+   *  limits and infra codes) */
+  cfg: MachineConfig
 }
 
 /** the receipt line that names the tree a run tested: a clean HEAD is never shown as a snapshot (#2) */
@@ -411,6 +425,38 @@ export class BoatRuns implements BoatSide, Runs {
     return p
   }
 
+  /**
+   * `fn` (synchronous) inside the reservation queue: no placement is halfway while it runs. A reload swaps the config
+   * here (reload.ts).
+   */
+  exclusive<T>(fn: () => T): Promise<T> {
+    return this.serial(async () => fn())
+  }
+
+  /**
+   * A reload's new config, in one synchronous step: call it only inside exclusive(). Every reader of the config here
+   * goes through this.d.cfg, the pool through its d.cfg and resource.maxBoxes, the ssh hosts through their cfg; runs
+   * that started keep theirs (run.cfg). A claim on a box that may no longer take a shard (a host removing) gives up at
+   * once, and the hosts that are free now finish their removal.
+   */
+  reconfigure(next: MachineConfig): SshReconfig {
+    this.d.cfg = next
+    const pc = poolConfig(next)
+    this.pool.d.cfg = pc.cfg
+    this.pool.d.resource.maxBoxes = pc.resource.maxBoxes
+    const r = this.ssh.reconfigure(next.ssh, next.boat.packing)
+    // before startSsh, its sync() makes the rows
+    if (this.sshStarted) for (const n of r.added) this.ssh.addRow(this.pool, n, this.d.now())
+    const ctx = this.boxCtx()
+    for (const w of [...this.claims.values()]) {
+      const b = this.pool.d.db.box(w.box)
+      if (b && !usable(b, ctx, { byState: false })) this.giveUp(w, `box ${w.box} is ${boxView(b, ctx).shown}`)
+    }
+    this.sshFinish()
+    if (this.sshStarted && r.added.length) this.track(this.sshCleanup())
+    return r
+  }
+
   async tryRun(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry> {
     // an agent tests in this worktree: the warm pool counts it (and refreshes its hint)
     this.activity.run(o.cfg.root, o.repo, this.envOf(o.cfg), this.d.now())
@@ -570,6 +616,7 @@ export class BoatRuns implements BoatSide, Runs {
       notStart: null,
       badStarts: new Set(),
       ssh: useSsh,
+      cfg: this.d.cfg,
       maxEnd: 0,
       shards: shards.map((x) => ({
         shard: x.shard, box: x.box, size: x.size, slot: x.slot, how: x.how, ac: new AbortController(), fetch: new AbortController(), why: null, ready: false, started: false, t0: this.d.now(), log: '', artifacts: null, left: false,
@@ -666,7 +713,10 @@ export class BoatRuns implements BoatSide, Runs {
         if (b.state === 'busy' && b.infraFails >= Math.max(1, failLimit - 1)) continue
         const cap = this.ssh.cap(b.name)
         if (!cap || s.units > cap.units || s.memMb > cap.memMb) continue
-        const units = occ.get(b.name) ?? new Array<string | null>(cap.units).fill(null)
+        // a host that shrank (a reload) below the units in use takes no shard until its use fits
+        const cur = occ.get(b.name)
+        if (cur && cur.slice(cap.units).some((x) => x !== null)) continue
+        const units = fitUnits(cur, cap.units)
         if (new Set(units.filter((x) => x !== null)).size >= cap.slots) continue
         const slot = freeSlot(units, s.units)
         const spareMem = this.memFree(b.name) - (memTaken.get(b.name) ?? 0) - s.memMb
@@ -680,7 +730,7 @@ export class BoatRuns implements BoatSide, Runs {
       const row = this.pool.d.db.box(best.box)!
       const mine = picks.find((x) => x.box === best!.box)
       if (dry) {
-        const u = occ.get(best.box) ?? new Array<string | null>(this.ssh.cap(best.box)!.units).fill(null)
+        const u = fitUnits(occ.get(best.box), this.ssh.cap(best.box)!.units)
         for (let i = best.slot; i < best.slot + s.units; i++) u[i] = `${pending}/${s.name}`
         occ.set(best.box, u)
         memTaken.set(best.box, (memTaken.get(best.box) ?? 0) + s.memMb)
@@ -732,7 +782,8 @@ export class BoatRuns implements BoatSide, Runs {
   /** Set units slot…slot+units to `who` (null frees them), with `who`'s RAM; a holder left with no unit drops its RAM. */
   private occupy(box: string, slot: number, units: number, who: string | null, memMb = 0) {
     const cap = this.capOf(box).units
-    const u = this.occ.get(box) ?? new Array<string | null>(cap).fill(null)
+    // a host resized by a reload: as many units as it has now (units in use past its end are kept until they are freed)
+    const u = fitUnits(this.occ.get(box), cap)
     const was = new Set(u.slice(slot, slot + units).filter((x): x is string => x !== null && x !== who))
     for (let i = slot; i < slot + units; i++) u[i] = who
     const m = this.mem.get(box) ?? new Map<string, number>()
@@ -1251,7 +1302,7 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   private async executeRun(run: Run, o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string> }) {
-    const cfg = this.d.cfg.boat
+    const cfg = run.cfg.boat
     const sb = o.suite.boat!
     const dir = join(this.d.stateDir, 'runs', run.id)
     mkdirSync(dir, { recursive: true })
@@ -1464,7 +1515,7 @@ export class BoatRuns implements BoatSide, Runs {
       if (r.code === 3) return note(`none of ${paths.join(', ')} exist on the box`)
       const size = Number(r.out.trim().split('\n').pop())
       if (r.code !== 0 || !Number.isFinite(size)) return note(`tar failed (${r.code}): ${r.out.trim().slice(-200)}`)
-      const max = this.d.cfg.boat.artifactsMaxMb
+      const max = run.cfg.boat.artifactsMaxMb
       if (size > max * 1048576) return note(`skipped: ${(size / 1048576).toFixed(0)} MB is over artifactsMaxMb (${max})`)
       if (signal.aborted) return
       mkdirSync(top, { recursive: true, mode: 0o700 })
@@ -1699,14 +1750,14 @@ export class BoatRuns implements BoatSide, Runs {
     run.badStarts.add(from)
     if (s.ac.signal.aborted) return first
     const sb = o.cfg.suites[run.suite]?.boat
-    const wait: WaitCtx | undefined = sb && this.d.cfg.boat.packing ? { maxWait: () => Math.min(this.d.cfg.boat.maxWaitSec, sb.maxWaitSec ?? o.cfg.boat!.maxWaitSec), key: () => s.etaKey, pressure: this.pressure() } : undefined
+    const wait: WaitCtx | undefined = sb && this.d.cfg.boat.packing ? { maxWait: () => Math.min(run.cfg.boat.maxWaitSec, sb.maxWaitSec ?? o.cfg.boat!.maxWaitSec), key: () => s.etaKey, pressure: this.pressure() } : undefined
     const why = await this.moveShard(run, s, o, from, wait)
     if (why) {
       if (!s.ac.signal.aborted) run.notStart?.(`box ${from} did not start (${fault}), and ${name} has no other box: ${why}`)
       return { ...first, reason: `box ${from} did not start (${fault}); no other box for ${name} (${why})` }
     }
     // its own start deadline from now (a wait arms one at its end instead)
-    const sec = this.d.cfg.boat.startDeadlineSec
+    const sec = run.cfg.boat.startDeadlineSec
     const n = s.moves
     // its wait does not come out of the suite's maxSec (as for a wait at the start)
     if (s.wait) run.maxEnd += (s.wait.limitSec + sec) * 1000
@@ -1908,7 +1959,7 @@ export class BoatRuns implements BoatSide, Runs {
           const m = /free_gb=(\d+)/.exec(pr.out)
           if (!m) throw new Error(`slot prep printed no free_gb line (df failed?): ${pr.out.trim().slice(-200)}`)
           const free = Number(m[1])
-          if (free < this.d.cfg.ssh.minFreeGb) throw new Error(`${free} GB free on the host, under ssh.minFreeGb (${this.d.cfg.ssh.minFreeGb})`)
+          if (free < run.cfg.ssh.minFreeGb) throw new Error(`${free} GB free on the host, under ssh.minFreeGb (${run.cfg.ssh.minFreeGb})`)
         } else {
           const mk = await this.d.boat.exec(id, `mkdir -p "$HOME/cib/${s.slot}" "$HOME/cib/extra"`, { timeoutSec: 60 })
           if (mk.code !== 0) throw new Error(mk.notReady ? `mkdir: ${mk.notReady}` : `mkdir exited ${mk.code}`)
@@ -2085,7 +2136,7 @@ export class BoatRuns implements BoatSide, Runs {
         }
         // an infra code of the repo's remote script: the box failed, not the code under test. Charge it, so a broken
         // box (git gone, a full disk) is quarantined after infraFailLimit in a row and gets no more shards
-        const infra = o.cfg.boat!.infraExitCodes ?? this.d.cfg.boat.infraExitCodes[o.repo.toLowerCase()] ?? []
+        const infra = o.cfg.boat!.infraExitCodes ?? run.cfg.boat.infraExitCodes[o.repo.toLowerCase()] ?? []
         // the wrapper's stale tree check (cib-wrap.sh, #10): the checkout held files of an earlier run's tree. A box
         // fault in every repo: the result (pass or fail) is of the wrong tree
         const staleTree = code === STALE_TREE_EXIT
@@ -2235,8 +2286,8 @@ export class BoatRuns implements BoatSide, Runs {
     s.wait = null
     // its own start deadline, from now (it covers a placing again too; not a later one after its box did not start)
     const n = s.moves
-    this.startDeadline(run, this.d.cfg.boat.startDeadlineSec, () => (!s.ready && !s.left && s.moves === n ? [s] : []),
-      () => run.notStart?.(`${s.shard.name} was not running within ${this.d.cfg.boat.startDeadlineSec}s of the end of its wait (plus any wait for its box to hydrate)`))
+    this.startDeadline(run, run.cfg.boat.startDeadlineSec, () => (!s.ready && !s.left && s.moves === n ? [s] : []),
+      () => run.notStart?.(`${s.shard.name} was not running within ${run.cfg.boat.startDeadlineSec}s of the end of its wait (plus any wait for its box to hydrate)`))
     if (slot != null) {
       s.slot = slot
       s.how = 'shared'
@@ -2408,6 +2459,7 @@ export class BoatRuns implements BoatSide, Runs {
         const b = this.pool.d.db.box(name)
         return b ? this.recheckPlan(b) : null
       } },
+      removing: { get: (box) => this.ssh.removingWhy(box) },
     }
   }
 
@@ -2925,6 +2977,8 @@ export class BoatRuns implements BoatSide, Runs {
     const sw = () => {
       // an ssh host whose cleanup failed at start (down then): tried again
       if (this.sshStarted) {
+        // hosts a reload took out (or changed) that are free now
+        this.sshFinish()
         this.track(this.sshCleanup())
         this.track(this.sshDownCheck())
         this.sshRecheckDue()
@@ -2967,7 +3021,47 @@ export class BoatRuns implements BoatSide, Runs {
     this.sshStarted = true
     this.ssh.sync(this.pool, this.d.now())
     for (const b of this.pool.boxes()) if (isSshRow(b) && b.state === 'busy') this.pool.setState(b.name, 'idle', { reason: 'busy when test-brokerd started' })
+    // a reload before this point: nothing of ours is on a host yet
+    this.sshFinish()
     await this.sshCleanup()
+  }
+
+  /** something of ours on an ssh host: a shard (its units), a claim, a probe, a cleanup, a down check or a recheck */
+  private sshBusy(box: string): boolean {
+    return this.occ.has(box) || this.claims.has(box) || this.probing.has(box) || this.sshCleaning.has(box) || this.sshDownChecking.has(box) || this.sshRechecking.has(box)
+  }
+
+  /**
+   * The hosts on their way out (a reload, ssh-hosts.ts) that are free now: one removed loses its row, its connection,
+   * its down and recheck state; one whose host or user changed gets a new row under its name and its new connection,
+   * cleaned (sshCleanup) before its first shard. A host with anything of ours on it waits: the sweep calls this every
+   * minute, a reload at once. Returns the boxes done.
+   */
+  sshFinish(): string[] {
+    if (!this.sshStarted) return []
+    const done: string[] = []
+    let replaced = false
+    for (const name of this.ssh.removingNames()) {
+      const box = sshBoxName(name)
+      if (this.sshBusy(box)) continue
+      const old = this.ssh.host(box)
+      const how = this.ssh.finish(name)
+      const row = this.pool.d.db.box(box)
+      if (row) dropRow(this.pool, row)
+      for (const m of [this.sshDown, this.sshDownTimes, this.sshRecheck, this.sshReturns, this.probedAt, this.startedAt]) m.delete(box)
+      this.sshClean.delete(box)
+      // a new host under the name starts with no drain or slow mark of the old one
+      this.flags.undrain(box)
+      this.flags.setSlow(box, null)
+      if (how === 'replaced') {
+        replaced = true
+        this.d.log(`box ${box}: ssh host ${old ? login(old) : name} is free: replaced by the new one (cleaned before its first shard)`)
+        this.ssh.addRow(this.pool, name, this.d.now())
+      } else this.d.log(`box ${box}: removed (no shard of ours on it; taken out of the config by a reload)`)
+      done.push(box)
+    }
+    if (replaced) this.track(this.sshCleanup())
+    return done
   }
 
   /** Kill what is left in every slot of each ssh host not cleaned yet (an earlier daemon's shards). Only before the
@@ -2975,7 +3069,8 @@ export class BoatRuns implements BoatSide, Runs {
    *  tries it again. */
   async sshCleanup() {
     await Promise.all(
-      this.pool.boxes().filter((b) => isSshRow(b) && b.boatId && !this.sshClean.has(b.name) && !this.sshCleaning.has(b.name)).map(async (b) => {
+      // never on a host with a shard of ours, nor one on its way out (it goes)
+      this.pool.boxes().filter((b) => isSshRow(b) && b.boatId && !this.sshClean.has(b.name) && !this.sshCleaning.has(b.name) && !this.occ.has(b.name) && !this.ssh.removingWhy(b.name)).map(async (b) => {
         this.sshCleaning.add(b.name)
         try {
           const r = await this.d.boat.exec(b.boatId!, sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
@@ -3196,7 +3291,7 @@ type RecheckPlan = { key: string; from: number; at: number; stepMin: number; sto
 
 /** Boat on, when the `boat` CLI answers; null (Boat off) otherwise. */
 /** afterListen: call once the socket is this daemon's: box states, timers and the ssh hosts start then (#50) */
-export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: string) => void, usage: RunsDb | null = null): Promise<{ side: BoatSide; runs: Runs; stop: () => Promise<void>; afterListen: () => void } | null> {
+export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: string) => void, usage: RunsDb | null = null): Promise<{ side: BoatSide; runs: Runs; boatRuns: BoatRuns; stop: () => Promise<void>; afterListen: () => void } | null> {
   if (cfg.boat.maxBoxes === 0) return null
   const boat = new CliBoat(cfg.boatBin)
   let signedOut: unknown = null
@@ -3219,5 +3314,5 @@ export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: s
     stopTimers = r.startTimers()
     void r.startSsh().catch((e) => log(`ssh hosts: ${(e as Error).message}`))
   }
-  return { side: r, runs: r, stop: async () => (stopTimers(), await r.stop()), afterListen }
+  return { side: r, runs: r, boatRuns: r, stop: async () => (stopTimers(), await r.stop()), afterListen }
 }
