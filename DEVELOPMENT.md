@@ -68,7 +68,7 @@ test-broker (`src/tb/`):
 | file | does |
 |---|---|
 | `cli.ts` | the `test-broker` client's entry point: the command table (from `cmd/*.ts`), handed to the kit; re-exports what other modules and tests import |
-| `cmd/run.ts` | the Run tests group: `run` (ask, then run here, follow the remote run, or exit 75), `ask`, `hint` |
+| `cmd/run.ts` | the Run tests group: `run` (ask, then run here, follow the remote run, or exit 75; signals; the result file `test-broker-result/1`, one outcome per exit path), `ask`, `hint` |
 | `cmd/runs.ts` | the Runs group: `status` (text and `--json`), `logs`, `cancel`, `usage` |
 | `cmd/box.ts` | the Boxes group: `box list`, `box reset --all`, `box probe`, and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
 | `cmd/common.ts` | shared by the commands: `Conn` (the socket), the lenient `parseFlags`, the server-down answers, `request` |
