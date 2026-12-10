@@ -59,7 +59,8 @@ export function renderUnit(template: string, bin: string, path: string): string 
 
 export type UnitPlan = { unit: string; file: string; bin: string; text: string; old: string | null; changed: boolean }
 
-const UNITS: { unit: string; bin: string; template: string }[] = [
+// a function, not a constant: server.ts may still be loading when this module is (setup.ts imports both)
+const units = (): { unit: string; bin: string; template: string }[] => [
   { unit: UNIT, bin: 'test-brokerd', template: 'test-brokerd.service' },
   { unit: WEB_UNIT, bin: 'test-broker-web', template: 'test-broker-web.service' },
 ]
@@ -70,7 +71,7 @@ export function planUnits(o: { web: boolean; env?: NodeJS.ProcessEnv; code?: str
   const code = o.code ?? CODE_ROOT
   const root = installRoot(code)
   const path = unitEnvPath(env.PATH ?? '')
-  return UNITS.filter((u) => o.web || u.unit === UNIT).map((u) => {
+  return units().filter((u) => o.web || u.unit === UNIT).map((u) => {
     const bin = join(root, 'bin', u.bin)
     try {
       accessSync(join(code, 'bin', u.bin), constants.X_OK)
