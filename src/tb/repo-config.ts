@@ -158,48 +158,61 @@ function boat(v: unknown, where: string): SuiteBoat | null {
   }
 }
 
+/** the key an object uses for its remote part: `remote`, or the old name `boat` (both: an error); null: neither */
+function remoteKey(o: Record<string, unknown>, where: string): 'remote' | 'boat' | null {
+  const r = o.remote !== undefined
+  const b = o.boat !== undefined
+  if (r && b) throw new RepoConfigError(`${where}: set remote or boat, not both; boat is the old name`)
+  return r ? 'remote' : b ? 'boat' : null
+}
+
 export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_FILE): RepoConfig {
   if (!isObj(doc)) throw new RepoConfigError(`${file}: must be a JSON object`)
-  only(doc, ['boat', 'suites', 'advice'], file)
+  only(doc, ['remote', 'boat', 'suites', 'advice'], file)
   const adviceOk = (a: unknown) => a === undefined || (typeof a === 'string' && !!a.trim() && a.length <= 2000)
   if (!adviceOk(doc.advice)) throw new RepoConfigError(`${file}.advice: must be text, at most 2000 characters`)
   let b: RepoConfig['boat'] = null
-  if (doc.boat !== undefined) {
-    if (!isObj(doc.boat)) throw new RepoConfigError(`${file}.boat: must be an object with remoteScript`)
-    only(doc.boat, ['pool', 'environment', 'remoteScript', 'artifacts', 'extraRepos', 'maxWaitSec', 'infraExitCodes', 'passEnv', 'ssh'], `${file}.boat`)
-    if (doc.boat.ssh !== undefined && typeof doc.boat.ssh !== 'boolean') throw new RepoConfigError(`${file}.boat.ssh: must be true or false`)
-    const { environment, remoteScript } = doc.boat
-    if (environment !== undefined && (typeof environment !== 'string' || !NAME_RE.test(environment))) throw new RepoConfigError(`${file}.boat.environment: must be a Boat environment name`)
-    if (doc.boat.pool !== undefined && (typeof doc.boat.pool !== 'string' || !POOL_RE.test(doc.boat.pool))) throw new RepoConfigError(`${file}.boat.pool: must be 1-16 lowercase letters or digits`)
-    if (environment !== undefined && doc.boat.pool !== undefined) throw new RepoConfigError(`${file}.boat: set pool or environment, not both`)
-    const pool = (doc.boat.pool as string | undefined) ?? 'shared'
+  // `remote` (#68), or its old name `boat`: the same shape; messages name the key the file used
+  const topKey = remoteKey(doc, file)
+  const top = topKey ? doc[topKey] : undefined
+  if (topKey && top !== undefined) {
+    const k = `${file}.${topKey}`
+    if (!isObj(top)) throw new RepoConfigError(`${k}: must be an object with remoteScript`)
+    only(top, ['pool', 'environment', 'remoteScript', 'artifacts', 'extraRepos', 'maxWaitSec', 'infraExitCodes', 'passEnv', 'ssh'], k)
+    if (top.ssh !== undefined && typeof top.ssh !== 'boolean') throw new RepoConfigError(`${k}.ssh: must be true or false`)
+    const { environment, remoteScript } = top
+    if (environment !== undefined && (typeof environment !== 'string' || !NAME_RE.test(environment))) throw new RepoConfigError(`${k}.environment: must be a Boat environment name`)
+    if (top.pool !== undefined && (typeof top.pool !== 'string' || !POOL_RE.test(top.pool))) throw new RepoConfigError(`${k}.pool: must be 1-16 lowercase letters or digits`)
+    if (environment !== undefined && top.pool !== undefined) throw new RepoConfigError(`${k}: set pool or environment, not both`)
+    const pool = (top.pool as string | undefined) ?? 'shared'
     if (typeof remoteScript !== 'string' || !remoteScript || remoteScript.startsWith('/') || remoteScript.split('/').includes('..'))
-      throw new RepoConfigError(`${file}.boat.remoteScript: must be a path inside the repo`)
-    const artifacts = doc.boat.artifacts ?? []
+      throw new RepoConfigError(`${k}.remoteScript: must be a path inside the repo`)
+    const artifacts = top.artifacts ?? []
     if (!Array.isArray(artifacts) || artifacts.some((a) => typeof a !== 'string' || !REL_RE.test(a) || a.split('/').includes('..')))
-      throw new RepoConfigError(`${file}.boat.artifacts: must be a list of paths inside the checkout (letters, digits, _ . - /)`)
-    const maxWaitSec = doc.boat.maxWaitSec === undefined ? DEFAULT_MAX_WAIT_SEC : int(doc.boat.maxWaitSec, `${file}.boat.maxWaitSec`, 0, MAX_WAIT_SEC)
-    const iec = doc.boat.infraExitCodes
+      throw new RepoConfigError(`${k}.artifacts: must be a list of paths inside the checkout (letters, digits, _ . - /)`)
+    const maxWaitSec = top.maxWaitSec === undefined ? DEFAULT_MAX_WAIT_SEC : int(top.maxWaitSec, `${k}.maxWaitSec`, 0, MAX_WAIT_SEC)
+    const iec = top.infraExitCodes
     if (iec !== undefined && !(Array.isArray(iec) && iec.every((x) => Number.isInteger(x) && (x as number) >= 2 && (x as number) <= 254)))
-      throw new RepoConfigError(`${file}.boat.infraExitCodes: must be a list of exit codes from 2 to 254`)
-    const passEnv = doc.boat.passEnv ?? []
+      throw new RepoConfigError(`${k}.infraExitCodes: must be a list of exit codes from 2 to 254`)
+    const passEnv = top.passEnv ?? []
     if (!Array.isArray(passEnv) || passEnv.length > MAX_PASS_ENV || passEnv.some((n) => typeof n !== 'string' || !PASS_ENV_RE.test(n)))
-      throw new RepoConfigError(`${file}.boat.passEnv: must be a list of at most ${MAX_PASS_ENV} env var names (letters, digits, _)`)
+      throw new RepoConfigError(`${k}.passEnv: must be a list of at most ${MAX_PASS_ENV} env var names (letters, digits, _)`)
     const denied = (passEnv as string[]).filter((n) => PASS_ENV_DENY.test(n))
-    if (denied.length) throw new RepoConfigError(`${file}.boat.passEnv: ${denied.join(', ')} may not be passed (the broker or the box sets it)`)
-    b = { pool, remoteScript, artifacts: [...new Set(artifacts as string[])], extraRepos: extraRepos(doc.boat.extraRepos, `${file}.boat.extraRepos`), maxWaitSec, infraExitCodes: iec === undefined ? null : [...new Set(iec as number[])], passEnv: [...new Set(passEnv as string[])], ...(doc.boat.ssh === false ? { ssh: false } : {}) }
+    if (denied.length) throw new RepoConfigError(`${k}.passEnv: ${denied.join(', ')} may not be passed (the broker or the box sets it)`)
+    b = { pool, remoteScript, artifacts: [...new Set(artifacts as string[])], extraRepos: extraRepos(top.extraRepos, `${k}.extraRepos`), maxWaitSec, infraExitCodes: iec === undefined ? null : [...new Set(iec as number[])], passEnv: [...new Set(passEnv as string[])], ...(top.ssh === false ? { ssh: false } : {}) }
   }
   if (!isObj(doc.suites) || !Object.keys(doc.suites).length) throw new RepoConfigError(`${file}.suites: must name at least one suite`)
   const suites: Record<string, Suite> = {}
   for (const [name, s] of Object.entries(doc.suites)) {
     const w = `${file}.suites.${name}`
     if (!NAME_RE.test(name)) throw new RepoConfigError(`${w}: suite names must match ${NAME_RE}`)
-    if (!isObj(s)) throw new RepoConfigError(`${w}: must be an object with local (and boat)`)
-    only(s, ['local', 'boat', 'heavy', 'advice'], w)
+    if (!isObj(s)) throw new RepoConfigError(`${w}: must be an object with local (and remote)`)
+    only(s, ['local', 'remote', 'boat', 'heavy', 'advice'], w)
     if (!adviceOk(s.advice)) throw new RepoConfigError(`${w}.advice: must be text, at most 2000 characters`)
     if (s.heavy !== undefined && typeof s.heavy !== 'boolean') throw new RepoConfigError(`${w}.heavy: must be true or false (leave it out to learn it from past runs)`)
-    const sb = boat(s.boat, `${w}.boat`)
-    if (sb && !b) throw new RepoConfigError(`${w}.boat: needs the top-level boat (remoteScript)`)
+    const sk = remoteKey(s, w) ?? 'remote'
+    const sb = boat(s[sk], `${w}.${sk}`)
+    if (sb && !b) throw new RepoConfigError(`${w}.${sk}: needs the top-level ${sk} (remoteScript)`)
     suites[name] = { name, local: local(s.local, `${w}.local`), boat: sb, heavy: typeof s.heavy === 'boolean' ? s.heavy : null, advice: typeof s.advice === 'string' ? s.advice.trim() : null }
   }
   return { root, boat: b, suites, advice: typeof doc.advice === 'string' ? doc.advice.trim() : null }
