@@ -1,12 +1,14 @@
 // The client side of ssh hosts without Boat (#72, spec docs/specs/2026-12-remote-providers.md, PR 2): `boat.enabled`
-// in the machine config; the new fields a server with Boat off sends (status `providers`, hello `boat*`, boxes
-// `hiddenBoatRows`, the peek's `boatOff`, the boat answer's `boatOff`) and the text they make; with Boat on (or from
-// an older server) every line as before. Fake servers speak the socket protocol; `usage` reads an in-memory runs.db.
+// in the machine config; the new fields a server with Boat off sends (the status' top-level `providers`, hello
+// `boat*`, boxes `hiddenBoatRows`, the peek's `boatOff`, the boat answer's `boatOff`) and the text they make; with Boat
+// on (or from an older server) every line as before. Fake servers speak the socket protocol; `usage` reads an
+// in-memory runs.db. The web view's boatPills runs from index.html; server status --json is pinned against main
+// before #72.
 import '../tmp-root.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { join } from 'node:path'
 import { makeOrigin, tmp } from '../harness.ts'
@@ -49,9 +51,9 @@ let work: string | null = null
 const worktree = () => (work ??= makeOrigin(join(tmp('tb-remote-o-'), 'o'), 'me/app').work)
 
 /** the CLI against `sock`, in a worktree, with its own config dir (no color) */
-function cliRun(args: string[], o: { sock: string; env?: Record<string, string> }): Promise<{ code: number; out: string; err: string }> {
+function cliRun(args: string[], o: { sock: string; bin?: string; env?: Record<string, string> }): Promise<{ code: number; out: string; err: string }> {
   return new Promise((resolve) => {
-    const p = spawn(BIN, args, { cwd: worktree(), env: { ...process.env, TEST_BROKER_SOCKET: o.sock, XDG_CONFIG_HOME: tmp('tb-remote-cfg-'), NO_COLOR: '1', FORCE_COLOR: '', ...o.env } })
+    const p = spawn(o.bin ?? BIN, args, { cwd: worktree(), env: { ...process.env, TEST_BROKER_SOCKET: o.sock, XDG_CONFIG_HOME: tmp('tb-remote-cfg-'), NO_COLOR: '1', FORCE_COLOR: '', ...o.env } })
     let out = ''
     let err = ''
     p.stdout.on('data', (d) => (out += d))
@@ -81,9 +83,11 @@ test('boat.enabled: "auto" by default; true, false or "auto"; true with boat.max
   assert.equal(boatFail({ ...boatOn, setting: 'on' }), false)
 })
 
-const status = (providers?: RemoteProviders): StatusView => ({
+/** a status with an ssh host and a run on it; `providers` at the top level (spec §3.2), or in `boat` (an early build) */
+const status = (providers?: RemoteProviders, where: 'top' | 'boat' = 'top'): StatusView => ({
   box, leases: [], server: { version: 'v0.12.0', pid: 7, startedAt: 0 },
-  boat: { boxes: [{ name: 'ssh-h1', size: 'ssh', state: 'idle' }], runs: [{ id: 'tb-1', repo: 'o/a', suite: 'all', done: false, startedAt: 0, where: { kind: 'ssh' } }], outage: { paused: false }, ...(providers ? { providers } : {}) },
+  boat: { boxes: [{ name: 'ssh-h1', size: 'ssh', state: 'idle' }], runs: [{ id: 'tb-1', repo: 'o/a', suite: 'all', done: false, startedAt: 0, where: { kind: 'ssh' } }], outage: { paused: false }, ...(providers && where === 'boat' ? { providers } : {}) },
+  ...(providers && where === 'top' ? { providers } : {}),
 })
 
 test('status text: with Boat off the remote line, the FAIL line and the kept-boxes warning; with Boat on the same text as before', () => {
@@ -101,15 +105,34 @@ test('status text: with Boat off the remote line, the FAIL line and the kept-box
   // red on a TTY
   t = statusText(status(prov({ ...boatOffCfg, setting: 'on' })), now, true)
   assert.ok(t.includes('\x1b[31mFAIL: boat.enabled is true'), JSON.stringify(t))
-  // a top-level providers is read too; a paused Boat is not shown with Boat off
-  const s = status()
-  s.providers = prov(boatOffCfg)
+  // providers in boat (an early build) is read too; a paused Boat is not shown with Boat off
+  const s = status(prov(boatOffCfg), 'boat')
   s.boat!.outage = { paused: true, until: null, last: 'x' }
   t = statusText(s, now, false)
   assert.match(t, /^remote: ssh hosts only/m)
   assert.doesNotMatch(t, /Boat paused/)
-  // no provider: as before
-  assert.match(statusText({ ...status(), boat: null }, now, false), /^runs and boxes: Boat is not set up on this machine$/m)
+  // the top level wins over boat.providers
+  t = statusText({ ...status(prov(boatOn)), boat: { ...status().boat!, providers: prov(boatOffCfg) } }, now, false)
+  assert.equal(t, before)
+  // the remote line only with ssh hosts on
+  assert.doesNotMatch(statusText(status(prov(boatOffCfg, 0)), now, false), /remote:/)
+  // server status leaves the remote line out (its boat: line says the why)
+  assert.doesNotMatch(statusText(status(prov(boatOffCfg)), now, false, { remoteLine: false }), /remote:/)
+})
+
+test('status text with no provider (boat null): as before; with boat.enabled true and Boat off, the FAIL line and the kept-boxes warning too', () => {
+  const now = 60_000
+  const none = { ...status(), boat: null }
+  const before = statusText(none, now, false)
+  assert.match(before, /^runs and boxes: Boat is not set up on this machine\n$/m)
+  // a top-level providers with Boat off by config and no ssh host: nothing more
+  assert.equal(statusText({ ...none, providers: prov(boatOffCfg, 0) }, now, false), before)
+  const t = statusText({ ...none, providers: prov({ on: false, setting: 'on', why: 'no boat CLI on the PATH (boatBin: boat)', cause: 'missing', keptRows: 2 }, 0) }, now, false)
+  assert.equal(
+    t,
+    `${before}FAIL: boat.enabled is true, but Boat is off: no boat CLI on the PATH (boatBin: boat) (test-broker doctor)\nwarning: 2 Boat box(es) may still be up (they were up when Boat turned off)\n`,
+  )
+  assert.doesNotMatch(t, /remote:/)
 })
 
 const helloOf = (o: object) => ({ t: 'hello', version: cliVersion(), pid: 42, startedAt: Date.now() - 5000, socket: '/s', configPath: '/c', stateDir: '/d', ...o })
@@ -131,21 +154,25 @@ test('server status: "boat: off (<why>); ssh hosts: on (<n>)" and the FAIL and w
     st = { ...status(), boat: null }
     r = await cliRun(['server', 'status'], { sock: s.sock })
     assert.match(r.out, /^boat: off; ssh hosts: listed, but off: they need the Boat side in this release \(#72\)$/m)
-    // Boat off: the new line; the status' remote, FAIL and warning lines, once each
+    // Boat off: the new line; the FAIL and warning lines once each; the why not again on a remote: line
     h = { boat: 'off', ssh: 'on', boatWhy: 'the boat CLI (boat) failed: boom', boatSetting: 'on', boatCause: 'failed', boatKeptRows: 1, sshHosts: 2 }
     st = status(prov({ on: false, setting: 'on', why: 'the boat CLI (boat) failed: boom', cause: 'failed', keptRows: 1 }))
     r = await cliRun(['server', 'status'], { sock: s.sock })
     assert.match(r.out, /^boat: off \(the boat CLI \(boat\) failed: boom\); ssh hosts: on \(2\)$/m)
-    assert.match(r.out, /^remote: ssh hosts only \(Boat off: the boat CLI \(boat\) failed: boom\)$/m)
+    assert.doesNotMatch(r.out, /^remote:/m)
     assert.equal(r.out.match(/^FAIL: boat\.enabled is true, but Boat is off: the boat CLI \(boat\) failed: boom \(test-broker doctor\)$/gm)?.length, 1)
     assert.equal(r.out.match(/^warning: 1 Boat box\(es\) may still be up/gm)?.length, 1)
-    // no provider (the status has no boat object): the FAIL line from the hello
+    // no provider: the FAIL line once, from the status' top-level providers
     h = { boat: 'off', ssh: 'off', boatWhy: 'no boat CLI on the PATH (boatBin: boat)', boatSetting: 'on', boatCause: 'missing', boatKeptRows: 0, sshHosts: 0 }
-    st = { ...status(), boat: null }
+    st = { ...status(prov({ on: false, setting: 'on', why: 'no boat CLI on the PATH (boatBin: boat)', cause: 'missing', keptRows: 0 }, 0)), boat: null }
     r = await cliRun(['server', 'status'], { sock: s.sock })
     assert.match(r.out, /^boat: off \(no boat CLI on the PATH \(boatBin: boat\)\); ssh hosts: off$/m)
-    assert.match(r.out, /^FAIL: boat\.enabled is true, but Boat is off: no boat CLI/m)
+    assert.equal(r.out.match(/^FAIL: boat\.enabled is true, but Boat is off: no boat CLI/gm)?.length, 1)
     assert.match(r.out, /^runs and boxes: Boat is not set up on this machine$/m)
+    // a status with no providers at all (an early build): the FAIL line from the hello
+    st = { ...status(), boat: null }
+    r = await cliRun(['server', 'status'], { sock: s.sock })
+    assert.equal(r.out.match(/^FAIL: boat\.enabled is true, but Boat is off: no boat CLI/gm)?.length, 1)
     // --json: the hello's fields as sent
     r = await cliRun(['server', 'status', '--json'], { sock: s.sock })
     const j = JSON.parse(r.out)
@@ -153,6 +180,62 @@ test('server status: "boat: off (<why>); ssh hosts: on (<n>)" and the FAIL and w
   } finally {
     await s.close()
   }
+})
+
+/** main before #72 (v0.11.0): `server status --json` there is the pin */
+const MAIN = 'd1e7f390ad45db18957aab169a753f641863eb18'
+
+test('server status --json with Boat on: the same object as main before #72 printed for the same answers', async (t) => {
+  try {
+    execFileSync('git', ['-C', REPO, 'cat-file', '-e', `${MAIN}^{commit}`], { stdio: 'ignore' })
+  } catch {
+    if (process.env.CI) assert.fail(`commit ${MAIN} is not in this clone`)
+    return t.skip(`commit ${MAIN} is not in this clone`)
+  }
+  const dir = tmp('tb-main-')
+  execFileSync('sh', ['-c', `git -C "$1" archive "$2" bin src | tar -x -C "$3"`, 'sh', REPO, MAIN, dir])
+  const h = helloOf({ boat: 'on', ssh: 'on' })
+  const st = { t: 'status', ...status(), boat: { ...status().boat!, boxes: [{ name: 'ssh-h1', size: 'ssh', state: 'idle' }, { name: 'tbx-a-default-abc123', size: 'default', state: 'busy' }] } }
+  const s = await fakeServer((r, send) => send(r.op === 'hello' ? h : st))
+  try {
+    const now = await cliRun(['server', 'status', '--json'], { sock: s.sock })
+    const then = await cliRun(['server', 'status', '--json'], { sock: s.sock, bin: join(dir, 'bin', 'test-broker') })
+    assert.equal(now.code, 0, now.err)
+    assert.equal(then.code, 0, then.err)
+    // the client's own version differs between the two checkouts; the rest is byte-for-byte
+    const strip = (o: string) => o.replace(/"clientVersion":"[^"]*",?/, '')
+    assert.equal(strip(now.out), strip(then.out))
+    assert.deepEqual(JSON.parse(now.out).boxes, { idle: 1, busy: 1 })
+  } finally {
+    await s.close()
+  }
+})
+
+const PAGE = readFileSync(join(REPO, 'src', 'tb', 'web', 'index.html'), 'utf8')
+/** the page's boatPills, with its esc, run outside a browser */
+const boatPills = (() => {
+  const esc = /^const esc = .*$/m.exec(PAGE)![0]
+  const fn = /^function boatPills\(st\) \{[\s\S]*?^\/\/ end boatPills$/m.exec(PAGE)![0]
+  return new Function(`${esc}\n${fn}\nreturn boatPills`)() as (st: unknown) => string[]
+})()
+
+test('web view pills (#72): Boat off with ssh hosts, Boat FAIL, Boat boxes still up; none with Boat on; the why escaped', () => {
+  assert.deepEqual(boatPills({ providers: prov(boatOn) }), [])
+  assert.deepEqual(boatPills({}), [])
+  assert.deepEqual(boatPills(null), [])
+  assert.deepEqual(boatPills({ providers: prov(boatOffCfg) }), ['<span class="pill" title="boat.enabled is false">Boat off</span>'])
+  // no ssh host: no Boat off pill (nothing to say it against)
+  assert.deepEqual(boatPills({ boat: null, providers: prov(boatOffCfg, 0) }), [])
+  // the FAIL, the why escaped; kept boxes as a number
+  const P = boatPills({ boat: null, providers: prov({ on: false, setting: 'on', why: `the boat CLI failed: <b>"x" & 'y'</b>`, cause: 'failed', keptRows: '2' as unknown as number }, 0) })
+  assert.deepEqual(P, [
+    '<span class="pill bad" title="the boat CLI failed: &lt;b&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/b&gt;">Boat FAIL: enabled, but off</span>',
+    '<span class="pill bad" title="they were up when Boat turned off: they run until their ttl">2 Boat box(es) may still be up</span>',
+  ])
+  // keptRows that is not a number: no pill, no markup from it
+  assert.deepEqual(boatPills({ providers: prov({ ...boatOffCfg, keptRows: '<img>' as unknown as number }) }), ['<span class="pill" title="boat.enabled is false">Boat off</span>'])
+  // providers in boat (an early build) is read too
+  assert.equal(boatPills({ boat: { providers: prov(boatOffCfg) } }).length, 1)
 })
 
 const boxesReply = (hidden?: number) => ({

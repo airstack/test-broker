@@ -186,6 +186,21 @@ let gen = 0;
 const STALE = new Error("stale");
 function fresh(my) { if (my !== gen) throw STALE; }
 
+// Boat off (#72): from the status' top-level providers (an early build put them in boat). Pure, so web.test.ts runs
+// it: from "function boatPills" to "// end boatPills".
+function boatPills(st) {
+  const P = [];
+  const pv = st?.providers || st?.boat?.providers;
+  if (!pv || !pv.boat || pv.boat.on) return P;
+  const why = esc(pv.boat.why || "");
+  if (pv.boat.setting === "on") P.push(`<span class="pill bad" title="${why}">Boat FAIL: enabled, but off</span>`);
+  else if (pv.ssh?.on) P.push(`<span class="pill" title="${why}">Boat off</span>`);
+  const kept = Number(pv.boat.keptRows) || 0;
+  if (kept > 0) P.push(`<span class="pill bad" title="they were up when Boat turned off: they run until their ttl">${kept} Boat box(es) may still be up</span>`);
+  return P;
+}
+// end boatPills
+
 function pills(st) {
   const P = [];
   if (!st) { $("#pills").innerHTML = `<span class="pill bad">daemon: no answer</span>`; return; }
@@ -197,13 +212,7 @@ function pills(st) {
     const by = {}; for (const x of b.boxes || []) by[x.state] = (by[x.state] || 0) + 1;
     P.push(`<span class="pill">boxes: ${Object.entries(by).map(([k, v]) => `${v} ${esc(k)}`).join(", ") || "none"}</span>`);
   }
-  // Boat off (#72): the status names the providers (in boat; read at the top level too)
-  const pv = b?.providers || st.providers;
-  if (pv && pv.boat && !pv.boat.on) {
-    if (pv.boat.setting === "on") P.push(`<span class="pill bad" title="${esc(pv.boat.why || "")}">Boat FAIL: enabled, but off</span>`);
-    else if (pv.ssh?.on) P.push(`<span class="pill" title="${esc(pv.boat.why || "")}">Boat off</span>`);
-    if (pv.boat.keptRows > 0) P.push(`<span class="pill bad" title="they were up when Boat turned off: they run until their ttl">${pv.boat.keptRows} Boat box(es) may still be up</span>`);
-  }
+  P.push(...boatPills(st));
   const sum = st.live?.summary;
   if (sum) P.push(`<span class="pill ${sum.total ? "run" : ""}">${sum.total} live${sum.total ? ` (${kindCounts(sum)})` : ""}</span>`);
   if (st.box) P.push(`<span class="pill">local: load ${num(st.box.load1)} / ${st.box.nproc} CPUs, ${st.box.leasedCpus} leased</span>`);

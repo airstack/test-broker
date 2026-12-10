@@ -311,13 +311,14 @@ test('doctor check 4 with the server down (#72): Boat off by config is ok, no bo
   assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['warn', 'Boat is on, but the boat CLI is signed out: runs go here (or to ssh hosts)']])
 })
 
-test('doctor check 4 from the server\'s hello (#72): its Boat state, Boat boxes still up, an older server', async () => {
+test('doctor check 4 from the server\'s hello (#72): its Boat state, Boat boxes still up, an older server (needs-boat: a fail), the restart notes', async () => {
   const m = machine()
   m.write(base(m, { mode: 'on', hosts: [h1] }))
   let h: object = {}
   const srv = await fakeServer(m.env.TEST_BROKER_SOCKET, () => hello({ configPath: m.cfgFile, ...h }))
   try {
-    // Boat off by the server's config, 2 Boat boxes kept: ok, then a warn; no boat call
+    // Boat off by the server's config (this one too), 2 Boat boxes kept: ok, then a warn; no boat call
+    m.write({ ...base(m, { mode: 'on', hosts: [h1] }), boat: { enabled: false } })
     h = { boat: 'off', boatWhy: 'boat.enabled is false', boatSetting: 'off', boatCause: 'config', boatKeptRows: 2, ssh: 'on', sshHosts: 1 }
     let r = await m.cli(['doctor', '--json'])
     assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [
@@ -327,6 +328,7 @@ test('doctor check 4 from the server\'s hello (#72): its Boat state, Boat boxes 
     assert.match(boatOf(r)[1].fix!, /^boat stop <id> for each/)
     assert.deepEqual(m.boatCalls(), [])
     // boat.enabled true, and the CLI failed at the server's start: a fail
+    m.write(base(m, { mode: 'on', hosts: [h1] }))
     h = { boat: 'off', boatWhy: 'the boat CLI (boat) failed: boom', boatSetting: 'on', boatCause: 'failed', boatKeptRows: 0, ssh: 'on', sshHosts: 1 }
     r = await m.cli(['doctor', '--json'])
     assert.equal(r.code, 1)
@@ -339,12 +341,35 @@ test('doctor check 4 from the server\'s hello (#72): its Boat state, Boat boxes 
     h = { boat: 'on', boatWhy: null, boatSetting: 'auto', boatCause: null, boatKeptRows: 0, ssh: 'on', sshHosts: 1 }
     r = await m.cli(['doctor', '--json'])
     assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is on: signed in; 7 start(s) left today']])
-    // an older server (v0.11: no boat* fields): Boat off is a warn, never the #72 fail
-    h = { boat: 'off', ssh: 'needs-boat' }
+    // an older server (v0.11: no boat* fields), Boat off, no ssh host listed: a warn
+    h = { boat: 'off', ssh: 'off' }
     r = await m.cli(['doctor', '--json'])
     assert.equal(r.code, 0, r.out)
     assert.deepEqual(boatOf(r).map((c) => c.status), ['warn'])
     assert.match(boatOf(r)[0].detail, /^Boat is off: the server runs with Boat off/)
+    // the same with ssh hosts listed (hello ssh: needs-boat): it uses none of them: a fail, fixed by a restart
+    h = { boat: 'off', ssh: 'needs-boat' }
+    r = await m.cli(['doctor', '--json'])
+    assert.equal(r.code, 1, r.out)
+    assert.deepEqual(boatOf(r).map((c) => c.status), ['warn', 'fail'])
+    assert.match(boatOf(r)[1].detail, /^ssh hosts are listed, but this server is an older release that uses no ssh host while Boat is off: no shard goes to them/)
+    assert.equal(boatOf(r)[1].fix, 'restart the server on this release: test-broker server restart')
+    // the server runs Boat, the config now turns it off: ok, a restart note, no boat call
+    const calls = m.boatCalls().length
+    m.write({ ...base(m, { mode: 'on', hosts: [h1] }), boat: { enabled: false } })
+    h = { boat: 'on', boatWhy: null, boatSetting: 'auto', boatCause: null, boatKeptRows: 0, ssh: 'on', sshHosts: 1 }
+    r = await m.cli(['doctor', '--json'])
+    assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is on; boat.enabled is false in the machine config: Boat is off from the next restart (test-broker server restart)']])
+    assert.equal(m.boatCalls().length, calls, 'no boat call for a Boat the config turned off')
+    // the server runs with Boat off by its config, the config now says true (or auto): a restart note, no boat call
+    m.write({ ...base(m, { mode: 'on', hosts: [h1] }), boat: { enabled: true } })
+    h = { boat: 'off', boatWhy: 'boat.enabled is false', boatSetting: 'off', boatCause: 'config', boatKeptRows: 0, ssh: 'on', sshHosts: 1 }
+    r = await m.cli(['doctor', '--json'])
+    assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is off (boat.enabled is false); runs go to ssh hosts, then here; the machine config now has boat.enabled true: Boat is on from the next restart (test-broker server restart)']])
+    m.write(base(m, { mode: 'on', hosts: [h1] }))
+    r = await m.cli(['doctor', '--json'])
+    assert.match(boatOf(r)[0].detail, /; the machine config now has boat\.enabled "auto": Boat may be on from the next restart/)
+    assert.equal(m.boatCalls().length, calls)
   } finally {
     await srv.close()
   }

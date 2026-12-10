@@ -170,9 +170,9 @@ export async function cmdServerStatus(ctx: Ctx): Promise<number> {
       : `${bold('boat:')} ${h.boat ?? 'unknown'}; ${bold('ssh hosts:')} ${h.ssh === 'needs-boat' ? 'listed, but off: they need the Boat side in this release (#72)' : (h.ssh ?? 'unknown')}`,
   ]
   // statusText's own server line is the one above; it has the FAIL and warning lines when the status names the
-  // providers, else they come from the hello (no provider: the status has no boat object)
+  // providers, else they come from the hello. No remote: line: the boat: line above says the why
   if (off && !(s && providersOf(s))) L.push(...boatOffLines(off, ctx.color.out))
-  if (s) L.push(...statusText(s, now, ctx.color.out).replace(/\n$/, '').split('\n').slice(1))
+  if (s) L.push(...statusText(s, now, ctx.color.out, { remoteLine: false }).replace(/\n$/, '').split('\n').slice(1))
   ctx.out(`${L.join('\n')}\n`)
   return 0
 }

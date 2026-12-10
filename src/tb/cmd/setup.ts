@@ -188,7 +188,13 @@ export async function boatCli(bin: string, timeoutSec = 20): Promise<BoatCli> {
 
 /** the remote side as doctor sees it: the providers (spec 2026-12-remote-providers §2.6), and the boat CLI from this
  *  shell when it was asked (null: not asked) */
-export type RemoteSide = RemoteProviders & { cli: BoatCli | null; note?: string }
+export type RemoteSide = RemoteProviders & {
+  cli: BoatCli | null
+  /** the machine config turns Boat on or off at the next restart (the server runs as it started) */
+  note?: string
+  /** an older server (v0.11) with ssh hosts listed and Boat off (hello `ssh: needs-boat`): it uses no host */
+  needsBoat?: boolean
+}
 
 /** Boat off by config: the why the server gives */
 const configOffWhy = (cfg: MachineConfig) => (cfg.boat.enabled === false ? 'boat.enabled is false' : 'boat.maxBoxes is 0')
@@ -208,9 +214,12 @@ export async function remoteSide(cfg: MachineConfig, srv: ServerState, cli: () =
     // an older server says no why: Boat off by its config, or no boat CLI (or it failed) at its start
     const boat: BoatState = helloBoat(h) ?? { on, setting, why: on ? null : setting === 'off' ? configOffWhy(cfg) : 'the server runs with Boat off (no boat CLI, or it failed when the server started: test-broker server logs)', cause: on ? null : setting === 'off' ? 'config' : 'failed', keptRows: 0 }
     const ssh = { on: h.ssh === 'on', mode: cfg.ssh.mode, hosts: h.sshHosts ?? (h.ssh === 'on' ? hostsListed : 0) }
+    const more = h.ssh === 'needs-boat' ? { needsBoat: true } : {}
     // Boat off in the config while the server runs it: a restart turns it off; no boat call for a Boat turned off
-    if (on && setting === 'off') return { boat, ssh, cli: null, note: `${configOffWhy(cfg)} in the machine config: Boat is off from the next restart` }
-    return { boat, ssh, cli: on ? await cli() : null }
+    if (on && setting === 'off') return { boat, ssh, cli: null, ...more, note: `${configOffWhy(cfg)} in the machine config: Boat is off from the next restart (test-broker server restart)` }
+    // Boat off by the server's config, on (or auto) in the config now: a restart applies it; no boat call
+    if (!on && boat.setting === 'off' && setting !== 'off') return { boat, ssh, cli: null, ...more, note: `the machine config now has boat.enabled ${JSON.stringify(cfg.boat.enabled)}: Boat ${setting === 'on' ? 'is on' : 'may be on'} from the next restart (test-broker server restart)` }
+    return { boat, ssh, cli: on ? await cli() : null, ...more }
   }
   const ssh = { on: hostsListed > 0, mode: cfg.ssh.mode, hosts: hostsListed }
   if (setting === 'off') return { boat: { on: false, setting, why: configOffWhy(cfg), cause: 'config', keptRows: 0 }, ssh, cli: null }
@@ -231,11 +240,14 @@ export function boatChecks(cfg: MachineConfig, r: RemoteSide): Check[] {
   else if (b.on) {
     if (r.cli?.kind === 'signed-out') C.push({ check: 'boat', status: 'warn', detail: 'Boat is on, but the boat CLI is signed out: runs go here (or to ssh hosts)', fix: 'boat login' })
     else if (r.cli && r.cli.kind !== 'ok') C.push({ check: 'boat', status: 'warn', detail: `the server runs its Boat side, but from this shell: ${r.cli.detail}`, fix: 'check the boat CLI: boat limits --json' })
-    else C.push({ check: 'boat', status: 'ok', detail: `Boat is on${r.cli ? `: ${r.cli.detail}` : ''}${r.note ? `; ${r.note}` : ''}`, fix: null })
+    else C.push({ check: 'boat', status: 'ok', detail: `Boat is on${r.cli ? `: ${r.cli.detail}` : ''}`, fix: null })
   } else if (b.cause === 'failed') C.push({ check: 'boat', status: 'warn', detail: `Boat is off: ${why}`, fix: 'check the CLI (boat limits --json), or set boat.enabled: false' })
   else if (b.cause === 'missing' && !r.ssh.on) C.push({ check: 'boat', status: 'warn', detail: 'no remote provider: every run is here', fix: 'test-broker box add ssh …, or set boat.enabled: false' })
   else if (!r.ssh.on) C.push({ check: 'boat', status: 'ok', detail: `Boat is off (${why}): local only`, fix: null })
   else C.push({ check: 'boat', status: 'ok', detail: `Boat is off (${why}); runs go to ssh hosts, then here`, fix: null })
+  if (r.note) C[0].detail += `; ${r.note}`
+  if (r.needsBoat)
+    C.push({ check: 'boat', status: 'fail', detail: 'ssh hosts are listed, but this server is an older release that uses no ssh host while Boat is off: no shard goes to them (check 5 checks the hosts only)', fix: 'restart the server on this release: test-broker server restart' })
   if (b.keptRows > 0)
     C.push({ check: 'boat', status: 'warn', detail: `${b.keptRows} Boat box(es) may still be up (they were up when Boat turned off): they run until their ttl`, fix: 'boat stop <id> for each (box list with Boat on shows them), or start once with Boat on' })
   if (!b.on && r.ssh.on && r.ssh.mode === 'trial')

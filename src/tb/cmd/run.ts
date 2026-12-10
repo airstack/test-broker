@@ -416,8 +416,8 @@ export async function cmdHint(ctx: Ctx): Promise<number> {
   return 0
 }
 
-/** the peek's Boat part with the fields a server with Boat off adds (#72): why Boat is off; sshMode, should a server
- *  send it */
+/** the peek's Boat part with the fields a server with Boat off adds (#72, spec §3.2): why Boat is off, and the
+ *  server's ssh.mode */
 type PeekBoatOff = BoatPeek & { boatOff?: string | null; sshMode?: string }
 
 /** why Boat is off, from a peek of a server with Boat off (#72); null: Boat on, or an older server */
@@ -426,7 +426,8 @@ export function peekBoatOff(p: PeekInfo | undefined): string | null {
   return typeof b?.boatOff === 'string' ? b.boatOff : null
 }
 
-/** ssh.mode trial: from the peek when the server says it, else this machine's config (the server's, as a rule) */
+/** ssh.mode trial: the peek's sshMode first. A server without it (a build before #72 was done): best effort, this
+ *  machine's config as this shell reads it, which may not be the file the server reads, or may have changed since */
 function sshTrial(p: PeekInfo | undefined): boolean {
   const m = (p?.boat as PeekBoatOff | null | undefined)?.sshMode
   if (m) return m === 'trial'
