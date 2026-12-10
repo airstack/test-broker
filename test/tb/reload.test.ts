@@ -536,7 +536,7 @@ test('a host replaced by another machine starts with no speed of the old one: st
   const now = Date.now()
   t.runs.steal.record('ssh-h1', { pct: 90, ticks: 10_000, t: now, src: 'probe' }, sc)
   for (const root of ['/a', '/b', '/c']) t.runs.timeouts.record('ssh-h1', root, now, sc)
-  const ins = t.runs as unknown as { scores: Map<string, unknown>; probeScores: Map<string, unknown>; sinceScoreFrom: (r: unknown[]) => { shards: { box: string }[] }[] }
+  const ins = t.runs as unknown as { scores: Map<string, unknown>; probeScores: Map<string, unknown> }
   ins.scores.set('ssh-h1', { score: 3, samples: 9, last: now })
   ins.probeScores.set('ssh-h1', { score: 3, probes: 3, last: now })
   assert.ok(t.runs.steal.latest('ssh-h1', now, sc))
@@ -547,7 +547,8 @@ test('a host replaced by another machine starts with no speed of the old one: st
   assert.equal(t.runs.timeouts.count('ssh-h1', now, sc).n, 0)
   assert.equal(ins.scores.has('ssh-h1'), false)
   assert.equal(ins.probeScores.has('ssh-h1'), false)
-  // runs.db: a shard on ssh-h1 from before the swap is dropped; other boxes' shards are kept
-  const old = [{ startedAt: now - 60_000, shards: [{ box: 'ssh-h1' }, { box: 'tbx-h1-shared-default-aaaaaa' }] }, { startedAt: Date.now() + 1, shards: [{ box: 'ssh-h1' }] }]
-  assert.deepEqual(ins.sinceScoreFrom(old).map((r) => r.shards.map((s) => s.box)), [['tbx-h1-shared-default-aaaaaa'], ['ssh-h1']])
+  // runs.db samples from before scoreFrom do not count: boxScores and probeScores take it (fromOf; boxspeed.test.ts and
+  // probe.test.ts pin that), so the scores rebuilt after the swap start empty
+  t.runs.refreshSpeed()
+  assert.equal(ins.scores.has('ssh-h1'), false)
 })
