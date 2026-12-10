@@ -144,19 +144,30 @@ These work with the server down.
   2. `config`: the machine config parses. `config path` (a warn): the server reads another file.
   3. `server`: the server answers (a fail when it does not); a warn when it runs another version than this client,
      or an older one with no `hello`.
-  4. `boat`: the Boat side is on and the `boat` CLI is signed in. Boat off (`boat.maxBoxes` 0, no `boat` CLI, or the
-     server says it runs with Boat off) is a warn, and a **fail** when `ssh.mode` is not `off`: ssh hosts need the
-     Boat side in this release (#72). Signed out is a warn (`boat login`). With the server up, its `hello` says
-     whether its Boat side runs; with the server down, doctor asks the `boat` CLI (`boat limits --json`, 20 s) as the
-     server's start does.
+  4. `boat`: Boat and the ssh hosts. With the server up, its `hello` says whether Boat is on, and why not; with the
+     server down, doctor reads the machine config and, unless Boat is off by config, asks the `boat` CLI once
+     (`boat limits --json`, 20 s) as the server's start does. The first rule that matches:
+     - `boat.enabled` is `true`, and Boat is off: a **fail** (`boat.enabled is true, but Boat is off: <why>`). Fix:
+       install the CLI or `boat login`, then `test-broker server restart`; or set `boat.enabled` to `"auto"` or
+       `false`.
+     - Boat on, the CLI signed in: ok. Signed out, or the CLI fails from this shell while the server runs Boat: a
+       warn.
+     - Boat off, and the `boat` CLI is there but fails (`auto`): a warn (`Boat is off: <why>`).
+     - Boat off by config (`boat.enabled: false`, or `boat.maxBoxes` 0), no ssh hosts: ok (`local only`).
+     - Boat off by config, or no `boat` CLI, with ssh hosts on: ok (`runs go to ssh hosts, then here`).
+     - No `boat` CLI (`auto`) and no ssh hosts: a warn (`no remote provider: every run is here`).
+
+     Then, each as its own warn: Boat boxes that may still be up (they were up when Boat turned off; they run until
+     their ttl: `boat stop` them, or start once with Boat on); Boat off with `ssh.mode` `trial` (only that share of
+     the runs uses the hosts).
   5. `ssh <name>`, for each host while `ssh.mode` is not `off`: `true` over ssh within 20 s, with the options
      test-brokerd uses (`BatchMode=yes`, `StrictHostKeyChecking=yes`, …); then within 30 s `node -v`, `git
      --version`, `nproc`, the free GB in the home and a writable `~/cib`. No connection or no writable `~/cib`: a
      fail. Node older than 24 (or none), no git, `nproc` below the host's `cpus`, free disk below `ssh.minFreeGb`: a
      warn.
   6. `repo`, in a git worktree: its `.test-broker.json` parses, and its remote script is there and executable.
-- `box add ssh <name>`:
-  1. Refused (exit 1) when the Boat side is off, as in doctor check 4 (#72).
+- `box add ssh <name>` (with Boat on or off):
+  1. (Before #72: a refusal when Boat was off. It went: ssh hosts run with Boat off.)
   2. The values follow the config's rules (`--cpus` 2-256, a whole number; `--mem-gb` 1-4096; a name of lowercase
      letters, digits and `-`; …). A bad value: exit 2.
   3. A name or a `host` already listed: exit 1. `ssh.mode` `off` (or unset) with no other host: set to `on`, and
@@ -199,8 +210,11 @@ test-broker server logs [-f] [-n N]     # the last N lines (default 50) of test-
 - `stop` and `restart` cancel every remote run and drop every lease here. With any of them active they print `<n>
   run(s) will be cancelled` and ask; when stdin is not a terminal (a script, an agent) they need `--yes`, else exit 1.
 - `server status` warns when the server runs another version than the client (`test-broker server restart` runs the
-  installed one). `ssh hosts: needs-boat` (JSON `"ssh": "needs-boat"`): ssh hosts are listed, but the Boat side is
-  off, and the hosts run inside it in this release (#72).
+  installed one). With Boat off it says `boat: off (<why>); ssh hosts: on (<n>)` (with Boat on: `boat: on; ssh hosts:
+  on`, as before), and the `FAIL` and `warning` lines of `status`. `--json` has the `hello` fields: `boat` (`on` |
+  `off`), `boatWhy`, `boatSetting` (`auto` | `on` | `off`), `boatCause` (`config` | `missing` | `failed`, null with
+  Boat on), `boatKeptRows`, `ssh` (`on` | `off`), `sshHosts`. An older server (v0.11) may say `ssh: needs-boat`: ssh
+  hosts listed with Boat off, which it could not use.
 - `server logs` reads the file in the state dir: it works with the server down.
 
 ### Reload
@@ -211,8 +225,10 @@ none.
 
 1. A config that does not parse (or a value out of range) changes nothing: exit 1 with the error.
 2. Keys that need a restart are listed (`restartNeeded`, a warning) and left as they are; the rest still applies:
-   `boat.hostId`, `boatBin`, `boat.packing`, `boat.maxBoxes` between 0 and more (the Boat side on or off),
-   `ssh.sshBin`, `ssh.scpBin`, and any `ssh` key when the Boat side did not start (#72).
+   Boat on or off (`boat.enabled`, `boat.maxBoxes` between 0 and more), `boat.hostId`, `boatBin`, `boat.packing`,
+   `ssh.sshBin`, `ssh.scpBin`. ssh host changes apply with Boat on or off. With Boat off, the Boat-only `boat.*` keys
+   are kept with no effect until a start with Boat on; when Boat was to be on (`auto`) but its CLI failed at the
+   start, `restartNeeded` names `boat (off since the start: <why>)` for them (a reload does not try the CLI again).
 3. Every other key applies at once, everywhere together: the server swaps the config while no placement is half way.
    A run that started keeps the values it started with (its start deadline, waits, limits, infra codes); an ask
    reads the config once at its start.
@@ -407,9 +423,10 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   `boat.hintTtlMin`, 60), and a test run from the worktree refreshes it. Optional information: kept in memory (lost on
   restart), a worktree with no `.test-broker.json` Boat config is ignored, and the command exits 0, also with the
   daemon down or outside a worktree (2 only for bad arguments).
-- Machine settings: `~/.config/test-broker/config.json` (`budgetFactor`, `boat.maxBoxes`, …; defaults in
-  `src/tb/machine-config.ts`). `boat.sizes` (default all four) lists the box sizes this machine may use: a suite
-  with a shard of another size runs locally, and idle or stopped boxes of that size are deleted within a minute.
+- Machine settings: `~/.config/test-broker/config.json` (`budgetFactor`, `boat.enabled` (Boat on or off: "Without
+  Boat" under ssh hosts), `boat.maxBoxes`, …; defaults in `src/tb/machine-config.ts`). `boat.sizes` (default all four)
+  lists the box sizes this machine may use: a suite with a shard of another size runs locally, and idle or stopped
+  boxes of that size are deleted within a minute.
 - Units: a shard may give `units` (1-4) instead of `size`. 1 unit = 2 CPUs + 4 GB; a small box holds 1, default 2,
   large 4. Without `units`, the size gives them; with only `units`, the box is the smallest size on this machine that
   holds them. `boat.packing` (machine config, default **off**): shards share boxes by units. A shard takes free units
@@ -654,8 +671,11 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   box faults only; ask again)`, and `test-broker run` asks again, as for any run that did not start. runs.db records
   it as ended `infra`; like a not-started run, it does not count as a heavy run.
 - Repo gate: only repos whose owner is in `boat.owners` (default `[]`: none) **and** that GitHub says are private
-  (`gh api repos/<repo>` with the dev user's login; cached 30 min, a "no" or a failed check 5 min) go to Boat. Any
-  other repo runs locally, and the ask says why.
+  (`gh api repos/<repo>` with the dev user's login; cached 30 min, a "no" or a failed check 5 min) go to Boat. The
+  gate is Boat's only (#72): it never applies to ssh hosts. A run whose shards all fit on the hosts runs there with no
+  gate check (no `gh` call). The gate is checked when a shard needs Boat: at the ask, or at a retry that moves a
+  shard to Boat. A run of a repo that fails the gate never moves to Boat, also on a retry; when its shards do not all
+  fit on the hosts, it runs locally, and the ask says why.
 - Code reaches a Boat box by bundle, never from GitHub: the run bundle (the snapshot; the whole history when there is
   no base). A clean commit that is not on origin also comes as a bundle, so a bundle does not mean uncommitted
   changes: `CIB_DIRTY` (1 = a snapshot of uncommitted changes, 0 = a clean commit) tells the remote script, and
@@ -801,8 +821,76 @@ and `ssh.scpBin` need a restart).
   host in `boxes` (`kind`, `host`, units and RAM used), and `kind`/`host` on each run's shards on a host. `test-broker
   ask` shows a shard that fits on a host now as `now on ssh host ssh-<name>` (mode `on` only: a trial run is picked
   at the ask).
-- **Not ssh.** ssh hosts are part of the Boat side: with Boat off on this machine (`boat.maxBoxes` 0, or no `boat`
-  CLI), no host is used either.
+
+### Without Boat (#72)
+
+ssh hosts work with Boat off: a machine may have Boat only, ssh hosts only, both, or neither. While Boat is off, no
+`boat` call happens, and no `gh` call for the repo gate.
+
+**Boat on or off** (`boat.enabled` in the machine config; Boat on or off needs a restart):
+
+| Setting | Meaning |
+|---|---|
+| unset, or `"auto"` (the default) | on when the `boat` CLI answers at the server's start (signed out too), else off |
+| `true` | on. A CLI that fails at the start still starts the server, with Boat off (ssh hosts and runs here go on); `status`, `server status`, `doctor` and the web view show a FAIL |
+| `false` | off: no `boat` call at all, from the server or from `doctor` |
+| `boat.maxBoxes: 0` | off, the same as `false` |
+
+- `boat.enabled: true` with `boat.maxBoxes: 0` is a config error.
+- No `boat` CLI and no setting: Boat off (`no boat CLI on the PATH (boatBin: boat)`), ssh hosts on if listed. No
+  error.
+- **Another program named `boat`.** With `auto`, a program named `boat` on the PATH that is not the Boat CLI gets one
+  call, `boat limits --json`, at each server start (and from `doctor` while the server is down). Set
+  `boat.enabled: false` to avoid it.
+- **A Boat machine** should set `boat.enabled: true`. Then a `boat` CLI that fails at a start shows as a FAIL in
+  `status`, `server status`, `doctor` and the web view, not as a quiet switch to Boat off.
+
+**Placement.**
+
+- `ssh.mode` `on`: every run puts its shards on the hosts first, as with Boat. `trial`: only the picked share of the
+  runs does; the others run here (there is no Boat to take them). `doctor` warns on `trial` with Boat off.
+- A run is all on ssh hosts, or not remote at all. Shards that do not fit: the run takes no host and goes on to the
+  local check. The why names the cause: `ssh: no host holds <shard> (<units> unit(s), <MB> MB); Boat is off on this
+  machine`, or `ssh: no room now for <k> of <n> shard(s) (<host> busy|down|paused|…); Boat is off on this machine`.
+- A repo or suite with `remote.ssh: false`: `Boat is off on this machine, and this suite does not use ssh hosts`.
+- A shard placed again (a host fault, a hang, a host that did not take it) goes to another host, never Boat; with
+  none free it ends (`no other ssh host free now (Boat is off on this machine)`).
+- Steering: the `budget` check reads Boat data only, so it is off while Boat is off. `sameTree`, `sameCode` and
+  `perWorktree` work as with Boat.
+
+**Commands.** New text appears only with Boat off; with Boat on every line is as before.
+
+- `ask`: `ssh hosts: <n> shard(s)` instead of `boat: …`, each shard `now on ssh host ssh-<name>` (every shard fits)
+  or `no box now (it would run here)`; no `pool:` or `budget:` line. With `ssh.mode` `trial`: `ssh.mode trial: a
+  share of the runs use the hosts (picked at the run)`. `--json`: the peek's `boat` has `boatOff: <why>`.
+- `run`: the frozen lines do not change (they say `Boat run <id>` also for a run on ssh hosts). Two warn lines
+  differ when the server says `boatOff: true` in its answer: `running on ssh hosts: <id> (<n> shard(s)); Ctrl-C
+  cancels it` and `the remote run did not start in time; asking again to run here`.
+- `status`: one line `remote: ssh hosts only (Boat off: <why>)`; no `Boat paused` line. `boat.enabled: true` with
+  Boat off: `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)` (red on a terminal). Boat
+  boxes that were up when Boat turned off: `warning: <n> Boat box(es) may still be up (they were up when Boat turned
+  off)`. `--json`: `boat` is an object (null only with no provider at all), with `providers` (`boat`: `on`,
+  `setting`, `why`, `cause`, `keptRows`; `ssh`: `on`, `mode`, `hosts`). Read `providers.boat.on`, not `boat: null`,
+  to know whether Boat is on.
+- `box list`: the hosts. Boat rows kept from a start with Boat on are not shown: `<n> Boat box row(s) not shown: Boat
+  is off` (`--json`: `hiddenBoatRows`; the old `boxes` leaves it out). They stay in `boxes.db`, with their pauses,
+  drains and speed marks, for the next start with Boat on. `box show`, `pause`, `resume`, `reset` and `probe` on one
+  of them: `no box <q> in the pool (Boat is off on this machine; its Boat boxes are not managed)`, exit 1.
+- **Boat boxes still up.** A Boat box that was up when Boat turned off runs until its ttl (Boat bills it). The server
+  log, `status`, `server status`, `doctor` and the web view say how many. Stop them with `boat stop <id>`, or start
+  once with Boat on (`box list` then shows them). Their up-hours after Boat turned off are not in `usage`.
+- `server status`, `doctor`: see the CLI section. `usage`: the `boat` provider is listed with `configured: false`
+  when Boat is off by config, or with `auto` and no Boat data in the last 30 days; its text line goes when it has no
+  figures.
+- `server reload`: ssh host changes apply with Boat off, as with Boat on.
+
+**Shared `boat.*` keys.** Some keys under `boat` apply to ssh hosts too: `startDeadlineSec`, `silentSec`,
+`artifactsMaxMb`, `infraExitCodes`, `infraFailWindowSec`, `speed.*`, `packing` (a host's default `slots`) and `hostId`.
+The rest are Boat only: `maxBoxes`, `startsReserve`, `idleStopMin`, `shortIdleMin`, `hintTtlMin`, `maxWaitSec`,
+`stoppedDeleteHours`, `ttlSec`, `sizes`, `outageFails`, `outageWindowMin`, `outagePauseMin`, `owners`.
+
+**The `gh` calls that stay.** A suite with `remote.extraRepos` still fetches each extra repo on this machine with `gh
+auth git-credential`, with Boat on or off: a private extra repo needs the `gh` login here.
 
 ### Host setup
 
@@ -878,7 +966,7 @@ On the dev box:
    test-broker box add ssh godlike --host godlike-ny --cpus 8 --mem-gb 14 --dry-run   # see the change
    test-broker box add ssh godlike --host godlike-ny --cpus 8 --mem-gb 14
    ```
-   The Boat side must be on (#72). With `ssh.mode` off and no other host, it sets the mode to `on`; for a trial, set
+   Boat may be on or off. With `ssh.mode` off and no other host, it sets the mode to `on`; for a trial, set
    `ssh.mode` to `trial` by hand first (below).
 12. Check every host at any time: `test-broker doctor`.
 
