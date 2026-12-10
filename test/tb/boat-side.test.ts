@@ -2615,3 +2615,106 @@ test('steal: a box under high CPU steal gets no new shards until its sample clea
   assert.equal(t.runs.status().runs.find((x) => x.id === b.run)!.shards[0].box, hot.name)
   await runToEnd(t, b.run)
 })
+
+// ---- pause (CLI v1, #65): Boat boxes
+
+test('pause: a claim waiting for the box gives up at once and is placed again through the box rules (never a paused box)', async () => {
+  const { t, learn } = qsetup({ hold: 3 })
+  largeBox(t)
+  largeBox(t, 'stopped')
+  await t.runs.pool.reconcile()
+  learn(3)
+  const one = await t.ask()
+  assert.ok('run' in one, JSON.stringify(one))
+  const busy = t.runs.pool.boxes().find((b) => b.state === 'busy')!.name
+  const stopped = t.runs.pool.boxes().find((b) => b.state === 'stopped')!.name
+  const two = await t.ask()
+  assert.ok('run' in two, JSON.stringify(two))
+  assert.ok(t.logs.some((l) => l.includes(`${busy} (wait, about`)), t.logs.join('\n'))
+  // the stopped box first (a wait that gives up would resume it), then the box the shard waits for
+  assert.ok(!('error' in t.runs.pauseBox(stopped, null, 'keep it')))
+  const p = t.runs.pauseBox(busy, null, 'OS updates')
+  assert.ok(!('error' in p) && p.view.shown === 'paused', JSON.stringify(p))
+  assert.ok(t.logs.some((l) => l.includes(`on ${busy}: gave up (box ${busy} is paused)`)), t.logs.join('\n'))
+  const r2 = await runToEnd(t, two.run, 30_000)
+  assert.equal(r2.code, 0, r2.out + r2.receipt)
+  assert.equal((await runToEnd(t, one.run)).code, 0, 'the shard on the paused box finishes')
+  // run two got a new box: neither paused one
+  const created = t.runs.pool.boxes().map((b) => b.name).filter((n) => n !== busy && n !== stopped)
+  assert.equal(created.length, 1, t.logs.join('\n'))
+  assert.ok(t.logs.some((l) => new RegExp(`a on ${created[0]} slot 0 \\(created\\) after a \\d+s wait`).test(l)), t.logs.join('\n'))
+  // both paused boxes are still there, not deleted, and still paused
+  assert.deepEqual([t.runs.pool.d.db.box(busy)?.state, t.runs.pool.d.db.box(stopped)?.state], ['idle', 'stopped'])
+  assert.ok(t.runs.flags.pause(busy) && t.runs.flags.pause(stopped))
+  // a pause again with no reason (to set an end) keeps the reason; a new reason replaces it
+  const until = Date.now() + 3_600_000
+  assert.ok(!('error' in t.runs.pauseBox(busy, until, null)))
+  assert.deepEqual([t.runs.flags.pause(busy)?.reason, t.runs.flags.pause(busy)?.until], ['OS updates', until])
+  assert.ok(!('error' in t.runs.pauseBox(busy, null, 'disk swap')))
+  assert.equal(t.runs.flags.pause(busy)?.reason, 'disk swap')
+})
+
+test('pause: a paused Boat box counts toward maxBoxes and is never deleted (make room, stoppedDeleteHours, evict); not in the warm target', async () => {
+  const t = setup({ cfg: (c) => { c.boat.maxBoxes = 2 } })
+  t.boat.addBox(boxName('tb', 'other', 'default'), 'stopped')
+  t.boat.addBox(boxName('tb', 'other', 'default'), 'ready')
+  await t.runs.pool.reconcile()
+  const [a, b] = t.runs.pool.boxes().map((x) => x.name)
+  for (const n of [a, b]) assert.ok(!('error' in t.runs.pauseBox(n, null, 'kept')))
+  assert.equal(t.runs.pool.liveCount(), 2, 'paused boxes count')
+  // at maxBoxes with only paused boxes of another environment: no room, nothing deleted
+  const ask = await t.ask()
+  assert.ok('why' in ask, JSON.stringify(ask))
+  await t.runs.idle()
+  assert.deepEqual(t.runs.pool.boxes().map((x) => x.name).sort(), [a, b].sort())
+  assert.ok(t.logs.some((l) => /at maxBoxes \(2\) and every other box is busy/.test(l)), t.logs.join('\n'))
+  assert.equal(t.runs.pool.evict(a, 'test'), false)
+  // not in the warm target: no pool lists it past its target
+  t.runs.activity.run(t.work, 'me/app', 'other', Date.now())
+  assert.ok(t.runs.warmPlan().every((w) => !w.pastTarget.includes(b)))
+  // the sweep days later: the idle one stops as usual, neither is deleted for its time stopped
+  t.runs.pool.d.now = () => Date.now() + 30 * 86_400_000
+  await t.runs.pool.sweep()
+  await t.runs.pool.sweep()
+  t.runs.pool.d.now = Date.now
+  assert.deepEqual(t.runs.pool.boxes().map((x) => x.state), ['stopped', 'stopped'])
+  // resumed: the next ask makes room again
+  for (const n of [a, b]) t.runs.resumeBox(n)
+  const again = await t.ask()
+  assert.ok('run' in again, JSON.stringify(again))
+  await runToEnd(t, again.run)
+  assert.ok(!t.runs.pool.boxes().some((x) => x.name === a || x.name === b), 'room made from the resumed boxes')
+})
+
+test('box reset <box>: a quarantined Boat box comes back as stopped; another box\'s quarantine stays', async () => {
+  const t = setup()
+  poolBox(t, 'stopped')
+  poolBox(t, 'stopped')
+  await t.runs.pool.reconcile()
+  const [a, b] = t.runs.pool.boxes().map((x) => x.name)
+  for (const n of [a, b]) t.runs.pool.setState(n, 'quarantined', { reason: 'test', infraFails: 3, holdUntil: Date.now() + 60_000 })
+  assert.deepEqual(t.runs.resetBox(a), { box: a, cleared: ['quarantine', 'fail counts', 'hold'] })
+  assert.deepEqual([t.runs.pool.d.db.box(a)!.state, t.runs.pool.d.db.box(a)!.infraFails, t.runs.pool.d.db.box(a)!.holdUntil], ['stopped', 0, null])
+  assert.equal(t.runs.pool.d.db.box(b)!.state, 'quarantined')
+  assert.deepEqual(t.runs.resetBox(a), { box: a, cleared: [] })
+})
+
+test('pause and the old box drain: a drain still deletes a paused Boat box once free (the old behavior); undrain leaves the pause', async () => {
+  const t = setup()
+  poolBox(t)
+  poolBox(t)
+  await t.runs.pool.reconcile()
+  const [a, b] = t.runs.pool.boxes().map((x) => x.name)
+  t.runs.pauseBox(a, null, 'look')
+  assert.deepEqual(t.runs.drainBox(a, 'bad disk'), { box: a, state: 'idle', deleted: true })
+  // busy, paused and drained: kept until free; undrain (old) removes the drain only, so the pause keeps it then
+  t.runs.pool.setState(b, 'busy')
+  t.runs.pauseBox(b, null, 'look')
+  assert.deepEqual(t.runs.drainBox(b, 'x'), { box: b, state: 'busy', deleted: false })
+  assert.ok(!('error' in t.runs.undrainBox(b)))
+  t.runs.pool.setState(b, 'idle')
+  t.runs.dropDrained()
+  assert.equal(t.runs.pool.evict(b, 'make room'), false)
+  assert.deepEqual(t.runs.pool.boxes().map((x) => x.name), [b])
+  assert.equal(t.runs.boxesView().boxes[0].view.shown, 'paused')
+})

@@ -25,6 +25,12 @@ export interface Runs {
   undrainBox?(box: string): { box: string; was: unknown } | { error: string }
   /** a speed and health probe of an idle running box, now */
   probeBox?(box: string): Promise<object | { error: string }>
+  /** CLI v1 (#65): pause a box (no new shards; until: ms since the epoch, null: until resumed), resume it, reset one
+   *  box, one box in detail */
+  pauseBox?(box: string, until: number | null, reason: string | null): object | { error: string }
+  resumeBox?(box: string): object | { error: string }
+  resetBox?(box: string): object | { error: string }
+  boxDetail?(box: string): object | { error: string }
 }
 export type RunEvent = { t: 'log'; shard: string; data: string } | { t: 'state'; shard?: string; state: string; message?: string } | { t: 'done'; code: number; receipt: string; notStarted?: boolean }
 
@@ -40,6 +46,11 @@ export type Req =
   | { op: 'drain'; box: string; reason?: string }
   | { op: 'undrain'; box: string }
   | { op: 'probe'; box: string }
+  // new ops (CLI v1): an older server answers `unknown op <op>`
+  | { op: 'pause'; box: string; untilMs?: number | null; reason?: string }
+  | { op: 'resume'; box: string }
+  | { op: 'resetBox'; box: string }
+  | { op: 'box'; box: string }
 
 const MAX_LINE = 1 << 20
 
@@ -193,6 +204,22 @@ export class BrokerServer {
         if (typeof r.box !== 'string' || !r.box) return send({ t: 'error', error: 'probe needs a box' })
         const x = await this.runs.probeBox(r.box)
         return send('error' in x ? { t: 'error', error: x.error } : { t: 'probe', ...x })
+      }
+      case 'pause':
+      case 'resume':
+      case 'resetBox':
+      case 'box': {
+        const rs = this.runs
+        const one = r.op === 'resume' ? rs?.resumeBox : r.op === 'resetBox' ? rs?.resetBox : r.op === 'box' ? rs?.boxDetail : undefined
+        if (!rs || (r.op === 'pause' ? !rs.pauseBox : !one)) return send({ t: 'error', error: 'Boat is not set up on this machine' })
+        if (typeof r.box !== 'string' || !r.box) return send({ t: 'error', error: `${r.op} needs a box` })
+        let x: object | { error: string }
+        if (r.op === 'pause') {
+          const until = r.untilMs == null ? null : Number(r.untilMs)
+          if (until != null && !Number.isFinite(until)) return send({ t: 'error', error: 'pause: untilMs must be a time in ms' })
+          x = rs.pauseBox!(r.box, until, typeof r.reason === 'string' ? r.reason : null)
+        } else x = one!.call(rs, r.box)
+        return send('error' in x ? { t: 'error', error: x.error } : { t: r.op, ...x })
       }
       default:
         return send({ t: 'error', error: `unknown op ${(r as { op?: unknown }).op}` })

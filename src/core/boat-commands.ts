@@ -75,17 +75,36 @@ export function artifactsCommand(slot: number, repo: string, paths: string[]): s
  *  stays; rm stays on the checkout's filesystem (a mount under node_modules is not emptied). Prints `removed <n>`;
  *  exits 1 when one could not be removed. */
 export function slotInstallResetCommand(slot: number, repo: string): string {
+  return [`c="$HOME/cib/${slot}/${repoDir(repo)}"`, '[ -d "$c" ] || { echo "removed 0"; exit 0; }', ...NODE_MODULES_RESET].join('\n')
+}
+
+/** the node_modules reset of the checkout "$c": prints `removed <n>`; fails when one could not be removed */
+const NODE_MODULES_RESET = [
+  'find "$c" -name node_modules -type d -prune -print0 | {',
+  '  n=0; bad=0',
+  '  while IFS= read -r -d \'\' d; do',
+  '    git -C "$c" ls-files --error-unmatch -- "${d#"$c"/}" >/dev/null 2>&1 && continue',
+  '    if rm -rf --one-file-system -- "$d" && [ ! -e "$d" ]; then n=$((n + 1)); else bad=$((bad + 1)); fi',
+  '  done',
+  '  echo "removed $n"',
+  '  [ "$bad" -eq 0 ]',
+  '}',
+]
+
+/** The install reset of every slot of a host (an ssh host's recheck after an `install` drain, test-broker #65): each
+ *  slot's checkout of `repo`, or of every repo (null). Prints `removed <n>` in all; exits 1 when one could not be
+ *  removed. */
+export function allSlotsInstallResetCommand(repo: string | null): string {
   return [
-    `c="$HOME/cib/${slot}/${repoDir(repo)}"`,
-    '[ -d "$c" ] || { echo "removed 0"; exit 0; }',
-    'find "$c" -name node_modules -type d -prune -print0 | {',
-    '  n=0; bad=0',
-    '  while IFS= read -r -d \'\' d; do',
-    '    git -C "$c" ls-files --error-unmatch -- "${d#"$c"/}" >/dev/null 2>&1 && continue',
-    '    if rm -rf --one-file-system -- "$d" && [ ! -e "$d" ]; then n=$((n + 1)); else bad=$((bad + 1)); fi',
-    '  done',
-    '  echo "removed $n"',
-    '  [ "$bad" -eq 0 ]',
-    '}',
+    'total=0; fail=0',
+    `for c in "$HOME"/cib/[0-9]*/${repo ? q(repoDir(repo)) : '*__*'}; do`,
+    '  [ -d "$c" ] || continue',
+    '  r=$(',
+    ...NODE_MODULES_RESET.map((l) => `    ${l}`),
+    '  ) || fail=1',
+    '  total=$((total + ${r#removed }))',
+    'done',
+    'echo "removed $total"',
+    '[ "$fail" -eq 0 ]',
   ].join('\n')
 }

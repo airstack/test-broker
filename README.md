@@ -129,7 +129,10 @@ Runs
 
 Boxes
   box list                    every box: state, speed, and why it is out
-  box reset --all             clear a quarantine and its fail counts
+  box show <box>              one box in detail, with its recent events
+  box pause <box>             take it out of rotation (--for 2h, --reason)
+  box resume <box>            put it back in rotation
+  box reset <box> | --all     clear a quarantine and its fail counts
   box probe <box>             run a speed and health check now
 
 Options: --json  --no-color  -h, --help  -V, --version
@@ -137,7 +140,8 @@ Options: --json  --no-color  -h, --help  -V, --version
 
 `test-broker help <command>` (or `<command> --help`) prints its options, examples and exit codes. `test-broker
 --version` prints the installed release. The old names `boxes`, `reset`, `box drain` and `box undrain` still work,
-with their old output, until a later release.
+with their old output, until a later release (`box drain` keeps its old behavior: a Boat box is deleted once free;
+`box pause` never deletes a box).
 
 ## Boat (optional)
 

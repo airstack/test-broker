@@ -1,8 +1,8 @@
-// The "Boxes" group: box list, box reset --all, box probe; and the old names (boxes, reset, box drain, box undrain)
-// as hidden aliases with their old output, exactly, after one note on stderr (spec §4.6).
-import { paint, type Ctx } from '../../core/clikit.ts'
+// The "Boxes" group: box list, box show, box pause, box resume, box reset, box probe; and the old names (boxes, reset,
+// box drain, box undrain) as hidden aliases with their old output, exactly, after one note on stderr (spec §4.6).
+import { paint, parseDuration, type Ctx } from '../../core/clikit.ts'
 import { boxView, type BoxView } from '../boxstate.ts'
-import { CliError, Conn, oldNotRunning, request, UsageError, warn } from './common.ts'
+import { ago, CliError, Conn, oldNotRunning, request, UsageError, warn } from './common.ts'
 
 /** the one stderr line an old name prints first */
 export function noteText(old: string, now: string, more = ''): string {
@@ -133,9 +133,10 @@ export async function cmdBox(argv: string[]): Promise<number> {
   return 0
 }
 
-/** what an out reason says in `box list`'s note */
-function outNote(o: BoxView['out'][number], b: BoxesView['boxes'][number]): string {
-  if (o.kind === 'drained' || o.kind === 'paused') return `paused by ${o.by}${o.why ? `: ${o.why}` : ''}`
+/** what an out reason says in `box list`'s note: `paused 1h 40m left: OS updates` */
+export function outNote(o: BoxView['out'][number], b: Pick<BoxesView['boxes'][number], 'down'>, now: number): string {
+  if (o.kind === 'paused') return `paused${o.until != null ? ` ${ago(o.until - now)} left` : ''}${o.why ? `: ${o.why}` : ''}`
+  if (o.kind === 'drained') return `paused by ${o.by}${o.why ? `: ${o.why}` : ''}`
   if (o.kind === 'down') return b.down ? `down for ${b.down.min} min (no answer over ssh; checked every minute)` : `down${o.why ? `: ${o.why}` : ''}`
   return `${o.kind}${o.why ? `: ${o.why}` : ''}`
 }
@@ -150,7 +151,7 @@ export function boxListText(v: BoxesView, now: number, color: boolean): string {
     const view = viewOf(b as WireBox, now)
     const note = [
       b.kind === 'ssh' ? `ssh host ${b.host} (${b.unitsUsed ?? 0}/${b.units ?? 0} units in use)` : '',
-      ...view.out.map((o) => outNote(o, b)),
+      ...view.out.map((o) => outNote(o, b, now)),
       b.slow ? `slow${b.slowMin != null ? ` for ${b.slowMin} min` : ''}` : '',
       b.infraFails ? `${b.infraFails} infra fail(s)` : '',
       b.recheck ? ('stopped' in b.recheck ? 'no more automatic rechecks (test-broker box reset --all)' : b.recheck.inMin ? `recheck in ${b.recheck.inMin} min` : 'recheck due') : '',
@@ -181,8 +182,9 @@ export async function cmdBoxList(ctx: Ctx): Promise<number> {
 
 /** `box reset --all`: every quarantined box back (today's reset). One box (`box reset <box>`) comes later. */
 export async function cmdBoxReset(ctx: Ctx): Promise<number> {
-  if (ctx.args.length) throw new UsageError(`reset of one box is not supported yet; use --all`)
-  if (!ctx.values.all) throw new UsageError('say which: --all (every quarantined box)')
+  if (ctx.args.length && ctx.values.all) throw new UsageError('give a box or --all, not both')
+  if (ctx.args.length) return cmdBoxResetOne(ctx, ctx.args[0])
+  if (!ctx.values.all) throw new UsageError('say which: <box>, or --all (every quarantined box)')
   const m = await request({ op: 'reset' })
   if (m.t === 'error') throw new CliError(m.error)
   if (m.t !== 'reset') throw new CliError('an unexpected reply from the server')
@@ -209,7 +211,7 @@ export async function cmdBoxProbe(ctx: Ctx): Promise<number> {
 
 /** `box drain` (old): note, then the old behavior exactly */
 export function cmdDrainAlias(ctx: Ctx): Promise<number> {
-  note('box drain', 'box pause', ' (a pause never deletes a box)')
+  note('box drain', 'box pause', ' (a pause by itself never deletes a box)')
   return cmdBox(['drain', ...ctx.argv])
 }
 
@@ -217,4 +219,104 @@ export function cmdDrainAlias(ctx: Ctx): Promise<number> {
 export function cmdUndrainAlias(ctx: Ctx): Promise<number> {
   note('box undrain', 'box resume')
   return cmdBox(['undrain', ...ctx.argv])
+}
+
+/** a time as `2026-12-10 14:30 UTC` */
+const utc = (t: number) => `${new Date(t).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+
+/** a new op's reply, or a CliError: the server's error (exit 1), or a reply of another kind */
+async function ask(op: { op: string; box: string; [k: string]: unknown }): Promise<Record<string, unknown>> {
+  const m = await request(op)
+  if (m.t === 'error') throw new CliError(m.error)
+  if (m.t !== op.op) throw new CliError('an unexpected reply from the server')
+  const { t: _t, ...x } = m as Record<string, unknown>
+  return x
+}
+
+/** `box pause <box> [--for D] [--reason R]` (§6.2) */
+export async function cmdBoxPause(ctx: Ctx): Promise<number> {
+  const f = ctx.values.for as string | undefined
+  let untilMs: number | null = null
+  if (f !== undefined) {
+    const min = parseDuration(f, 30 * 1440)
+    if (min == null) throw new UsageError(`--for takes a duration up to 30d: 90s, 30m, 2h, 1d, or minutes (got '${f}')`)
+    untilMs = Date.now() + Math.round(min * 60_000)
+  }
+  const reason = ctx.values.reason as string | undefined
+  const x = await ask({ op: 'pause', box: ctx.args[0], untilMs, ...(reason !== undefined ? { reason } : {}) })
+  if (ctx.json) return (ctx.out(`${JSON.stringify(x)}\n`), 0)
+  const until = x.until as number | null
+  ctx.out(`${x.box}: ${ctx.style('out', 'yellow', 'paused')} ${until != null ? `until ${utc(until)} (${ago(until - Date.now())})` : `until you resume it (test-broker box resume ${x.box})`}; shards on it finish, it takes no new ones\n`)
+  return 0
+}
+
+/** `box resume <box>` (§6.2): was null: not paused, a note, exit 0 */
+export async function cmdBoxResume(ctx: Ctx): Promise<number> {
+  const x = await ask({ op: 'resume', box: ctx.args[0] })
+  if (ctx.json) return (ctx.out(`${JSON.stringify(x)}\n`), 0)
+  const was = x.was as { at: number; reason: string | null; drain?: boolean } | null
+  if (!was) ctx.out(`${ctx.style('out', 'yellow', 'note:')} ${x.box} was not paused\n`)
+  else ctx.out(`${x.box}: resumed (paused for ${ago(Date.now() - was.at)}${was.drain ? ' by box drain' : ''}${was.reason ? `: ${was.reason}` : ''})\n`)
+  return 0
+}
+
+/** `box reset <box>` (§6.3): its quarantine, fail counts, hold; an ssh host's down mark and recheck counts */
+async function cmdBoxResetOne(ctx: Ctx, box: string): Promise<number> {
+  const x = await ask({ op: 'resetBox', box })
+  if (ctx.json) return (ctx.out(`${JSON.stringify(x)}\n`), 0)
+  const cleared = x.cleared as string[]
+  if (!cleared.length) ctx.out(`${ctx.style('out', 'yellow', 'note:')} nothing to reset on ${x.box}\n`)
+  else ctx.out(`${x.box}: cleared its ${cleared.join(', ')}\n`)
+  return 0
+}
+
+/** what `box show` gets (§6.5) */
+export type BoxDetail = {
+  box: string
+  view: BoxView
+  row: { env: string; size: string; state: string; since: number; lastRepo: string | null; lastUsed: number; kind: 'boat' | 'ssh'; boatId?: string | null; host?: string; slots?: number | null; units: number; unitsUsed: number; memMb: number; memUsedMb: number; holdUntil: number | null }
+  speed: { score: number | null; samples: number; slow: boolean; slowMin: number | null; scoreFrom: number | null }
+  probe: { score: number; disk: number; io: number; probes: number } | null
+  probedMin: number | null
+  probing: boolean
+  steal: { pct: number; src: string; min: number } | null
+  infraFails: number
+  reason: string | null
+  drain: { at: number; by: string; reason: string; repo?: string } | null
+  pause: { at: number; until: number | null; reason: string | null } | null
+  down: { min: number; why: string } | null
+  recheck: { at: number; inMin: number; stepMin: number } | { stopped: true } | null
+  events: ({ t: number; kind: 'state'; state: string; repo: string | null; reason: string | null } | { t: number; kind: 'probe'; ok: boolean; secs: number | null; faults: string[] })[]
+}
+
+/** `box show`'s text */
+export function boxShowText(d: BoxDetail, now: number, color: boolean): string {
+  const r = d.row
+  const st = paint(color, stateColor(d.view.shown), d.view.shown)
+  const L = [`${paint(color, 'bold', d.box)}  ${st}${d.view.shown !== r.state ? ` (db: ${r.state})` : ''}, since ${ago(now - r.since)}`]
+  const kv = (k: string, v: string) => L.push(`  ${`${k}:`.padEnd(9)} ${v}`)
+  if (d.view.out.length) kv('out', d.view.out.map((o) => outNote(o, d, now)).join('; '))
+  kv('where', r.kind === 'ssh' ? `ssh host ${r.host}, ${r.slots ?? '-'} slot(s)` : `Boat box ${r.boatId ?? '(no Boat id yet)'}, environment ${r.env}, size ${r.size}`)
+  const gb = (mb: number) => Math.round((mb / 1024) * 10) / 10
+  kv('use', `${r.unitsUsed}/${r.units} units, ${gb(r.memUsedMb)}/${gb(r.memMb)} GB RAM${r.lastRepo ? `; last ran ${r.lastRepo} ${ago(now - r.lastUsed)} ago` : ''}`)
+  const s = d.speed
+  kv('speed', `${s.score != null ? `${s.score.toFixed(2)}x over ${s.samples} shard(s)` : `no score (${s.samples} shard(s))`}${s.slow ? `; slow${s.slowMin != null ? ` for ${s.slowMin} min` : ''}` : ''}${s.scoreFrom != null ? `; counted from ${utc(s.scoreFrom)}` : ''}`)
+  kv('probe', `${d.probe ? `${d.probe.score.toFixed(2)}x (disk ${d.probe.disk.toFixed(2)}x, IO pressure ${d.probe.io}%) over ${d.probe.probes} probe(s)` : 'no probe score'}${d.probedMin != null ? `; last ${d.probedMin} min ago` : ''}${d.probing ? '; probing now' : ''}`)
+  kv('steal', d.steal ? `${Math.round(d.steal.pct)}% (${d.steal.src}, ${d.steal.min} min ago)` : '-')
+  kv('fails', `${d.infraFails} infra fail(s) in a row${d.reason ? `; last: ${d.reason}` : ''}${r.holdUntil != null && r.holdUntil > now ? `; no resume for ${ago(r.holdUntil - now)}` : ''}`)
+  if (d.pause) kv('pause', `since ${utc(d.pause.at)}, ${d.pause.until != null ? `until ${utc(d.pause.until)} (${ago(d.pause.until - now)} left)` : 'until resumed'}${d.pause.reason ? `: ${d.pause.reason}` : ''}`)
+  if (d.drain) kv('drain', `${d.drain.by === 'operator' ? 'by you (box drain)' : `${d.drain.by} (automatic)`} since ${utc(d.drain.at)}: ${d.drain.reason}${d.drain.repo ? ` [${d.drain.repo}]` : ''}`)
+  if (d.down) kv('down', `for ${d.down.min} min: ${d.down.why}`)
+  if (d.recheck) kv('recheck', 'stopped' in d.recheck ? 'no more automatic rechecks (test-broker box reset <box>)' : `${d.recheck.inMin ? `in ${d.recheck.inMin} min` : 'due'} (the wait doubles after each one that fails)`)
+  L.push(paint(color, 'bold', `events (${d.events.length}, newest first):`))
+  if (!d.events.length) L.push('  none recorded')
+  for (const e of d.events) L.push(`  ${utc(e.t)}  ${e.kind === 'state' ? `${e.state}${e.repo ? ` (${e.repo})` : ''}${e.reason ? `: ${e.reason}` : ''}` : `probe ${e.ok ? 'ok' : `FAULT: ${e.faults.join('; ')}`}${e.secs != null ? ` in ${e.secs}s` : ''}`}`)
+  return `${L.join('\n')}\n`
+}
+
+/** `box show <box> [--json]` (§6.5) */
+export async function cmdBoxShow(ctx: Ctx): Promise<number> {
+  const x = await ask({ op: 'box', box: ctx.args[0] })
+  ctx.out(ctx.json ? `${JSON.stringify(x)}\n` : boxShowText(x as unknown as BoxDetail, Date.now(), ctx.color.out))
+  return 0
 }

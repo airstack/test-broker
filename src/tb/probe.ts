@@ -112,11 +112,12 @@ const median = (a: number[]) => {
  * remote storage), so the disk ratio is not in it. A disk ratio that stays high with IO pressure makes a box slow on
  * its own (speed.diskSlowAt, #53). A box with one probe gets a score too (probes says how many).
  */
-export function probeScores(rows: BoxProbeRow[], now: number, ageHours: number): Map<string, ProbeScore> {
+export function probeScores(rows: BoxProbeRow[], now: number, ageHours: number, fromOf: (box: string) => number | null = () => null): Map<string, ProbeScore> {
   const from = now - ageHours * 3_600_000
   const byBox = new Map<string, BoxProbeRow[]>()
   for (const r of rows) {
-    if (r.t < from || r.t > now || r.cpu1 == null || r.cpuN == null || r.write == null || r.read == null) continue
+    // fromOf: a box back from an automatic drain is scored only on its probes after it (scoreFrom)
+    if (r.t < from || r.t <= (fromOf(r.box) ?? -Infinity) || r.t > now || r.cpu1 == null || r.cpuN == null || r.write == null || r.read == null) continue
     let a = byBox.get(r.box)
     if (!a) byBox.set(r.box, (a = []))
     a.push(r)

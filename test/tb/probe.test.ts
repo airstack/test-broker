@@ -59,3 +59,15 @@ test('probe scores: an ssh host (size ssh:<size>, #42) is scored against the Boa
   // with only one other Boat box of the size, the host does not make up the second peer
   assert.equal(probeScores(rows.filter((r) => r.box !== 'c'), NOW, 24).get('a'), undefined)
 })
+
+test('probe scores: fromOf (scoreFrom, #65) counts only a box\'s probes after it; its peers keep theirs', () => {
+  const rows = ['a', 'b', 'c'].flatMap((b) => [1, 2, 3].map((i) => row(b, NOW - i * 600_000, 2)))
+  rows.push(...[2, 3].map((i) => row('ssh-h', NOW - i * 600_000, 8, 1, { size: 'ssh:large' })), row('ssh-h', NOW - 600_000, 2, 1, { size: 'ssh:large' }))
+  assert.equal(probeScores(rows, NOW, 24).get('ssh-h')!.score, 4)
+  const from = (b: string) => (b === 'ssh-h' ? NOW - 2 * 600_000 : null)
+  const s = probeScores(rows, NOW, 24, from)
+  assert.deepEqual([s.get('ssh-h')!.score, s.get('ssh-h')!.probes], [1, 1])
+  assert.equal(s.get('a')!.score, 1)
+  // nothing after it: no score
+  assert.equal(probeScores(rows, NOW, 24, (b) => (b === 'ssh-h' ? NOW : null)).get('ssh-h'), undefined)
+})

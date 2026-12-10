@@ -79,16 +79,41 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
 
 ```
 test-broker box list [--json]           # every box: the state you see, speed, and why it is out
+test-broker box show <box> [--json]     # one box in detail, with its last 20 events
+test-broker box pause <box> [--for 2h] [--reason "<why>"] [--json]   # no new shards until resumed (or --for ends)
+test-broker box resume <box> [--json]   # back in rotation
+test-broker box reset <box> [--json]    # one box: its quarantine, fail counts, hold (ssh: down mark, recheck counts)
 test-broker box reset --all [--json]    # every quarantined box back, fail counts cleared
-test-broker box probe <box> [--json]    # a speed and health check of an idle box now
+test-broker box probe <box> [--json]    # a speed and health check of an idle box now (also a paused one)
 ```
 
-`box list` shows a state per box: `idle`, `busy`, `starting`, `stopped`, `paused` (an operator drain), `quarantined`,
-`down` (an ssh host that does not answer), `retired` (an automatic drain: retire, hang, install). `--json` adds a
-`view` to each box: `{ shown, db, out: [{ kind, by, why, until }] }`, every reason it is out.
+`<box>` is a box's name, its Boat id, or the end of its name after a dash (`devops2` finds `ssh-devops2`). A name
+that matches more than one box lists them (exit 1).
+
+`box list` shows a state per box: `idle`, `busy`, `starting`, `stopped`, `paused` (by you: `box pause`, or the old
+`box drain`), `quarantined`, `down` (an ssh host that does not answer), `retired` (an automatic drain: retire, hang,
+install). The note says until when: `paused 1h 40m left: OS updates`, `recheck in 4 min`. `--json` adds a `view` to
+each box: `{ shown, db, out: [{ kind, by, why, until }] }`, every reason it is out (`until`: ms since the epoch, the
+end of a pause or an ssh host's next recheck; null: until undone).
+
+**Pause.** `box pause` takes a box out of rotation: it takes no new shards, the sweep does not probe it, and a
+quarantined or retired ssh host is not rechecked. Shards on it finish. A shard waiting for it is placed elsewhere at
+once. `box probe` still works on a paused idle box: check a host after OS updates, then `box resume`. A pause never
+deletes a box: a paused Boat box keeps its place under `boat.maxBoxes` (the pool's cost stays bounded), is not deleted
+to make room or after `stoppedDeleteHours`, is not in the warm target, and stops when idle as usual (a drain, the
+old `box drain` or an automatic one, still deletes it once free). `--for` ends it on its own (log: `box <name>:
+pause ended (paused for <n> min: <reason>)`); pausing a paused box sets its end and reason again. `box resume` of a
+box that is not paused says so and exits 0. Pauses are in `state/box-flags.json` and survive a restart. `box resume` also ends a drain made with the old `box drain`; it never removes an automatic drain.
+
+**Reset.** `box reset <box>` clears one box's quarantine (a Boat box comes back as stopped, an ssh host as idle), its
+fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start
+again). Nothing to clear: a note, exit 0. It does not end a pause or remove an automatic drain. `box reset --all` is
+today's reset of every quarantined box.
 
 The old names work until a later release, with their old output, after one note on stderr: `boxes` (now `box
-list`), `reset` (now `box reset --all`), `box drain` and `box undrain`.
+list`), `reset` (now `box reset --all`), `box drain` (now `box pause`; it keeps its old behavior: a Boat box is
+deleted once free, an ssh host is kept) and `box undrain` (now `box resume`; it removes any drain, also an automatic
+one).
 
 A command that needs the server exits 69 when it does not answer, and 70 when the server is older than the client
 (new commands; the old ones exit 2, as before).
@@ -292,7 +317,8 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   with `boat.avoidSlow: true` never takes a slow box (a box start instead). With `boat.speed.mode` `retire`
   (default; `avoid`: only last; `off`) a box slow for `retireAfterMin` (120) is drained if it ran a scored shard
   after it turned slow and is still slow; at most `maxRetirePerDay` (2) a day, so a fleet-wide slowdown cannot empty
-  the pool. A slow box that gets no work is not drained on old shards: they age out of the 24 h window, it has no
+  the pool (an ssh host's retire does not count: it is kept and rechecked, see ssh hosts). A slow box that gets no
+  work is not drained on old shards: they age out of the 24 h window, it has no
   score, and it is used and measured again. Scores are refreshed every 5 min.
 - **Probes:** test-brokerd checks idle running boxes itself (never a stopped one: that would cost a start). A box is
   probed once it has been idle `boat.speed.probeIdleSec` (60), after each start and then at most every
@@ -379,7 +405,8 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   a mount) while the shard still holds the slot, and the shard runs again on another box; the output says
   `incomplete install in slot <n> of box <box> (<module> not found …)`. The box is **not charged**. A second one in a
   row in the same slot for the same repo (removing `node_modules` did not help; a clean result in the slot resets the
-  count) **drains** the box (`drained (install: …)`): it gets no new shards and is deleted once free. The same fault
+  count) **drains** the box (`drained (install: …)`): it gets no new shards and is deleted once free (an ssh host is
+  kept and rechecked). The same fault
   on the second box too ends with `it may be the tests, not the boxes`. Known cost: a tool in `node_modules` that
   loads what a branch's config names (a vitest `environment`, a babel or eslint plugin) with the package not
   installed looks the same; it runs once more on another box (after a fresh install in the slot), then says
@@ -397,12 +424,15 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   killed shard again. Seen 2026-12-04: a box at 25% steal hung the same shard for 600 s in two runs in a row, and the
   operator drained it by hand. Known cost: a run with a hang takes longer (the silence, then the whole shard again),
   and the rerun still ends at the suite's `maxSec`, counted from the run's start.
-- **Drains:** `test-broker box drain <box> [--reason "<why>"]` (name, Boat id, or the last 6 characters): no new
-  shards; the box is deleted once free (at once when it is free), and the pool makes a new one when it needs one.
-  `test-broker box undrain <box>` undoes it while the box is still there. Drains (the operator's, retire's, an install's and a hang's) are in
-  `state/box-flags.json`. `test-broker box list` lists every box with its score, shards scored, slow time and drain,
-  slowest first; `status` shows each box's `speed`, `slow`, `drained`. No verb pins a suite to a box: boxes come and
-  go, and speed ranking already prefers the fast ones.
+- **Pauses and drains:** to keep a box out, pause it: `test-broker box pause <box> [--for 2h] [--reason "<why>"]`
+  (see CLI, Pause); `test-broker box resume <box>` puts it back. A pause never deletes a box. The automatic drains
+  (retire's, an install's and a hang's) take a Boat box out for good: no new shards, deleted once free (at once when
+  it is free), and the pool makes a new one when it needs one; an ssh host is kept and rechecked (ssh hosts,
+  Recheck). The old `test-broker box drain <box>` keeps its old behavior (a Boat box is deleted once free) and `box
+  undrain` removes any drain. Pauses and drains are in `state/box-flags.json`. `test-broker box list` lists every box
+  with its score, shards scored, slow time and why it is out, slowest first; `test-broker box show <box>` gives one box
+  in detail; `status` shows each box's `speed`, `slow`, `drained` and `view`. No verb pins a suite to a box: boxes come
+  and go, and speed ranking already prefers the fast ones.
 - **Stale tree check** (issue 10): when the remote script ends with the slot's checkout (`~/cib/<slot>/<owner__name>`,
   the path both example scripts use) at the commit under test, the wrapper hashes every tracked file (0.3-2 s
   for 7,500 files) and compares it with that commit. A file that differs and that the run did not write (older than
@@ -548,8 +578,8 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `mode` | `off` (default): no host is used. `trial`: only a share of the runs puts its shards on the hosts first; the rest run on Boat as before. `on`: every run puts its shards on the hosts first, then on Boat. |
 | `trialShare` | `trial`: the share of runs (0-1, default 0.2) that use the hosts, spread evenly (0.2: every 5th run). |
 | `minFreeGb` | a shard does not start on a host with less free disk in the home (default 10). It goes to another host or Boat. |
-| `recheckFirstMin`, `recheckMaxMin` | a host quarantined for its infra failures is rechecked `recheckFirstMin` (default 2) minutes after its quarantine, then after twice as long each time, up to `recheckMaxMin` (default 30), then every `recheckMaxMin`. `recheckFirstMin` 0: no recheck (only `test-broker box reset --all`). |
-| `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and quarantined again is not rechecked any more: `test-broker box reset --all` only. 0: no limit. |
+| `recheckFirstMin`, `recheckMaxMin` | a host quarantined for its infra failures, or with an automatic drain (retire, hang, install), is rechecked `recheckFirstMin` (default 2) minutes after its quarantine or drain, then after twice as long each time, up to `recheckMaxMin` (default 30), then every `recheckMaxMin`. `recheckFirstMin` 0: no recheck (only `test-broker box reset <host>` for a quarantine, `box undrain` for a drain). |
+| `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and out again is not rechecked any more: `test-broker box reset <host>` (or `--all`) only. 0: no limit. |
 | `sshBin`, `scpBin` | the `ssh` and `scp` commands (default `ssh`, `scp`). |
 | `hosts[].name` | 1-31 lowercase letters, digits or `-`. The host's box is `ssh-<name>`. |
 | `hosts[].host` | an ssh alias (`~/.ssh/config`) or a host name, such as a Tailscale name. |
@@ -609,18 +639,29 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
   incomplete installs work as on a Boat box. Charges follow the same rules (`infraFailLimit` 3 in a row,
   `boat.infraFailWindowSec`). A test command that exits 255 itself looks like a lost connection: it runs once more
   elsewhere, then the receipt says `it may be the tests, not the boxes`.
-- **Quarantine** takes a host out of use. It is never stopped or deleted. `test-broker box reset --all` brings it back (as
-  idle). A host is quarantined only for its infra failures; an operator takes a host out with a **drain**.
-- **Recheck.** A quarantined host that is not drained comes back on its own: `ssh.recheckFirstMin` (2) minutes after
-  its quarantine the sweep probes it (CPU, disk, free space, `git`, the ssh call itself) and kills what is left in its
-  slots. Both pass: the host is idle again, its fail counts cleared (log: `back from quarantine: a recheck passed <n>
-  min after it (was: …)`). Else it stays quarantined, nothing is charged, and the next recheck waits twice as long, up
-  to `recheckMaxMin` (30), then every 30 min: 2, 4, 8, 16, 30, 30, … A host back `recheckMaxReturns` (3) times in
-  24 h and quarantined again is rechecked no more (log: `no more automatic rechecks`) until `test-broker box reset --all`, which
-  also starts its count again. `test-broker box list` shows `recheck in <n> min`. The count of returns is kept in
-  memory: a restart of test-brokerd starts it again.
-- **Drains.** `test-broker box drain ssh-<name>` (or `<name>`): no new shards; the host is kept (never deleted) until
-  `test-broker box undrain`. A retire for speed drains it the same way.
+- **Quarantine** takes a host out of use. It is never stopped or deleted. `test-broker box reset ssh-<name>` (or
+  `box reset --all`) brings it back (as idle). A host is quarantined only for its infra failures; an operator takes a
+  host out with a **pause** (`test-broker box pause <name> --for 2h --reason "OS updates"`).
+- **Recheck.** A quarantined host comes back on its own, and so does a host with an **automatic drain** (retire,
+  hang, install: a host is never deleted, so without a recheck the drain would keep it out for good).
+  `ssh.recheckFirstMin` (2) minutes after the quarantine or the drain the sweep probes it (CPU, disk, free space,
+  `git`, the ssh call itself) and kills what is left in its slots. After a retire the probe must also not be slow
+  (its probe score below `speed.clearAt`, its disk ratio below `diskClearAt`, steal below `stealClearPct`; a probe with
+  no Boat peers to score it against counts as not slow); after an install drain the sweep also removes the
+  `node_modules` of the drain's repo in every slot (a drain from before v0.11 names no repo: every repo's). All pass:
+  the host is idle again, its fail counts cleared, the drain removed (log: `back from quarantine: a recheck passed <n>
+  min after it (was: …)`, `back from retire: a recheck passed <n> min after it (was: …)`). After a drain its slow mark
+  is cleared and its speed score counts only shards and probes from its return on (`scoreFrom` in
+  `box-flags.json`), so old samples do not retire it again at once. Else it stays out, nothing is charged, and the
+  next recheck waits twice as long, up to `recheckMaxMin` (30), then every 30 min: 2, 4, 8, 16, 30, 30, … A host back
+  `recheckMaxReturns` (3) times in 24 h and out again is rechecked no more (log: `no more automatic rechecks`) until
+  `test-broker box reset <host>` (or `--all`), which also starts its count again. `test-broker box list` shows
+  `recheck in <n> min`. The count of returns is kept in memory: a restart of test-brokerd starts it again. A pause or
+  a drain made with the old `box drain` is never rechecked.
+- **Retire.** A retire for speed drains a host as it does a Boat box, but it does not count in
+  `speed.maxRetirePerDay` (that limit protects the Boat pool), and the recheck above brings the host back.
+- **Old drains.** `test-broker box drain ssh-<name>` (or `<name>`): no new shards; the host is kept (never deleted)
+  until `test-broker box undrain` or `box resume`.
 - **Probes and speed.** An idle host is probed over ssh like an idle Boat box (after `probeIdleSec`, then every
   `probeEveryMin`). Its probe score is against the Boat boxes with as many CPUs (8 CPUs: `large`; runs.db stores the
   probe's size as `ssh:large`). Its run score compares its shard times with the same shards on Boat boxes. Peers are

@@ -74,6 +74,12 @@ export class StealTracker {
     return h
   }
 
+  /** forget a box's samples (an ssh host back from an automatic drain is measured again) */
+  forget(box: string) {
+    this.last.delete(box)
+    this.slow.delete(box)
+  }
+
   /** forget boxes that are gone */
   keep(alive: Set<string>) {
     for (const b of this.last.keys()) if (!alive.has(b)) this.last.delete(b)

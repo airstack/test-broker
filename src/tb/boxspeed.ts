@@ -78,7 +78,7 @@ const median = (a: number[]) => {
  * shards in the window has no score (it is treated as normal). A shard is scored only when its key has runs on at
  * least 2 other boxes (3 runs or more) within nearHours of it.
  */
-export function boxScores(runs: UsageRun[], now: number, c: SpeedConfig): Map<string, BoxScore> {
+export function boxScores(runs: UsageRun[], now: number, c: SpeedConfig, fromOf: (box: string) => number | null = () => null): Map<string, BoxScore> {
   const from = now - c.ageHours * 3_600_000
   const near = c.nearHours * 3_600_000
   /** ssh: a shard on an ssh host (#42): scored against Boat boxes, never a peer of one */
@@ -98,7 +98,8 @@ export function boxScores(runs: UsageRun[], now: number, c: SpeedConfig): Map<st
   for (const a of byKey.values()) {
     if (new Set(a.map((x) => x.box)).size < 3) continue
     for (const s of a) {
-      if (s.t < from) continue
+      // a box back from an automatic drain (scoreFrom) is scored only on its shards after it
+      if (s.t < from || s.t <= (fromOf(s.box) ?? -Infinity)) continue
       // the peers are Boat boxes only: a Boat box against Boat boxes, an ssh host against Boat boxes
       const others = a.filter((x) => !x.ssh && x.box !== s.box && Math.abs(x.t - s.t) <= near)
       if (others.length < 3 || new Set(others.map((x) => x.box)).size < 2) continue
@@ -137,16 +138,25 @@ export class TimeoutFails {
     const k = this.count(box, now, c)
     return k.n >= c.timeoutFails && k.roots >= 2
   }
+  /** forget a box's failures (an ssh host back from an automatic drain starts again) */
+  forget(box: string) {
+    this.m.delete(box)
+  }
   /** forget boxes that are gone */
   keep(alive: Set<string>) {
     for (const b of this.m.keys()) if (!alive.has(b)) this.m.delete(b)
   }
 }
 
-export type Drain = { at: number; reason: string; by: 'operator' | 'retire' | 'install' | 'hang' }
-type FlagsDoc = { boxes: Record<string, { drain?: Drain; slowSince?: number }>; retired: number[] }
+/** repo: an `install` drain's repo (the recheck of an ssh host resets that repo's installs; none: every repo) */
+export type Drain = { at: number; reason: string; by: 'operator' | 'retire' | 'install' | 'hang'; repo?: string }
+/** an operator's pause (`box pause`): no new shards, probes or rechecks until `until` (null: until `box resume`) */
+export type Pause = { at: number; until: number | null; reason: string | null }
+/** scoreFrom: the speed score counts only shards and probes from this time (an ssh host back from an automatic drain) */
+type FlagsEntry = { drain?: Drain; slowSince?: number; pause?: Pause; scoreFrom?: number }
+type FlagsDoc = { boxes: Record<string, FlagsEntry>; retired: number[] }
 
-/** test-broker's own marks on boxes (boxes.db is shared with ci-brokerd): drains and when each box turned slow */
+/** test-broker's own marks on boxes (boxes.db is shared with ci-brokerd): drains, pauses and when each box turned slow */
 export class BoxFlags {
   private doc: FlagsDoc = { boxes: {}, retired: [] }
   private file: string | null
@@ -174,9 +184,34 @@ export class BoxFlags {
   drain(box: string): Drain | null {
     return this.doc.boxes[box]?.drain ?? null
   }
-  setDrain(box: string, d: Drain) {
+  /** count: false: a retire that does not count in speed.maxRetirePerDay (an ssh host's: it is never deleted) */
+  setDrain(box: string, d: Drain, o: { count?: boolean } = {}) {
     this.doc.boxes[box] = { ...this.doc.boxes[box], drain: d }
-    if (d.by === 'retire') this.doc.retired.push(d.at)
+    if (d.by === 'retire' && o.count !== false) this.doc.retired.push(d.at)
+    this.save()
+  }
+  pause(box: string): Pause | null {
+    return this.doc.boxes[box]?.pause ?? null
+  }
+  /** pause a box, or update a pause (its until and reason) */
+  setPause(box: string, p: Pause) {
+    this.doc.boxes[box] = { ...this.doc.boxes[box], pause: p }
+    this.save()
+  }
+  /** end a pause; the pause it was, or null */
+  unpause(box: string): Pause | null {
+    const e = this.doc.boxes[box]
+    const p = e?.pause ?? null
+    if (!p) return null
+    delete e.pause
+    this.save()
+    return p
+  }
+  scoreFrom(box: string): number | null {
+    return this.doc.boxes[box]?.scoreFrom ?? null
+  }
+  setScoreFrom(box: string, t: number) {
+    this.doc.boxes[box] = { ...this.doc.boxes[box], scoreFrom: t }
     this.save()
   }
   undrain(box: string): boolean {
@@ -209,7 +244,7 @@ export class BoxFlags {
   prune(alive: Set<string>, now: number) {
     let changed = false
     for (const b of Object.keys(this.doc.boxes))
-      if (!alive.has(b) || (!this.doc.boxes[b].drain && this.doc.boxes[b].slowSince == null)) {
+      if (!alive.has(b) || (!this.doc.boxes[b].drain && this.doc.boxes[b].slowSince == null && !this.doc.boxes[b].pause && this.doc.boxes[b].scoreFrom == null)) {
         delete this.doc.boxes[b]
         changed = true
       }

@@ -631,3 +631,267 @@ test('passEnv: GITHUB_TOKEN and GH_TOKEN may not be passed', () => {
   for (const n of ['GITHUB_TOKEN', 'GH_TOKEN'])
     assert.throws(() => parseRepoConfig({ boat: { remoteScript: 'r.sh', passEnv: [n] }, suites: { a: { local: { cpus: 1 } } } }, '/x'), new RegExp(`${n} may not be passed`))
 })
+
+// ---- pause, resume, reset one box, box show, and the automatic drains coming back (CLI v1, #65)
+
+test('pause: a paused host takes no shard and no probe on the sweep, but is probed on request; --for ends it on the sweep', async () => {
+  const clk = { t: Date.now() }
+  const usage = new RunsDb(':memory:')
+  const t = await setup({ usage, now: () => clk.t })
+  const p = t.runs.pauseBox('h1', clk.t + 2 * 60 * MIN, 'OS updates')
+  assert.ok(!('error' in p), JSON.stringify(p))
+  assert.deepEqual([p.box, p.until, p.view.shown, p.view.out], ['ssh-h1', clk.t + 2 * 60 * MIN, 'paused', [{ kind: 'paused', by: 'you', why: 'OS updates', until: clk.t + 2 * 60 * MIN }]])
+  assert.match(t.logs.join('\n'), /box ssh-h1: paused by the operator \(until .*: OS updates\); no new shards/)
+  let r = await t.run()
+  assert.match(r.out, /on=boat/)
+  // the sweep does not probe it, and peeks do not show it
+  clk.t += 10 * MIN
+  assert.ok(!t.runs.probeDue().includes('ssh-h1'))
+  const pk = await t.runs.peek({ repo: 'me/app', cfg: t.cfg, suite: t.cfg.suites.all, args: [] })
+  assert.ok('why' in pk || pk.shards.every((s) => s.how !== 'ssh'), JSON.stringify(pk))
+  // box probe works on it (a check after the updates, before resume)
+  const pr = await t.runs.probeBox('h1')
+  assert.ok(!('error' in pr) && !pr.aborted && pr.faults.length === 0, JSON.stringify(pr))
+  assert.equal(t.runs.pool.d.db.box('ssh-h1')!.state, 'idle')
+  // pausing again updates the end and the reason, and keeps since when
+  const again = t.runs.pauseBox('ssh-h1', null, 'longer')
+  assert.ok(!('error' in again) && again.until === null)
+  assert.deepEqual(t.runs.flags.pause('ssh-h1'), { at: clk.t - 10 * MIN, until: null, reason: 'longer' })
+  assert.deepEqual(t.runs.endPauses(), [], 'no end: until resumed')
+  t.runs.pauseBox('ssh-h1', clk.t + 30 * MIN, null)
+  clk.t += 29 * MIN
+  assert.deepEqual(t.runs.endPauses(), [])
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.endPauses(), ['ssh-h1'])
+  assert.match(t.logs.join('\n'), /box ssh-h1: pause ended \(paused for 41 min: longer\)/)
+  assert.equal(t.runs.flags.pause('ssh-h1'), null)
+  r = await t.run()
+  assert.match(r.out, /on=h1/)
+  // a pause in the past is refused; an unknown box is an error
+  assert.match(JSON.stringify(t.runs.pauseBox('h1', clk.t - 1, null)), /in the past/)
+  assert.match(JSON.stringify(t.runs.pauseBox('nope', null, null)), /no box nope/)
+})
+
+test('pause: survives a restart (box-flags.json); resume ends it, and says when there was none', async () => {
+  const t = await setup()
+  t.runs.pauseBox('h1', null, 'disk swap')
+  const again = new BoatRuns({ cfg: t.mc, stateDir: join(t.root, 'state'), boat: t.boat, log: () => {}, isPrivate: async () => true })
+  await again.startSsh()
+  assert.equal(again.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.view.shown, 'paused')
+  // the sweep's prune keeps a pause while the box exists
+  again.refreshSpeed()
+  assert.ok(again.flags.pause('ssh-h1'))
+  const r = again.resumeBox('h1')
+  assert.ok(!('error' in r) && r.was?.reason === 'disk swap', JSON.stringify(r))
+  assert.deepEqual(again.resumeBox('h1'), { box: 'ssh-h1', was: null })
+  // resume also ends an operator drain (the old box drain shows as paused), never an automatic one
+  again.drainBox('h1', 'old way')
+  const d = again.resumeBox('h1')
+  assert.ok(!('error' in d) && d.was?.drain === true && d.was.reason === 'old way', JSON.stringify(d))
+  again.flags.setDrain('ssh-h1', { at: 1, by: 'hang', reason: 'hung' })
+  assert.deepEqual(again.resumeBox('h1'), { box: 'ssh-h1', was: null })
+  assert.equal(again.flags.drain('ssh-h1')?.by, 'hang')
+})
+
+test('pause: a paused quarantined host is not rechecked; once resumed it is', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  quarantine(t)
+  t.runs.pauseBox('h1', null, 'look at it')
+  const v = t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!
+  assert.deepEqual([v.view.shown, v.view.out.map((x) => x.kind), v.recheck], ['paused', ['paused', 'quarantined'], null])
+  clk.t += 60 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), [])
+  assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
+  t.runs.resumeBox('h1')
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+})
+
+test('box reset <box>: its quarantine and fail counts; an ssh host\'s down mark and recheck counts; nothing: empty; not a pause or a drain', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  assert.deepEqual(t.runs.resetBox('h1'), { box: 'ssh-h1', cleared: [] })
+  t.runs.pool.charge('ssh-h1', 'one')
+  assert.deepEqual(t.runs.resetBox('h1'), { box: 'ssh-h1', cleared: ['fail counts'] })
+  assert.equal(row(t, 'ssh-h1')!.infraFails, 0)
+  quarantine(t)
+  t.runs.sshMarkDown('ssh-h1', 'no route')
+  t.runs.pauseBox('h1', null, 'mine')
+  t.runs.flags.setDrain('ssh-h1', { at: clk.t, by: 'hang', reason: 'hung' })
+  assert.deepEqual(t.runs.resetBox('ssh-h1'), { box: 'ssh-h1', cleared: ['quarantine', 'fail counts', 'down mark'] })
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  assert.ok(t.runs.flags.pause('ssh-h1'), 'the pause stays')
+  assert.equal(t.runs.flags.drain('ssh-h1')?.by, 'hang', 'the automatic drain stays')
+  assert.match(t.logs.join('\n'), /box ssh-h1: reset by the operator \(quarantine, fail counts, down mark cleared\)/)
+  t.runs.resumeBox('h1')
+  t.runs.undrainBox('h1')
+  // rechecks stopped after 3 returns: reset <box> starts them again
+  for (let i = 0; i < 3; i++) {
+    quarantine(t)
+    clk.t += 2 * MIN
+    assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+    await t.runs.idle()
+    clk.t += MIN
+  }
+  quarantine(t)
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), [])
+  assert.deepEqual(t.runs.resetBox('h1'), { box: 'ssh-h1', cleared: ['quarantine', 'fail counts', 'recheck counts'] })
+  quarantine(t)
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  assert.match(JSON.stringify(t.runs.resetBox('zz')), /no box zz/)
+})
+
+test('box show: the view, the row, speed, fails, the pause, the recheck plan and the last 20 events newest first', async () => {
+  const clk = { t: Date.now() }
+  const usage = new RunsDb(':memory:')
+  const t = await setup({ usage, now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  await t.runs.probeBox('h1')
+  clk.t += MIN
+  quarantine(t)
+  const d = t.runs.boxDetail('h1') as Record<string, any>
+  assert.equal(d.box, 'ssh-h1')
+  assert.deepEqual(d.view.out, [{ kind: 'quarantined', by: 'broker', why: '3 infra failures in a row; last: test fault', until: clk.t + 2 * MIN }])
+  assert.deepEqual([d.row.kind, d.row.host, d.row.units, d.row.unitsUsed, d.row.memMb], ['ssh', 'h1', 2, 0, 8192])
+  assert.deepEqual([d.infraFails, d.reason], [3, '3 infra failures in a row; last: test fault'])
+  assert.deepEqual(d.recheck, { at: clk.t + 2 * MIN, inMin: 2, stepMin: 2 })
+  const kinds = d.events.map((e: { kind: string; state?: string }) => (e.kind === 'state' ? e.state : e.kind))
+  assert.equal(kinds[0], 'quarantined')
+  assert.ok(d.events.some((e: { kind: string; ok?: boolean }) => e.kind === 'probe' && e.ok), JSON.stringify(d.events))
+  for (let i = 0; i < 30; i++) usage.boxEvent({ t: clk.t + i, box: 'ssh-h1', size: 'ssh', state: i % 2 ? 'idle' : 'busy', repo: 'me/app' })
+  const e = (t.runs.boxDetail('ssh-h1') as { events: { t: number }[] }).events
+  assert.equal(e.length, 20)
+  assert.equal(e[0].t, clk.t + 29)
+  assert.match(JSON.stringify(t.runs.boxDetail('nope')), /no box nope/)
+})
+
+/** ssh-h1 drained by `by` now, as the broker does it */
+const autoDrain = (t: Awaited<ReturnType<typeof setup>>, at: number, by: 'retire' | 'hang' | 'install', repo?: string) =>
+  t.runs.flags.setDrain('ssh-h1', { at, by, reason: `test ${by}`, ...(repo ? { repo } : {}) }, { count: by !== 'retire' })
+
+test('an automatic drain of an ssh host is rechecked like a quarantine: a hang drain comes back after a probe and the slot cleanup', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t })
+  autoDrain(t, clk.t, 'hang')
+  const v = t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!
+  assert.deepEqual([v.view.shown, v.view.out[0].until, v.recheck], ['retired', clk.t + 2 * MIN, { inMin: 2 }])
+  let r = await t.run()
+  assert.match(r.out, /on=boat/)
+  // the drain is never deleted (an ssh host), the recheck takes it back
+  t.runs.dropDrained()
+  assert.ok(row(t, 'ssh-h1'))
+  t.ssh.down('h1')
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.match(t.logs.join('\n'), /box ssh-h1: still drained \(hang\): the recheck failed \(the probe exec failed \(exit 255\)\); next one in 4 min/)
+  assert.equal(t.runs.flags.drain('ssh-h1')?.by, 'hang')
+  t.ssh.down('h1', false)
+  clk.t += 4 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(t.runs.flags.drain('ssh-h1'), null)
+  assert.equal(t.runs.flags.scoreFrom('ssh-h1'), clk.t)
+  assert.match(t.logs.join('\n'), /box ssh-h1: back from hang: a recheck passed 6 min after it \(was: test hang\)/)
+  r = await t.run()
+  assert.match(r.out, /on=h1/)
+  // a pause or an operator drain is never rechecked
+  t.runs.drainBox('h1', 'mine')
+  clk.t += 60 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), [])
+})
+
+test('an install drain\'s recheck resets the drain\'s repo in every slot (another repo stays); with no repo, every repo', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t })
+  const home = join(t.ssh.root, 'hosts', 'h1')
+  const nm = (slot: number, repo: string) => join(home, 'cib', String(slot), repo, 'node_modules', 'x')
+  for (const p of [nm(0, 'me__app'), nm(1, 'me__app'), nm(0, 'org__other')]) mkdirSync(p, { recursive: true })
+  autoDrain(t, clk.t, 'install', 'me/app')
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(t.runs.flags.drain('ssh-h1'), null, t.logs.join('\n'))
+  assert.deepEqual([existsSync(nm(0, 'me__app')), existsSync(nm(1, 'me__app')), existsSync(nm(0, 'org__other'))], [false, false, true])
+  assert.match(t.logs.join('\n'), /box ssh-h1: recheck: install reset of me\/app in each slot: removed 2/)
+  assert.match(t.logs.join('\n'), /box ssh-h1: back from install: a recheck passed 2 min after it/)
+  // a drain from before the repo was kept: every repo
+  autoDrain(t, clk.t, 'install')
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(existsSync(nm(0, 'org__other')), false)
+  assert.match(t.logs.join('\n'), /install reset of every repo in each slot: removed 1/)
+})
+
+test('an install fault drain keeps its repo', async () => {
+  const t = await setup()
+  // the drain the second incomplete install makes (boat-side installFault) carries the repo
+  const src = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'tb', 'boat-side.ts'), 'utf8')
+  assert.match(src, /this\.flags\.setDrain\(s\.box, \{ at: this\.d\.now\(\), by: 'install', reason, repo \}\)/)
+  t.runs.flags.setDrain('ssh-h1', { at: 1, by: 'install', reason: 'x', repo: 'me/app' })
+  const again = new BoatRuns({ cfg: t.mc, stateDir: join(t.root, 'state'), boat: t.boat, log: () => {}, isPrivate: async () => true })
+  assert.equal(again.flags.drain('ssh-h1')?.repo, 'me/app')
+})
+
+test('retire of an ssh host: not counted in maxRetirePerDay; its recheck needs a probe that is not slow (steal here); back, its slow mark cleared', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.speed.maxRetirePerDay = 0; c.boat.speed.stealMinTicks = 1e12 } })
+  const steal = (pct: number) => t.runs.steal.record('ssh-h1', { pct, ticks: 1e13, t: clk.t, src: 'probe' }, t.mc.boat.speed)
+  steal(40)
+  t.runs.refreshSpeed()
+  assert.equal(t.runs.isSlow('ssh-h1'), true)
+  clk.t += 121 * MIN
+  steal(40)
+  t.runs.refreshSpeed()
+  assert.equal(t.runs.flags.drain('ssh-h1')?.by, 'retire', t.logs.join('\n'))
+  assert.equal(t.runs.boxesView().retiredToday, 0, 'an ssh host\'s retire does not count')
+  assert.match(t.logs.join('\n'), /box ssh-h1: drained \(slow .*\); an ssh host: kept, and rechecked from 2 min on/)
+  // the recheck at 2 min: the steal sample (2 min old) is still high
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(t.runs.flags.drain('ssh-h1')?.by, 'retire')
+  assert.match(t.logs.join('\n'), /box ssh-h1: still drained \(retire\): the recheck failed \(CPU steal 40% \(probe, 2 min ago; needs below 8%\)\); next one in 4 min/)
+  // once the sample is older than stealAgeMin (60), a recheck passes
+  let n = 0
+  while (t.runs.flags.drain('ssh-h1') && n++ < 200) {
+    clk.t += MIN
+    if (t.runs.sshRecheckDue().length) await t.runs.idle()
+  }
+  assert.equal(t.runs.flags.drain('ssh-h1'), null)
+  assert.match(t.logs.join('\n'), /box ssh-h1: back from retire: a recheck passed \d+ min after it \(was: slow /)
+  assert.equal(t.runs.flags.slowSince('ssh-h1'), null)
+  assert.equal(t.runs.isSlow('ssh-h1'), false)
+  assert.equal(t.runs.flags.scoreFrom('ssh-h1'), clk.t)
+  const r = await t.run()
+  assert.match(r.out, /on=h1/)
+})
+
+test('retire recheck: a probe score at or above clearAt against its Boat peers keeps the drain; a fast one brings it back; scoreFrom drops old probes', async () => {
+  const clk = { t: Date.now() }
+  const usage = new RunsDb(':memory:')
+  // no steal sample from the real machine the fake host runs on
+  const t = await setup({ usage, now: () => clk.t, cfg: (c) => { c.boat.speed.stealMinTicks = 1e12 } })
+  // two Boat peers of the host's size (4 CPUs: default) that probe far faster than any real probe
+  const peer = (box: string, secs: number, at: number) => usage.boxProbe({ t: at, box, size: 'default', secs: 1, cpu1: secs, cpuN: secs, write: secs, read: secs, repoSecs: null, repoMb: null, freeGb: 50, memMb: 1000, ioSome: 0, load1: 0, ok: true, faults: [] })
+  for (const b of ['p1', 'p2']) for (let i = 0; i < 3; i++) peer(b, 0.00001, clk.t - 10 * MIN + i)
+  autoDrain(t, clk.t, 'retire')
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(t.runs.flags.drain('ssh-h1')?.by, 'retire')
+  assert.match(t.logs.join('\n'), /still drained \(retire\): the recheck failed \(probe score \d+(\.\d+)?x \(needs below 1\.25x\)\)/)
+  // the peers are slow now: the host's next probe is fast against them
+  for (const b of ['p1', 'p2']) for (let i = 0; i < 3; i++) peer(b, 1000, clk.t + i)
+  clk.t += 4 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(t.runs.flags.drain('ssh-h1'), null, t.logs.join('\n'))
+  // its probe score counts only probes from its return on: none yet
+  assert.equal(t.runs.flags.scoreFrom('ssh-h1'), clk.t)
+  assert.equal(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.probe, null)
+})

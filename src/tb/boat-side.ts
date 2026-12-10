@@ -10,7 +10,7 @@ import { CliBoat, isNotReady, type Boat } from '../core/boat.ts'
 import { BoxesDb } from '../core/boxes-db.ts'
 import { BoatPool, type BoxFilter, type Placed, type PoolCfg, type PoolResource } from '../core/boatpool.ts'
 import type { BoxRow } from '../core/boxes-db.ts'
-import { artifactsCommand, killCommand, remoteCommand, seedProbeCommand, slotInstallResetCommand, type SlotShare } from '../core/boat-commands.ts'
+import { allSlotsInstallResetCommand, artifactsCommand, killCommand, remoteCommand, seedProbeCommand, slotInstallResetCommand, type SlotShare } from '../core/boat-commands.ts'
 import { repoDir } from '../core/mirror.ts'
 import { summarize, type ShardResult } from '../core/summary.ts'
 import type { RunsDb, UsageShard } from './runs-db.ts'
@@ -24,7 +24,7 @@ import { SIZE_UNITS, UNIT_MEM_MB, boxUnits, loadRepoConfig, type BoatShard, type
 import { argsKey, EtaModel, type EtaKey } from './eta.ts'
 import { dayTarget, repoBoxHours } from './usage.ts'
 import type { RunEvent, Runs } from './server.ts'
-import { boxView, recheckUsable, usable, type BoxCtx } from './boxstate.ts'
+import { boxView, probeUsable, recheckUsable, usable, type BoxCtx, type BoxView } from './boxstate.ts'
 import { Activity, EARLY_STOP_REASON, RECENT_MS, p90, pastTarget, startsGuard, unitsPerAgent, warmUnits } from './warm.ts'
 import { LogSummer } from './logsum.ts'
 import { pruneSeeds, readRunLog, tidyRuns } from './housekeep.ts'
@@ -33,7 +33,7 @@ import { BoatAuth, isUnauthorized } from './boat-auth.ts'
 import { StealTracker, parseStealLine, timeoutLine as findTimeout } from './steal.ts'
 import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
-import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain } from './boxspeed.ts'
+import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain, type Pause } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 import { SSH_SIZE, SshHosts, isSshRow, sshHostName, sshKillAllCommand, sshSlotPrepCommand } from './ssh-hosts.ts'
 
@@ -351,6 +351,9 @@ export class BoatRuns implements BoatSide, Runs {
       // signed out: every Boat call fails, none is the box's fault (#14)
       noCharge: () => (this.auth.why() ? 'Boat signed out on this host' : null),
       fixed: isSshRow,
+      // a paused box keeps its place: never deleted to make room or for its time stopped (§6.2). A drained one is not
+      // kept: a drain (the old box drain, or an automatic one) still deletes a Boat box once free
+      keep: (name) => !!this.flags?.pause(name) && !this.flags.drain(name),
       onState: (b) => {
         // a box leaving idle (placed, stopped, quarantined, deleted) stops its probe at once
         if (b.state !== 'idle') this.probing.get(b.name)?.abort()
@@ -1201,7 +1204,7 @@ export class BoatRuns implements BoatSide, Runs {
       const victim = this.pool
         .boxes()
         // a held box is not free: Boat may still be starting it (BoatPool.evict); an ssh host is never deleted
-        .filter((b) => (b.state === 'idle' || (b.state === 'stopped' && !this.pool.resumeHeld(b.name))) && !this.pool.isFixed(b) && !(b.env === env && sizes.includes(b.size)))
+        .filter((b) => (b.state === 'idle' || (b.state === 'stopped' && !this.pool.resumeHeld(b.name))) && !this.pool.isFixed(b) && !this.pool.isKept(b) && !(b.env === env && sizes.includes(b.size)))
         .sort((x, y) => rank(x.state) - rank(y.state) || x.lastUsed - y.lastUsed)[0]
       if (!victim || !this.pool.evict(victim.name, `make room for ${env} ${sizes.join(', ')} box(es)`)) return false
     }
@@ -1740,7 +1743,7 @@ export class BoatRuns implements BoatSide, Runs {
     if (endedThere && (steal || n >= 2) && !this.flags.drain(from)) {
       const reason = `${name} of run ${run.id} hung (no output for ${silentSec}s) and ended on another box${steal ? `, under CPU steal${this.stealNote(from)}` : `; ${n} such hangs on this box in 24 h`}`.slice(0, 300)
       this.flags.setDrain(from, { at: this.d.now(), by: 'hang', reason })
-      this.d.log(`box ${from}: drained (${reason}); it is deleted once free`)
+      this.d.log(`box ${from}: drained (${reason}); ${this.isSsh(from) ? this.sshDrainNote() : 'it is deleted once free'}`)
       return
     }
     this.pool.charge(from, `no output for ${silentSec}s (a hang)`)
@@ -1773,7 +1776,8 @@ export class BoatRuns implements BoatSide, Runs {
     const env = this.envOf(o.cfg)
     const gate = await this.poolGate(env)
     if ('none' in gate) return gate.none
-    const rules = suite ? this.boxRules(gate, suite) : gate
+    // the suite's box rules, as in waitForBox: usable (never a paused or drained box) also when the suite is gone
+    const rules = this.boxRules(gate, suite ?? ({} as Suite))
     const only: BoxFilter = { ...rules, allow: (b) => b.name !== from && !run.badStarts.has(b.name) && rules.allow(b) }
     const sizes = this.d.cfg.boat.sizes as string[]
     // from an ssh host: the Boat size the shard asks for
@@ -1824,9 +1828,11 @@ export class BoatRuns implements BoatSide, Runs {
     }
     if (n >= 2 && !this.flags.drain(s.box)) {
       const reason = `incomplete install in slot ${s.slot} for ${repo} ${n} times in a row, removing node_modules did not help: ${missing}`.slice(0, 300)
-      this.flags.setDrain(s.box, { at: this.d.now(), by: 'install', reason })
-      reset += `; it failed so before too: the box is drained (deleted once free)`
-      this.d.log(`box ${s.box}: drained (${reason}); it is deleted once free`)
+      // the repo: an ssh host's recheck resets that repo's installs in each slot (§6.4)
+      this.flags.setDrain(s.box, { at: this.d.now(), by: 'install', reason, repo })
+      const ssh = this.isSsh(s.box)
+      reset += `; it failed so before too: the box is drained (${ssh ? 'an ssh host: rechecked later' : 'deleted once free'})`
+      this.d.log(`box ${s.box}: drained (${reason}); ${ssh ? this.sshDrainNote() : 'it is deleted once free'}`)
     }
     this.d.log(`box ${s.box} slot ${s.slot}: incomplete install (${n} in a row) in ${s.shard.name} of run ${run.id}: ${missing}; ${reset}`)
     s.boxFault = `incomplete install in slot ${s.slot}: ${missing}`
@@ -2243,7 +2249,10 @@ export class BoatRuns implements BoatSide, Runs {
         run.notStart?.(`${s.shard.name} has no box after its wait`)
         return `no box after the wait: ${gate.none}`
       }
-      const only: BoxFilter = { ...gate, allow: (b) => !run.badStarts.has(b.name) && gate.allow(b) }
+      // the suite's box rules too (usable: never a paused or drained box)
+      const suite = o.cfg.suites[run.suite]
+      const rules = this.boxRules(gate, suite ?? ({} as Suite))
+      const only: BoxFilter = { ...rules, allow: (b) => !run.badStarts.has(b.name) && rules.allow(b) }
       const r = await this.serial(() => this.pack(this.envOf(o.cfg), o.repo, [s.shard], only))
       if ('why' in r) {
         run.notStart?.(`${s.shard.name} has no box after its wait`)
@@ -2393,7 +2402,13 @@ export class BoatRuns implements BoatSide, Runs {
 
   /** what boxView and usable read besides a box's row */
   private boxCtx(): BoxCtx {
-    return { flags: this.flags, down: this.sshDown, now: this.d.now() }
+    return {
+      flags: this.flags, down: this.sshDown, now: this.d.now(),
+      recheck: { get: (name) => {
+        const b = this.pool.d.db.box(name)
+        return b ? this.recheckPlan(b) : null
+      } },
+    }
   }
 
   /** high CPU steal now (steal.ts): such a box gets no new shards until a newer sample clears it, or its sample ages out */
@@ -2418,7 +2433,7 @@ export class BoatRuns implements BoatSide, Runs {
     let scores = new Map<string, BoxScore>()
     if (this.d.usage && c.mode !== 'off')
       try {
-        scores = boxScores(this.d.usage.runsSince(now - (c.ageHours + c.nearHours) * 3_600_000), now, c)
+        scores = boxScores(this.d.usage.runsSince(now - (c.ageHours + c.nearHours) * 3_600_000), now, c, (b) => this.flags.scoreFrom(b))
       } catch (e) {
         this.d.log(`speed: could not read runs.db: ${(e as Error).message}`)
         scores = this.scores
@@ -2427,7 +2442,7 @@ export class BoatRuns implements BoatSide, Runs {
     let pscores = new Map<string, ProbeScore>()
     if (this.d.usage && c.mode !== 'off')
       try {
-        pscores = probeScores(this.d.usage.boxProbesSince(now - c.ageHours * 3_600_000), now, c.ageHours)
+        pscores = probeScores(this.d.usage.boxProbesSince(now - c.ageHours * 3_600_000), now, c.ageHours, (b) => this.flags.scoreFrom(b))
       } catch (e) {
         this.d.log(`speed: could not read the probes in runs.db: ${(e as Error).message}`)
         pscores = this.probeScores
@@ -2458,10 +2473,13 @@ export class BoatRuns implements BoatSide, Runs {
       // judged on evidence from after it turned slow (a shard it ran, or a probe), not only on what made it slow
       const fresh = (j.runSlow && !!sc && sc.last > since) || ((j.probeSlow || j.diskSlow) && !!ps && ps.last > since) || (j.stealSlow && !!st && st.t > since)
       if (!fresh) continue
-      if (this.flags.retiredSince(now - 86_400_000) >= c.maxRetirePerDay) continue
+      // an ssh host is never deleted (it comes back by a recheck, §6.4): its retire does not count in maxRetirePerDay,
+      // which keeps a fleet-wide slowdown from emptying the Boat pool
+      const ssh = isSshRow(b)
+      if (!ssh && this.flags.retiredSince(now - 86_400_000) >= c.maxRetirePerDay) continue
       const reason = `slow (${said}) for ${Math.round((now - since) / 60_000)} min`
-      this.flags.setDrain(b.name, { at: now, by: 'retire', reason })
-      this.d.log(`box ${b.name}: drained (${reason}); it is deleted once free`)
+      this.flags.setDrain(b.name, { at: now, by: 'retire', reason }, { count: !ssh })
+      this.d.log(`box ${b.name}: drained (${reason}); ${ssh ? this.sshDrainNote() : 'it is deleted once free'}`)
     }
     this.flags.prune(alive, now)
     this.steal.keep(alive)
@@ -2515,6 +2533,118 @@ export class BoatRuns implements BoatSide, Runs {
     return { box: b.name, was }
   }
 
+  /** what a log line says of an ssh host's automatic drain: it is kept and rechecked (§6.4) */
+  private sshDrainNote(): string {
+    const c = this.d.cfg.ssh
+    return c.recheckFirstMin > 0 ? `an ssh host: kept, and rechecked from ${c.recheckFirstMin} min on` : 'an ssh host: kept (no rechecks: ssh.recheckFirstMin is 0)'
+  }
+
+  /**
+   * `box pause`: no new shards, no probes on the sweep and no rechecks until `until` (null: until `box resume`). Shards
+   * on it finish; a claim waiting for it gives up at once (and is placed elsewhere). A Boat box is never deleted for a
+   * pause and keeps its place under maxBoxes (PoolDeps.keep). Pausing a paused box updates its until, and its reason
+   * when one is given.
+   */
+  pauseBox(q: string, until: number | null, reason: string | null): { box: string; until: number | null; view: BoxView } | { error: string } {
+    const b = this.findBox(q)
+    if ('error' in b) return b
+    const now = this.d.now()
+    if (until != null && (!Number.isFinite(until) || until <= now)) return { error: `the pause of ${b.name} would end in the past` }
+    const was = this.flags.pause(b.name)
+    // a pause again with no --reason keeps the reason it had (`box pause X --for 4h` to extend it)
+    const why = reason?.trim().slice(0, 300) || was?.reason || null
+    this.flags.setPause(b.name, { at: was?.at ?? now, until, reason: why })
+    const w = this.claims.get(b.name)
+    if (w) this.giveUp(w, `box ${b.name} is paused`)
+    this.d.log(`box ${b.name}: ${was ? 'pause updated' : 'paused'} by the operator (${until != null ? `until ${new Date(until).toISOString()}` : 'until resumed'}${why ? `: ${why}` : ''}); no new shards${this.occ.has(b.name) ? ', its shards finish' : ''}`)
+    return { box: b.name, until, view: boxView(b, this.boxCtx()) }
+  }
+
+  /** `box resume`: end a pause (and an operator drain of the `box drain` alias, which shows as paused); was: the pause,
+   *  or null when the box was not paused. An automatic drain stays. */
+  resumeBox(q: string): { box: string; was: (Pause & { drain?: true }) | null } | { error: string } {
+    const b = this.findBox(q)
+    if ('error' in b) return b
+    const p = this.flags.unpause(b.name)
+    const d = this.flags.drain(b.name)
+    const op = d?.by === 'operator' && this.flags.undrain(b.name) ? d : null
+    const was = p ?? (op ? { at: op.at, until: null, reason: op.reason, drain: true as const } : null)
+    if (was) this.d.log(`box ${b.name}: resumed by the operator (paused for ${Math.round((this.d.now() - was.at) / 60_000)} min${was.reason ? `: ${was.reason}` : ''})`)
+    return { box: b.name, was }
+  }
+
+  /** the sweep: end each pause whose until passed */
+  endPauses(): string[] {
+    const now = this.d.now()
+    const out: string[] = []
+    for (const b of this.pool.boxes()) {
+      const p = this.flags.pause(b.name)
+      if (!p || p.until == null || p.until > now) continue
+      this.flags.unpause(b.name)
+      out.push(b.name)
+      this.d.log(`box ${b.name}: pause ended (paused for ${Math.round((now - p.at) / 60_000)} min: ${p.reason ?? 'no reason given'})`)
+    }
+    return out
+  }
+
+  /** `box reset <box>`: its quarantine, fail counts and hold; for an ssh host also its down mark and recheck counts.
+   *  Not a pause, nor an automatic drain. cleared: what it cleared (empty: nothing to reset). */
+  resetBox(q: string): { box: string; cleared: string[] } | { error: string } {
+    const b = this.findBox(q)
+    if ('error' in b) return b
+    const cleared = this.pool.resetBox(b.name)
+    if (isSshRow(b)) {
+      if (this.sshDown.delete(b.name)) cleared.push('down mark')
+      this.sshDownTimes.delete(b.name)
+      const r = this.sshRecheck.get(b.name)
+      if (this.sshReturns.get(b.name)?.length || r?.stopped) cleared.push('recheck counts')
+      this.sshReturns.delete(b.name)
+      if (r?.stopped) this.sshRecheck.delete(b.name)
+    }
+    if (cleared.length) this.d.log(`box ${b.name}: reset by the operator (${cleared.join(', ')} cleared)`)
+    return { box: b.name, cleared }
+  }
+
+  /** `box show`: one box in detail, with its last 20 events from runs.db (state changes and probes, newest first) */
+  boxDetail(q: string): Record<string, unknown> | { error: string } {
+    const found = this.findBox(q)
+    if ('error' in found) return found
+    const b = found
+    const now = this.d.now()
+    const c = this.d.cfg.boat.speed
+    const ssh = isSshRow(b)
+    const sc = this.scores.get(b.name)
+    const since = this.flags.slowSince(b.name)
+    const units = ssh ? (this.ssh.cap(b.name)?.units ?? 0) : (SIZE_UNITS[b.size] ?? 1)
+    const memMb = ssh ? (this.ssh.cap(b.name)?.memMb ?? 0) : units * UNIT_MEM_MB
+    const r = recheckUsable(b, this.boxCtx()) ? this.recheckPlan(b) : null
+    let events: unknown[] = []
+    try {
+      events = this.d.usage?.boxHistory(b.name, 20) ?? []
+    } catch (e) {
+      this.d.log(`box show: could not read runs.db: ${(e as Error).message}`)
+    }
+    return {
+      box: b.name, view: boxView(b, this.boxCtx()),
+      row: {
+        env: b.env, size: b.size, state: b.state, since: b.since, lastRepo: b.lastRepo, lastUsed: b.lastUsed, createdAt: b.createdAt,
+        ...(ssh ? { kind: 'ssh', host: sshHostName(b.name), slots: this.ssh.cap(b.name)?.slots ?? null } : { kind: 'boat', boatId: b.boatId }),
+        units, unitsUsed: (this.occ.get(b.name) ?? []).filter((x) => x !== null).length, memMb, memUsedMb: memMb - this.memFree(b.name),
+        holdUntil: b.holdUntil ?? null,
+      },
+      speed: { score: sc?.score ?? null, samples: sc?.samples ?? 0, slow: this.isSlow(b.name), slowMin: since != null ? Math.round((now - since) / 60_000) : null, scoreFrom: this.flags.scoreFrom(b.name) },
+      probe: this.probeScores.get(b.name) ?? null,
+      probedMin: this.probedAt.has(b.name) ? Math.round((now - this.probedAt.get(b.name)!) / 60_000) : null,
+      probing: this.probing.has(b.name),
+      steal: ((st) => (st ? { pct: st.pct, src: st.src, min: Math.round((now - st.t) / 60_000) } : null))(this.steal.latest(b.name, now, c)),
+      infraFails: b.infraFails, reason: b.reason,
+      drain: this.flags.drain(b.name), pause: this.flags.pause(b.name),
+      down: ((d) => (d ? { min: Math.round((now - d.since) / 60_000), why: d.why } : null))(this.sshDown.get(b.name)),
+      recheck: r ? (r.stopped ? { stopped: true } : { at: r.at, inMin: Math.max(0, Math.ceil((r.at - now) / 60_000)), stepMin: r.stepMin }) : null,
+      events,
+    }
+  }
+
   /** every box with its speed and drain, slowest first (test-broker boxes) */
   boxesView() {
     const c = this.d.cfg.boat.speed
@@ -2559,12 +2689,14 @@ export class BoatRuns implements BoatSide, Runs {
     return out
   }
 
-  /** a box a probe may run on now: idle and running, no shard on it or waiting for it, not drained, not probing */
-  /** an ssh host only once its startup cleanup is done (an earlier daemon's shards may still run there) */
-  private probeable(b: BoxRow): boolean {
-    return b.state === 'idle' && usable(b, this.boxCtx()) && !!b.boatId && !this.occ.has(b.name) && !this.claims.has(b.name) && !this.probing.has(b.name) && !(isSshRow(b) && !this.sshClean.has(b.name))
+  /** a box a probe may run on now: idle and running, no shard on it or waiting for it, usable (not drained or paused),
+   *  not probing; an ssh host only once its startup cleanup is done (an earlier daemon's shards may still run there).
+   *  `request`: the operator's `box probe`, which a pause does not stop (probeUsable) */
+  private probeable(b: BoxRow, request = false): boolean {
+    return b.state === 'idle' && (request ? probeUsable(b, this.boxCtx()) : usable(b, this.boxCtx())) && !!b.boatId && !this.occ.has(b.name) && !this.claims.has(b.name) && !this.probing.has(b.name) && !(isSshRow(b) && !this.sshClean.has(b.name))
   }
-  /** a quarantined ssh host a recheck probe may run on: nothing of ours on it, not drained, not probing */
+  /** an ssh host a recheck probe may run on (quarantined, or an automatic drain): nothing of ours on it, not paused
+   *  or drained by the operator, not probing */
   private recheckable(b: BoxRow): boolean {
     return recheckUsable(b, this.boxCtx()) && isSshRow(b) && !!b.boatId && !this.occ.has(b.name) && !this.probing.has(b.name)
   }
@@ -2575,9 +2707,9 @@ export class BoatRuns implements BoatSide, Runs {
    * Aborted when the box leaves idle (a shard took it): then nothing is recorded and the probe is killed on the box.
    * `recheck`: a quarantined ssh host's recheck (sshRecheckDue): a fault charges nothing, it only keeps the host out.
    */
-  async probe(name: string, o: { recheck?: boolean } = {}): Promise<{ box: string; aborted: boolean; result: ProbeResult | null; faults: string[]; secs: number }> {
+  async probe(name: string, o: { recheck?: boolean; request?: boolean } = {}): Promise<{ box: string; aborted: boolean; result: ProbeResult | null; faults: string[]; secs: number; t?: number }> {
     const b = this.pool.d.db.box(name)
-    if (!b || !(o.recheck ? this.recheckable(b) : this.probeable(b))) return { box: name, aborted: true, result: null, faults: [], secs: 0 }
+    if (!b || !(o.recheck ? this.recheckable(b) : this.probeable(b, o.request))) return { box: name, aborted: true, result: null, faults: [], secs: 0 }
     const c = this.d.cfg.boat.speed
     const ac = new AbortController()
     this.probing.set(name, ac)
@@ -2611,7 +2743,7 @@ export class BoatRuns implements BoatSide, Runs {
       if (res.steal != null && res.stealTicks != null && this.steal.record(name, { pct: res.steal, ticks: res.stealTicks, t: this.d.now(), src: 'probe' }, c) && res.steal >= c.stealSlowPct)
         this.d.log(`box ${name}: probe saw CPU steal ${res.steal}% (the VM's host took that share of the CPU time the box wanted)`)
       this.refreshSpeed()
-      return { box: name, aborted: false, result: res, faults, secs }
+      return { box: name, aborted: false, result: res, faults, secs, t: t0 }
     } finally {
       this.probing.delete(name)
     }
@@ -2621,8 +2753,9 @@ export class BoatRuns implements BoatSide, Runs {
   async probeBox(q: string): Promise<{ box: string; aborted: boolean; faults: string[]; secs: number; result: ProbeResult | null; score: ProbeScore | null } | { error: string }> {
     const b = this.findBox(q)
     if ('error' in b) return b
-    if (!this.probeable(b)) return { error: `box ${b.name} is ${this.probing.has(b.name) ? 'being probed now' : this.flags.drain(b.name) ? 'drained' : b.state === 'idle' ? 'held for a shard' : b.state}: only an idle running box is probed (a stopped one would cost a start)` }
-    const r = await this.probe(b.name)
+    // a paused box is probed on request (a check after updates, before `box resume`)
+    if (!this.probeable(b, true)) return { error: `box ${b.name} is ${this.probing.has(b.name) ? 'being probed now' : this.flags.drain(b.name) ? 'drained' : b.state === 'idle' ? 'held for a shard' : b.state}: only an idle running box is probed (a stopped one would cost a start)` }
+    const { t: _t, ...r } = await this.probe(b.name, { request: true })
     return { ...r, score: this.probeScores.get(b.name) ?? null }
   }
 
@@ -2710,7 +2843,8 @@ export class BoatRuns implements BoatSide, Runs {
   /** The warm target of every pool now, and the idle boxes past it (they stop after shortIdleMin). */
   warmPlan(): WarmView[] {
     const now = this.d.now()
-    const boxes = this.pool.boxes().filter((b) => b.state !== 'quarantined' && !isSshRow(b))
+    // a paused box is not in the warm target: it serves no shard (its idle stop is the usual one)
+    const boxes = this.pool.boxes().filter((b) => b.state !== 'quarantined' && !isSshRow(b) && !this.flags.pause(b.name))
     const agents = this.activity.active(now)
     const envs = new Set([...boxes.map((b) => b.env), ...agents.map((a) => a.env)])
     const s = this.pool.lastStarts
@@ -2795,6 +2929,7 @@ export class BoatRuns implements BoatSide, Runs {
         this.track(this.sshDownCheck())
         this.sshRecheckDue()
       }
+      this.endPauses()
       this.dropOffSizes()
       this.dropDrained()
       this.probeDue()
@@ -2904,32 +3039,46 @@ export class BoatRuns implements BoatSide, Runs {
     )
   }
 
-  /** per quarantined ssh host: the quarantine it is for (the row's since), the next recheck, the wait before it (min);
-   *  stopped: rechecks stopped (recheckMaxReturns) */
-  private sshRecheck = new Map<string, { q: number; at: number; stepMin: number; stopped?: boolean }>()
+  /** per ssh host out for a quarantine or an automatic drain: what it is out for (key), since when (from), the next
+   *  recheck, the wait before it (min); stopped: rechecks stopped (recheckMaxReturns) */
+  private sshRecheck = new Map<string, RecheckPlan>()
   /** per ssh host: when a recheck brought it back (the last 24 h) */
   private sshReturns = new Map<string, number[]>()
   private sshRechecking = new Set<string>()
 
-  /** a quarantined ssh host's recheck schedule (made on first sight), or null (not quarantined, rechecks off) */
-  private recheckPlan(b: BoxRow) {
+  /** what an ssh host is out for that a recheck may end: its quarantine (the row's since) and its automatic drain
+   *  (retire, hang, install: §6.4); null: neither. The key changes when either does (a new schedule). */
+  private recheckKey(b: BoxRow): { key: string; from: number; q: number | null; drain: Drain | null } | null {
+    if (!isSshRow(b)) return null
+    const d = this.flags.drain(b.name)
+    const drain = d && d.by !== 'operator' ? d : null
+    const q = b.state === 'quarantined' ? b.since : null
+    if (q == null && !drain) return null
+    return { key: `${q ?? '-'}/${drain?.at ?? '-'}`, from: Math.max(q ?? 0, drain?.at ?? 0), q, drain }
+  }
+
+  /** an ssh host's recheck schedule (made on first sight), or null (nothing to recheck, rechecks off) */
+  private recheckPlan(b: BoxRow): RecheckPlan | null {
     const c = this.d.cfg.ssh
-    if (!isSshRow(b) || b.state !== 'quarantined' || c.recheckFirstMin <= 0) return null
+    const k = c.recheckFirstMin > 0 ? this.recheckKey(b) : null
+    if (!k) return null
     let r = this.sshRecheck.get(b.name)
-    if (!r || r.q !== b.since) {
-      r = { q: b.since, at: b.since + c.recheckFirstMin * 60_000, stepMin: c.recheckFirstMin }
+    if (!r || r.key !== k.key) {
+      r = { key: k.key, from: k.from, at: k.from + c.recheckFirstMin * 60_000, stepMin: c.recheckFirstMin }
       this.sshRecheck.set(b.name, r)
     }
     return r
   }
 
   /**
-   * Recheck the quarantined ssh hosts that are due (the sweep, every minute). Quarantine comes only from infra
-   * failures; an operator takes a host out with a drain, and a drained host is never rechecked. The first recheck is
-   * ssh.recheckFirstMin after the quarantine, then each wait doubles up to recheckMaxMin and stays there. A recheck is
-   * a probe (CPU, disk, free space, git, the ssh call itself), then a kill of what is left in the host's slots; both
-   * pass: the host is back (idle, fail counts cleared). A host back recheckMaxReturns times in 24 h is not rechecked
-   * again until `test-broker reset`.
+   * Recheck the ssh hosts that are due (the sweep, every minute): a quarantined host (quarantine comes only from infra
+   * failures), and a host with an automatic drain (retire, hang, install: an ssh host is never deleted, so the drain
+   * would keep it out for good; §6.4). A pause or an operator drain is never rechecked. The first recheck is
+   * ssh.recheckFirstMin after the quarantine or the drain, then each wait doubles up to recheckMaxMin and stays there.
+   * A recheck is a probe (CPU, disk, free space, git, the ssh call itself), then a kill of what is left in the host's
+   * slots; after a retire also a probe that is not slow, after an install drain the install reset of every slot. All
+   * pass: the host is back (idle, fail counts cleared, the drain removed). A host back recheckMaxReturns times in 24 h
+   * is not rechecked again until `test-broker box reset`.
    */
   sshRecheckDue(): string[] {
     const c = this.d.cfg.ssh
@@ -2946,7 +3095,8 @@ export class BoatRuns implements BoatSide, Runs {
       this.sshReturns.set(b.name, back)
       if (c.recheckMaxReturns > 0 && back.length >= c.recheckMaxReturns) {
         r.stopped = true
-        this.d.log(`box ${b.name}: no more automatic rechecks: back from quarantine ${back.length} time(s) in 24 h and quarantined again; test-broker reset brings it back`)
+        const q = b.state === 'quarantined'
+        this.d.log(`box ${b.name}: no more automatic rechecks: back from ${q ? 'quarantine' : 'a drain'} ${back.length} time(s) in 24 h and ${q ? 'quarantined' : `drained (${this.flags.drain(b.name)?.by})`} again; test-broker box reset brings it back`)
         continue
       }
       out.push(b.name)
@@ -2955,36 +3105,77 @@ export class BoatRuns implements BoatSide, Runs {
     return out
   }
 
-  private async sshRecheckOne(name: string, r: { q: number; at: number; stepMin: number }) {
+  /** why a recheck probe of a retired host is slow (§6.4: its probe score at or above speed.clearAt, its disk ratio at
+   *  or above diskClearAt, or the newest steal sample, the probe's own when it gave one, at or above stealClearPct),
+   *  or null. Scored on this probe alone; a probe with no peers to score it against is not slow. */
+  private recheckSlow(name: string, p: { t?: number; result: ProbeResult | null }): string | null {
+    const c = this.d.cfg.boat.speed
+    if (c.mode === 'off') return null
+    const now = this.d.now()
+    const st = this.steal.latest(name, now, c)
+    if (st && st.pct >= c.stealClearPct) return `CPU steal ${st.pct}% (${st.src}, ${Math.round((now - st.t) / 60_000)} min ago; needs below ${c.stealClearPct}%)`
+    if (!this.d.usage || p.t == null) return null
+    const t = p.t
+    let ps: ProbeScore | undefined
+    try {
+      ps = probeScores(this.d.usage.boxProbesSince(now - c.ageHours * 3_600_000), now, c.ageHours, (b) => (b === name ? t - 1 : this.flags.scoreFrom(b))).get(name)
+    } catch {
+      return null
+    }
+    if (ps && ps.score >= c.clearAt) return `probe score ${ps.score}x (needs below ${c.clearAt}x)`
+    if (ps && ps.disk >= c.diskClearAt) return `disk ${ps.disk}x (needs below ${c.diskClearAt}x)`
+    return null
+  }
+
+  private async sshRecheckOne(name: string, r: RecheckPlan) {
     this.sshRechecking.add(name)
     try {
       const p = await this.probe(name, { recheck: true })
       let why: string | null = p.aborted ? 'the probe did not run' : p.faults.length ? p.faults.join('; ') : null
       const b = this.pool.d.db.box(name)
-      // the kill-all only on the same quarantine with nothing of ours on the host (a reset meanwhile may have placed
-      // a shard there)
-      if (!b || b.state !== 'quarantined' || b.since !== r.q) return
+      // the kill-all only for the same quarantine or drain with nothing of ours on the host (a reset meanwhile may
+      // have placed a shard there)
+      const k = b ? this.recheckKey(b) : null
+      if (!b || !k || k.key !== r.key) return
+      if (!why && k.drain?.by === 'retire') why = this.recheckSlow(name, p)
       if (!why && this.occ.has(name)) why = 'a shard of ours is on the host'
       if (!why && b.boatId) {
-        const k = await this.d.boat.exec(b.boatId, sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
-        if (k.code !== 0) why = `the slot cleanup failed (${k.code == null ? 'no exit status' : `exit ${k.code}`})`
+        const x = await this.d.boat.exec(b.boatId, sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
+        if (x.code !== 0) why = `the slot cleanup failed (${x.code == null ? 'no exit status' : `exit ${x.code}`})`
+      }
+      if (!why && k.drain?.by === 'install' && b.boatId) {
+        const x = await this.d.boat.exec(b.boatId, allSlotsInstallResetCommand(k.drain.repo ?? null), { timeoutSec: 300 }).catch((e) => ({ code: null, out: (e as Error).message }))
+        if (x.code !== 0) why = `the install reset failed (${x.code == null ? 'no exit status' : `exit ${x.code}`}: ${x.out.trim().slice(-200)})`
+        else this.d.log(`box ${name}: recheck: install reset of ${k.drain.repo ?? 'every repo'} in each slot: ${x.out.trim().split('\n').at(-1)}`)
       }
       const now = this.d.now()
       const cur = this.pool.d.db.box(name)
-      // still the same quarantine, and still nothing of ours on it nor a drain
-      if (!cur || cur.state !== 'quarantined' || cur.since !== r.q) return
+      // still the same quarantine or drain, and still nothing of ours on it nor a pause or an operator drain
+      if (!cur || this.recheckKey(cur)?.key !== r.key) return
       if (!why && recheckUsable(cur, this.boxCtx()) && !this.occ.has(name)) {
         const was = cur.reason
-        this.pool.unquarantine(name)
+        if (k.q != null) this.pool.unquarantine(name)
         this.sshRecheck.delete(name)
         this.sshDown.delete(name)
         this.sshReturns.set(name, [...(this.sshReturns.get(name) ?? []), now])
-        this.d.log(`box ${name}: back from quarantine: a recheck passed ${Math.round((now - r.q) / 60_000)} min after it (was: ${was ?? 'infra failures'})`)
+        if (k.q != null) this.d.log(`box ${name}: back from quarantine: a recheck passed ${Math.round((now - k.q) / 60_000)} min after it (was: ${was ?? 'infra failures'})`)
+        if (k.drain) {
+          // the drain goes, the slow mark with it (undrain), and its speed counts only what it does from now on: old
+          // samples would retire it again at once
+          this.flags.undrain(name)
+          this.flags.setScoreFrom(name, now)
+          this.timeouts.forget(name)
+          this.steal.forget(name)
+          this.diskSlowBoxes.delete(name)
+          this.d.log(`box ${name}: back from ${k.drain.by}: a recheck passed ${Math.round((now - k.drain.at) / 60_000)} min after it (was: ${k.drain.reason})`)
+          this.refreshSpeed()
+        }
         return
       }
       r.stepMin = Math.min(r.stepMin * 2, this.d.cfg.ssh.recheckMaxMin)
       r.at = now + r.stepMin * 60_000
-      this.d.log(`box ${name}: still quarantined: the recheck failed (${(why ?? 'drained or in use').slice(0, 300)}); next one in ${r.stepMin} min`)
+      const still = [k.q != null ? 'quarantined' : '', k.drain ? `drained (${k.drain.by})` : ''].filter(Boolean).join(' and ')
+      this.d.log(`box ${name}: still ${still}: the recheck failed (${(why ?? 'paused, drained or in use').slice(0, 300)}); next one in ${r.stepMin} min`)
     } finally {
       this.sshRechecking.delete(name)
     }
@@ -2999,6 +3190,9 @@ export class BoatRuns implements BoatSide, Runs {
     await Promise.race([this.idle(), new Promise((r) => setTimeout(r, 30_000).unref())])
   }
 }
+
+/** an ssh host's recheck schedule: what it is for (BoatRuns.recheckKey), since when, the next one, the wait (min) */
+type RecheckPlan = { key: string; from: number; at: number; stepMin: number; stopped?: boolean }
 
 /** Boat on, when the `boat` CLI answers; null (Boat off) otherwise. */
 /** afterListen: call once the socket is this daemon's: box states, timers and the ssh hosts start then (#50) */

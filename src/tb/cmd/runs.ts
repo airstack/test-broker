@@ -208,7 +208,7 @@ export function statusText(s: StatusView, now: number, color: boolean): string {
   const counts = SHOWN_ORDER.filter((k) => n.has(k)).map((k) => `${n.get(k)} ${paint(color, stateColor(k), k)}`)
   L.push(views.length ? `${bold('boxes:')} ${counts.join(', ')}` : `${bold('boxes:')} none`)
   const out = views.filter(({ v }) => v.out.length)
-  L.push(...capped(out.map(({ b: x, v }) => `  ${x.name}  ${v.out.map((o) => `${paint(color, stateColor(o.kind === 'drained' ? 'paused' : o.kind), o.kind === 'drained' ? 'paused' : o.kind)}${o.by === 'you' ? ' by you' : ''}${o.why ? `: ${o.why}` : ''}`).join('; ')}`)))
+  L.push(...capped(out.map(({ b: x, v }) => `  ${x.name}  ${v.out.map((o) => `${paint(color, stateColor(o.kind === 'drained' ? 'paused' : o.kind), o.kind === 'drained' ? 'paused' : o.kind)}${o.by === 'you' ? ' by you' : ''}${o.until != null && o.kind === 'paused' ? ` (${ago(o.until - now)} left)` : ''}${o.why ? `: ${o.why}` : ''}`).join('; ')}`)))
   const o = s.boat.outage
   if (o?.paused) L.push(`${bold('Boat paused')}${o.until ? ` until ${new Date(o.until).toISOString().slice(11, 16)} UTC` : ''}: box starts kept failing${o.last ? ` (last: ${o.last})` : ''}`)
   return `${L.join('\n')}\n`

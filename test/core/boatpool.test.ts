@@ -381,3 +381,33 @@ test('a held box keeps its place under maxBoxes: it is not deleted to make room 
   h.advance(11 * 60_000)
   assert.equal(pool.evict(held.name, 'test'), true)
 })
+
+test('keep (test-broker\'s paused boxes): never deleted for its time stopped or quarantined, by evict or to make room; still counted', async () => {
+  const h = harness({ cfg: { pool: { idleStopSec: 60, warmHours: null, deleteAfterDays: 7, ttlSec: 100 } } })
+  for (const r of ['aaaaaa', 'bbbbbb', 'cccccc', 'dddddd']) h.boat.addBox(`cib-tst-acme-default-${r}`, 'stopped')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  const [a, b, c, d] = pool.boxes().map((x) => x.name)
+  const kept = new Set([a, c, d])
+  pool.d.keep = (n) => kept.has(n)
+  pool.setState(c, 'quarantined', { reason: 'test' })
+  pool.setState(d, 'quarantined', { reason: 'test' })
+  assert.equal(pool.evict(a, 'test'), false)
+  assert.equal(pool.liveCount(), 2, 'a kept box counts toward maxBoxes')
+  h.advance(8 * 86400_000)
+  const rep = await pool.sweep()
+  await h.d.idle()
+  assert.deepEqual(rep.deleted, [b])
+  assert.deepEqual(pool.boxes().map((x) => x.name), [a, c, d])
+  // over 2 × maxBoxes with the quarantined ones: a kept quarantined box is not trimmed
+  pool.d.resource.maxBoxes = 1
+  pool.trimQuarantined(1)
+  assert.deepEqual(pool.boxes().map((x) => x.name), [a, c, d])
+  // at maxBoxes, a kept stopped box is no victim: no room
+  const p = await pool.place({ env: 'acme', size: 'large', repo: 'o/r', avoid: [] })
+  assert.ok('none' in p, JSON.stringify(p))
+  assert.deepEqual(pool.boxes().map((x) => x.name), [a, c, d])
+  // without the hook (ci-broker): deleted as before
+  pool.d.keep = undefined
+  assert.equal(pool.evict(a, 'test'), true)
+})
