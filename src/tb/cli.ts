@@ -4,7 +4,7 @@
 // repo's config) it runs the command directly with a one-line warning.
 import { runCli, type App, type Command } from '../core/clikit.ts'
 import { cliVersion } from './version.ts'
-import { cmdBoxes, cmdBoxList, cmdBoxProbe, cmdBoxReset, cmdDrainAlias, cmdReset, cmdUndrainAlias } from './cmd/box.ts'
+import { cmdBoxes, cmdBoxList, cmdBoxPause, cmdBoxProbe, cmdBoxReset, cmdBoxResume, cmdBoxShow, cmdDrainAlias, cmdReset, cmdUndrainAlias } from './cmd/box.ts'
 import { GROUPS } from './cmd/common.ts'
 import { cmdAsk, cmdHint, cmdRun, EXIT_ADVISED, EXIT_BUSY } from './cmd/run.ts'
 import { cmdSimple, cmdUsage, USAGE_HELP } from './cmd/runs.ts'
@@ -128,18 +128,59 @@ export const COMMANDS: Command[] = [
     handler: cmdBoxList,
   },
   {
-    path: ['box', 'reset'], group: 'Boxes', usage: 'box reset --all', synopsis: 'box reset --all',
+    path: ['box', 'show'], group: 'Boxes', usage: 'box show <box>',
+    summary: 'one box in detail, with its recent events',
+    description: 'One box: the state you see and every reason it is out, where it is (its Boat id, or the ssh host and its slots), units and RAM in use, its speed and probe scores, CPU steal, fail counts and the last reason, a pause or a drain, the next recheck, and its last 20 events (state changes and probes, newest first). <box>: its name, its Boat id, or the end of its name (devops2 finds ssh-devops2).',
+    args: [{ name: 'box', required: true }],
+    flags: [{ ...json, summary: 'the whole object as JSON' }],
+    examples: [{ cmd: 'test-broker box show devops2', what: 'the ssh host ssh-devops2 in detail' }],
+    exits: [{ code: 0, what: 'done' }, { code: 1, what: 'no such box, or the name matches more than one' }, { code: 2, what: 'bad arguments' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (restart it)' }],
+    handler: cmdBoxShow,
+  },
+  {
+    path: ['box', 'pause'], group: 'Boxes', usage: 'box pause <box>',
+    summary: 'take it out of rotation (--for 2h, --reason)',
+    description: 'The box takes no new shards; shards on it finish. A shard waiting for it is placed elsewhere at once. The sweep does not probe it and a quarantined one is not rechecked; `box probe` still works on it (to check a host after updates). A pause never deletes a box: a paused Boat box keeps its place under boat.maxBoxes and stops when idle as usual. Without --for it lasts until `box resume`. Pausing a paused box sets its end and reason again.',
+    args: [{ name: 'box', required: true }],
+    flags: [
+      { name: 'for', type: 'string', value: 'duration', summary: 'end the pause after this long: 90s, 30m, 2h, 1d or minutes (at most 30d)' },
+      { name: 'reason', type: 'string', value: 'text', summary: 'why, for box list and the log' },
+      { ...json, summary: 'the reply as JSON: box, until (ms, or null), view' },
+    ],
+    examples: [
+      { cmd: "test-broker box pause devops2 --for 2h --reason 'OS updates'", what: 'keep the ssh host ssh-devops2 out for 2 hours' },
+      { cmd: 'test-broker box pause tbx-h1-shared-large-ab12cd', what: 'keep a Boat box out until box resume' },
+    ],
+    exits: [{ code: 0, what: 'paused' }, { code: 1, what: 'no such box, or the name matches more than one' }, { code: 2, what: 'bad arguments (a bad --for)' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (restart it)' }],
+    handler: cmdBoxPause,
+  },
+  {
+    path: ['box', 'resume'], group: 'Boxes', usage: 'box resume <box>',
+    summary: 'put it back in rotation',
+    description: 'Ends a pause (also a drain made with the old `box drain`). The box takes shards again. An automatic drain (retire, hang, install) and a quarantine stay: see box reset.',
+    args: [{ name: 'box', required: true }],
+    flags: [{ ...json, summary: 'the reply as JSON: box, was (the pause, or null)' }],
+    examples: [{ cmd: 'test-broker box resume devops2', what: 'put ssh-devops2 back' }],
+    exits: [{ code: 0, what: 'resumed (also: it was not paused, with a note)' }, { code: 1, what: 'no such box, or the name matches more than one' }, { code: 2, what: 'bad arguments' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (restart it)' }],
+    handler: cmdBoxResume,
+  },
+  {
+    path: ['box', 'reset'], group: 'Boxes', usage: 'box reset <box> | --all', synopsis: 'box reset <box> | --all [--json]',
     summary: 'clear a quarantine and its fail counts',
-    description: 'Every quarantined box becomes usable again (a Boat box as stopped, an ssh host as idle), with its fail counts cleared.',
+    description: 'One box: its quarantine, its fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start again). --all: every quarantined box (a Boat box as stopped, an ssh host as idle), and every box\'s fail counts. It does not end a pause (box resume) or remove an automatic drain (an ssh host\'s comes back by a recheck).',
     args: [{ name: 'box' }],
     flags: [{ name: 'all', type: 'boolean', summary: 'every quarantined box' }, json],
-    exits: [{ code: 0, what: 'done (also: nothing to reset)' }, { code: 1, what: 'it failed' }, { code: 2, what: 'bad arguments' }, { code: 69, what: 'the server is not running' }],
+    examples: [
+      { cmd: 'test-broker box reset devops2', what: 'clear the quarantine of ssh-devops2' },
+      { cmd: 'test-broker box reset --all', what: 'every quarantined box back' },
+    ],
+    exits: [{ code: 0, what: 'done (also: nothing to reset, with a note)' }, { code: 1, what: 'it failed, or no such box' }, { code: 2, what: 'bad arguments' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (box reset <box> only; restart it)' }],
     handler: cmdBoxReset,
   },
   {
     path: ['box', 'probe'], group: 'Boxes', usage: 'box probe <box>',
     summary: 'run a speed and health check now',
-    description: 'A speed and health check of an idle running box now (about 15 s; a stopped box is not started for it). <box>: its name, its Boat id, or the end of its name. test-brokerd probes idle boxes itself after each start and every 30 min.',
+    description: 'A speed and health check of an idle running box now (about 15 s; a stopped box is not started for it). It works on a paused box too: check a host after updates, then box resume. <box>: its name, its Boat id, or the end of its name. test-brokerd probes idle boxes itself after each start and every 30 min.',
     args: [{ name: 'box', required: true }],
     flags: [json],
     exits: [{ code: 0, what: 'healthy' }, { code: 1, what: 'a fault, or no such box' }, { code: 2, what: 'bad arguments, or the server is not running' }],

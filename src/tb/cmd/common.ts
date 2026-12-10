@@ -18,7 +18,7 @@ export const EXIT_FAILED = 1
 export const EXIT_UNAVAILABLE = 69
 export const EXIT_OLD_SERVER = 70
 
-export type Msg = { t: 'answer'; answer: Answer } | { t: 'run'; run: string; event: RunEvent } | { t: 'status'; [k: string]: unknown } | { t: 'ok' } | { t: 'reset'; boxes: number } | { t: 'boxes'; [k: string]: unknown } | { t: 'drain'; box: string; state: string; deleted: boolean; kept?: boolean } | { t: 'undrain'; box: string; was: { by: string; reason: string } } | { t: 'probe'; [k: string]: unknown } | { t: 'end' } | { t: 'error'; error: string }
+export type Msg = { t: 'answer'; answer: Answer } | { t: 'run'; run: string; event: RunEvent } | { t: 'status'; [k: string]: unknown } | { t: 'ok' } | { t: 'reset'; boxes: number } | { t: 'boxes'; [k: string]: unknown } | { t: 'drain'; box: string; state: string; deleted: boolean; kept?: boolean } | { t: 'undrain'; box: string; was: { by: string; reason: string } } | { t: 'probe'; [k: string]: unknown } | { t: 'pause' | 'resume' | 'resetBox' | 'box'; [k: string]: unknown } | { t: 'end' } | { t: 'error'; error: string }
 
 export class Conn {
   private buf = ''

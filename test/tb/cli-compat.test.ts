@@ -333,20 +333,166 @@ test('box list: a state column first; --json is the old object plus a view per b
   }
 })
 
-test('box reset --all: today\'s reset op; a box argument is not supported yet', async () => {
-  const s = await fakeServer(replies(false))
+test('box reset --all: today\'s reset op; box reset <box>: the new resetBox op; both or neither: exit 2', async () => {
+  const s = await fakeServer((r, send) => {
+    if (r.op === 'reset') send({ t: 'reset', boxes: 2 })
+    else if (r.op === 'resetBox') send(r.box === 'nope' ? { t: 'error', error: 'no box nope in the pool (test-broker boxes lists them)' } : r.box === 'clean' ? { t: 'resetBox', box: 'ssh-clean', cleared: [] } : { t: 'resetBox', box: 'ssh-devops2', cleared: ['quarantine', 'fail counts', 'down mark'] })
+  })
+  const env = { FORCE_COLOR: '', NO_COLOR: '1' }
   try {
     const r = await cliRun(['box', 'reset', '--all'], { sock: s.sock })
     assert.deepEqual([r.code, r.out], [0, '2 quarantined box(es) back as stopped\n'])
     assert.deepEqual(s.reqs.at(-1), { op: 'reset' })
     const j = await cliRun(['box', 'reset', '--all', '--json'], { sock: s.sock })
     assert.deepEqual(JSON.parse(j.out), { boxes: 2 })
-    const one = await cliRun(['box', 'reset', 'devops2'], { sock: s.sock })
-    assert.equal(one.code, 2)
-    assert.match(one.err, /not supported yet/)
-    assert.equal(s.reqs.length, 2, 'nothing sent for a bad call')
+    const one = await cliRun(['box', 'reset', 'devops2'], { sock: s.sock, env })
+    assert.deepEqual([one.code, one.out], [0, 'ssh-devops2: cleared its quarantine, fail counts, down mark\n'])
+    assert.deepEqual(s.reqs.at(-1), { op: 'resetBox', box: 'devops2' })
+    const none = await cliRun(['box', 'reset', 'clean'], { sock: s.sock, env })
+    assert.deepEqual([none.code, none.out], [0, 'note: nothing to reset on ssh-clean\n'])
+    const oj = await cliRun(['box', 'reset', 'devops2', '--json'], { sock: s.sock })
+    assert.deepEqual(JSON.parse(oj.out), { box: 'ssh-devops2', cleared: ['quarantine', 'fail counts', 'down mark'] })
+    const bad = await cliRun(['box', 'reset', 'nope'], { sock: s.sock })
+    assert.deepEqual([bad.code, bad.err], [1, 'test-broker box reset: no box nope in the pool (test-broker boxes lists them)\n'])
+    const n = s.reqs.length
+    for (const args of [['box', 'reset', 'devops2', '--all'], ['box', 'reset']]) {
+      const x = await cliRun(args, { sock: s.sock })
+      assert.equal(x.code, 2, args.join(' '))
+    }
+    assert.equal(s.reqs.length, n, 'nothing sent for a bad call')
   } finally {
     await s.close()
+  }
+})
+
+test('box pause, resume, show: the new ops, their text and JSON; errors exit 1, bad arguments 2, an older server 70', async () => {
+  const now = Date.now()
+  const view = { shown: 'paused', db: 'idle', out: [{ kind: 'paused', by: 'you', why: 'OS updates', until: now + 7_200_000 }] }
+  const detail = {
+    box: 'ssh-devops2', view,
+    row: { env: 'ssh', size: 'ssh', state: 'idle', since: now - 600_000, lastRepo: 'me/app', lastUsed: now - 600_000, createdAt: 1, kind: 'ssh', host: 'devops2', slots: 2, units: 4, unitsUsed: 0, memMb: 8192, memUsedMb: 0, holdUntil: null },
+    speed: { score: 1.1, samples: 12, slow: false, slowMin: null, scoreFrom: null }, probe: { score: 0.9, cpu: 0.9, disk: 1, diskLast: 1, io: 0, probes: 3, last: now }, probedMin: 5, probing: false,
+    steal: null, infraFails: 0, reason: null, drain: null, pause: { at: now - 600_000, until: now + 7_200_000, reason: 'OS updates' }, down: null, recheck: null,
+    events: [{ t: now - 60_000, kind: 'probe', ok: true, secs: 7.1, faults: [] }, { t: now - 600_000, kind: 'state', state: 'idle', repo: 'me/app', reason: null }],
+  }
+  const s = await fakeServer((r, send) => {
+    if (r.box === 'nope') return send({ t: 'error', error: 'no box nope in the pool (test-broker boxes lists them)' })
+    if (r.op === 'pause') send({ t: 'pause', box: 'ssh-devops2', until: r.untilMs ?? null, view })
+    else if (r.op === 'resume') send({ t: 'resume', box: 'ssh-devops2', was: r.box === 'idle' ? null : { at: now - 3_600_000, until: null, reason: 'OS updates' } })
+    else if (r.op === 'box') send({ t: 'box', ...detail })
+  })
+  const env = { FORCE_COLOR: '', NO_COLOR: '1' }
+  try {
+    const p = await cliRun(['box', 'pause', 'devops2', '--for', '2h', '--reason', 'OS updates'], { sock: s.sock, env })
+    assert.equal(p.code, 0, p.err)
+    const req = s.reqs.at(-1)!
+    assert.deepEqual([req.op, req.box, req.reason], ['pause', 'devops2', 'OS updates'])
+    assert.ok(Math.abs((req.untilMs as number) - (Date.now() + 7_200_000)) < 60_000, String(req.untilMs))
+    assert.match(p.out, /^ssh-devops2: paused until \d{4}-\d\d-\d\d \d\d:\d\d UTC \((2h|1h 59m)\); shards on it finish, it takes no new ones\n$/)
+    const forever = await cliRun(['box', 'pause', 'devops2'], { sock: s.sock, env })
+    assert.equal(forever.out, 'ssh-devops2: paused until you resume it (test-broker box resume ssh-devops2); shards on it finish, it takes no new ones\n')
+    assert.deepEqual(s.reqs.at(-1), { op: 'pause', box: 'devops2', untilMs: null })
+    const pj = await cliRun(['box', 'pause', 'devops2', '--json'], { sock: s.sock })
+    assert.deepEqual(JSON.parse(pj.out), { box: 'ssh-devops2', until: null, view })
+    // --for up to 30 days; a bad one, an unknown flag (with a suggestion), no box: exit 2, nothing sent
+    const n = s.reqs.length
+    const bad = await cliRun(['box', 'pause', 'devops2', '--for', '31d'], { sock: s.sock })
+    assert.equal(bad.code, 2)
+    assert.match(bad.err, /--for takes a duration up to 30d/)
+    const typo = await cliRun(['box', 'pause', 'devops2', '--fro', '2h'], { sock: s.sock })
+    assert.deepEqual([typo.code, typo.err], [2, 'test-broker box pause: unknown option --fro. Did you mean --for?\n'])
+    assert.equal((await cliRun(['box', 'pause'], { sock: s.sock })).code, 2)
+    assert.equal(s.reqs.length, n)
+    const thirty = await cliRun(['box', 'pause', 'devops2', '--for', '30d'], { sock: s.sock })
+    assert.equal(thirty.code, 0, thirty.err)
+    // resume
+    const r = await cliRun(['box', 'resume', 'devops2'], { sock: s.sock, env })
+    assert.deepEqual([r.code, r.out], [0, 'ssh-devops2: resumed (paused for 1h: OS updates)\n'])
+    const r0 = await cliRun(['box', 'resume', 'idle'], { sock: s.sock, env })
+    assert.deepEqual([r0.code, r0.out], [0, 'note: ssh-devops2 was not paused\n'])
+    // show
+    const sh = await cliRun(['box', 'show', 'devops2'], { sock: s.sock, env })
+    assert.equal(sh.code, 0, sh.err)
+    const L = sh.out.split('\n')
+    assert.equal(L[0], 'ssh-devops2  paused (db: idle), since 10m')
+    assert.match(L[1], /^  out:      paused (2h|1h 59m) left: OS updates$/)
+    assert.equal(L[2], '  where:    ssh host devops2, 2 slot(s)')
+    assert.match(sh.out, /\n  pause:    since .* UTC, until .* UTC \((2h|1h 59m) left\): OS updates\n/)
+    assert.match(sh.out, /\nevents \(2, newest first\):\n  .* UTC  probe ok in 7\.1s\n  .* UTC  idle \(me\/app\)\n$/)
+    const sj = await cliRun(['box', 'show', 'devops2', '--json'], { sock: s.sock })
+    assert.deepEqual(JSON.parse(sj.out), detail)
+    // the server's error: exit 1, also as JSON
+    for (const v of ['show', 'pause', 'resume']) {
+      const e = await cliRun(['box', v, 'nope'], { sock: s.sock })
+      assert.deepEqual([e.code, e.err], [1, `test-broker box ${v}: no box nope in the pool (test-broker boxes lists them)\n`], v)
+    }
+    const ej = await cliRun(['box', 'show', 'nope', '--json'], { sock: s.sock })
+    assert.deepEqual([ej.code, JSON.parse(ej.out)], [1, { error: 'no box nope in the pool (test-broker boxes lists them)' }])
+  } finally {
+    await s.close()
+  }
+  // an older server: unknown op, exit 70; no server: 69
+  const older = await fakeServer((r, send) => send({ t: 'error', error: `unknown op ${r.op}` }))
+  try {
+    for (const args of [['box', 'pause', 'x'], ['box', 'resume', 'x'], ['box', 'reset', 'x'], ['box', 'show', 'x']]) {
+      const o = await cliRun(args, { sock: older.sock })
+      assert.equal(o.code, 70, args.join(' '))
+      assert.match(o.err, /^test-broker: the server is older than this client \(unknown op (pause|resume|resetBox|box)\); restart it: test-broker server restart\n$/)
+    }
+  } finally {
+    await older.close()
+  }
+  const down = await cliRun(['box', 'pause', 'x'], { sock: join(tmp('tb-none-'), 'none.sock') })
+  assert.equal(down.code, 69)
+})
+
+test('the new ops on the server: pause, resume, resetBox, box reach the Boat side; a bad request or no Boat side is an error', async () => {
+  const calls: unknown[][] = []
+  const runs = {
+    follow: () => null, cancel: () => false, resetQuarantine: () => 0, ownerGone: () => {}, status: () => ({}),
+    pauseBox: (box: string, until: number | null, reason: string | null) => (calls.push(['pause', box, until, reason]), box === 'nope' ? { error: 'no box nope' } : { box: `ssh-${box}`, until, view: { shown: 'paused' } }),
+    resumeBox: (box: string) => (calls.push(['resume', box]), { box: `ssh-${box}`, was: null }),
+    resetBox: (box: string) => (calls.push(['resetBox', box]), { box: `ssh-${box}`, cleared: [] }),
+    boxDetail: (box: string) => (calls.push(['box', box]), { box: `ssh-${box}`, events: [] }),
+  } as unknown as Runs
+  const mk = async (r: Runs | null) => {
+    const broker = new Broker({ cfg: structuredClone(MACHINE_DEFAULTS), stateDir: join(tmp('tb-st-'), 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', log: () => {} })
+    const server = new BrokerServer(broker, r, () => {})
+    const sock = join(tmp('tb-srv-'), 's.sock')
+    await server.listen(sock)
+    const ask = (o: object) => new Promise<unknown>((resolve) => {
+      const c = createConnection(sock)
+      let buf = ''
+      c.on('data', (d) => {
+        buf += d
+        if (buf.includes('\n')) {
+          c.destroy()
+          resolve(JSON.parse(buf.slice(0, buf.indexOf('\n'))))
+        }
+      })
+      c.write(`${JSON.stringify(o)}\n`)
+    })
+    return { server, ask }
+  }
+  const { server, ask } = await mk(runs)
+  try {
+    assert.deepEqual(await ask({ op: 'pause', box: 'd2', untilMs: 5000, reason: 'r' }), { t: 'pause', box: 'ssh-d2', until: 5000, view: { shown: 'paused' } })
+    assert.deepEqual(await ask({ op: 'pause', box: 'd2' }), { t: 'pause', box: 'ssh-d2', until: null, view: { shown: 'paused' } })
+    assert.deepEqual(await ask({ op: 'pause', box: 'nope' }), { t: 'error', error: 'no box nope' })
+    assert.deepEqual(await ask({ op: 'pause', box: 'd2', untilMs: 'soon' }), { t: 'error', error: 'pause: untilMs must be a time in ms' })
+    assert.deepEqual(await ask({ op: 'resume', box: 'd2' }), { t: 'resume', box: 'ssh-d2', was: null })
+    assert.deepEqual(await ask({ op: 'resetBox', box: 'd2' }), { t: 'resetBox', box: 'ssh-d2', cleared: [] })
+    assert.deepEqual(await ask({ op: 'box', box: 'd2' }), { t: 'box', box: 'ssh-d2', events: [] })
+    assert.deepEqual(await ask({ op: 'box' }), { t: 'error', error: 'box needs a box' })
+    assert.deepEqual(calls, [['pause', 'd2', 5000, 'r'], ['pause', 'd2', null, null], ['pause', 'nope', null, null], ['resume', 'd2'], ['resetBox', 'd2'], ['box', 'd2']])
+  } finally {
+    await server.close()
+  }
+  const none = await mk(null)
+  try {
+    for (const op of ['pause', 'resume', 'resetBox', 'box']) assert.deepEqual(await none.ask({ op, box: 'x' }), { t: 'error', error: 'Boat is not set up on this machine' })
+  } finally {
+    await none.server.close()
   }
 })
 
