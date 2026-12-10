@@ -663,7 +663,7 @@ test('pause: a paused host takes no shard and no probe on the sweep, but is prob
   assert.deepEqual(t.runs.endPauses(), [])
   clk.t += 2 * MIN
   assert.deepEqual(t.runs.endPauses(), ['ssh-h1'])
-  assert.match(t.logs.join('\n'), /box ssh-h1: pause ended \(paused for 41 min: no reason given\)/)
+  assert.match(t.logs.join('\n'), /box ssh-h1: pause ended \(paused for 41 min: longer\)/)
   assert.equal(t.runs.flags.pause('ssh-h1'), null)
   r = await t.run()
   assert.match(r.out, /on=h1/)

@@ -69,7 +69,7 @@ test('every place that decides whether a box takes a shard, a probe or a recheck
     recheckable: /recheckUsable\(b, this\.boxCtx\(\)\)/,
     sshRecheckOne: /recheckUsable\(cur, this\.boxCtx\(\)\)/,
     serveClaim: /usable\(x, this\.boxCtx\(\), \{ byState: false \}\)/,
-    moveShard: /^(?=[\s\S]*this\.boxRules\(gate, suite\))(?=[\s\S]*this\.placeSsh\()/, // the shard move after a box fault
+    moveShard: /^(?=[\s\S]*this\.boxRules\(gate, suite \?\? \(\{\} as Suite\)\))(?=[\s\S]*this\.placeSsh\()/, // the shard move after a box fault
     replenish: /only\.allow\(b\)/, // the warm pool's resume and create: `only` is the box rules
     reserveBoat: /this\.boxRules\(gate, o\.suite\)/,
   }

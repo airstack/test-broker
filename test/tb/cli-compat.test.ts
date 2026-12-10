@@ -269,11 +269,11 @@ test('the old names: stdout byte-for-byte as before v1 (also with FORCE_COLOR=1)
   const notes: Record<string, string> = {
     boxes: noteText('boxes', 'box list'),
     reset: noteText('reset', 'box reset --all'),
-    'box drain': noteText('box drain', 'box pause', ' (a pause never deletes a box)'),
+    'box drain': noteText('box drain', 'box pause', ' (a pause by itself never deletes a box)'),
     'box undrain': noteText('box undrain', 'box resume'),
   }
   assert.equal(notes.boxes, "test-broker: note: 'boxes' is now 'box list'; the old name goes in a later release.\n")
-  assert.equal(notes['box drain'], "test-broker: note: 'box drain' is now 'box pause' (a pause never deletes a box); the old name goes in a later release.\n")
+  assert.equal(notes['box drain'], "test-broker: note: 'box drain' is now 'box pause' (a pause by itself never deletes a box); the old name goes in a later release.\n")
   try {
     const cases: [string, string[]][] = [
       ['boxes', ['boxes']], ['boxes', ['boxes', '--json']], ['boxes', ['boxes', '--bogus']], ['reset', ['reset']], ['reset', ['reset', 'x']],
