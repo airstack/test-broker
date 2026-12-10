@@ -108,6 +108,14 @@ export type SshConfig = {
   trialShare: number
   /** a shard does not start on a host with less free disk than this (GB): it goes to another host or Boat */
   minFreeGb: number
+  /** a host quarantined by its infra failures (never a drain: that is the operator's) is probed again this many
+   *  minutes after its quarantine, then after twice as long each time, up to recheckMaxMin, then every recheckMaxMin;
+   *  a probe that passes brings it back. 0: no recheck (only `test-broker reset`) */
+  recheckFirstMin: number
+  recheckMaxMin: number
+  /** a host brought back this many times in 24 h is rechecked no more (it keeps failing): `test-broker reset` only.
+   *  0: no limit */
+  recheckMaxReturns: number
   sshBin: string
   scpBin: string
   hosts: SshHostConfig[]
@@ -155,7 +163,7 @@ export const MACHINE_DEFAULTS: MachineConfig = {
   keepDays: 14,
   compressAfterHours: 24,
   steer: { mode: 'log', checks: {}, heavyCpuMin: 15, heavyRuns: 8, sameTreeHours: 12, heavyPerWorktreePerHour: 2, sameCodeRuns: 2, sameCodeHours: 1, softAt: 0.7, fairWindowHours: 3, reserveHours: 0 },
-  ssh: { mode: 'off', trialShare: 0.2, minFreeGb: 10, sshBin: 'ssh', scpBin: 'scp', hosts: [] },
+  ssh: { mode: 'off', trialShare: 0.2, minFreeGb: 10, recheckFirstMin: 2, recheckMaxMin: 30, recheckMaxReturns: 3, sshBin: 'ssh', scpBin: 'scp', hosts: [] },
   providers: {},
 }
 
@@ -378,6 +386,11 @@ function parseSsh(v: unknown, where: string): SshConfig {
       c.mode = x as SshMode
     } else if (k === 'trialShare') c.trialShare = num(x, `${where}.trialShare`, 0, 1)
     else if (k === 'minFreeGb') c.minFreeGb = num(x, `${where}.minFreeGb`, 0, 10000)
+    else if (k === 'recheckFirstMin' || k === 'recheckMaxMin') c[k] = num(x, `${where}.${k}`, 0, 24 * 60)
+    else if (k === 'recheckMaxReturns') {
+      c[k] = num(x, `${where}.${k}`, 0, 1000)
+      if (!Number.isInteger(c[k])) throw new MachineConfigError(`${where}.${k}: must be a whole number`)
+    }
     else if (k === 'sshBin' || k === 'scpBin') {
       if (typeof x !== 'string' || !x || x.startsWith('-')) throw new MachineConfigError(`${where}.${k}: must be a path or command name`)
       c[k] = x
@@ -416,6 +429,11 @@ function parseSsh(v: unknown, where: string): SshConfig {
         return out
       })
     } else throw new MachineConfigError(`${where}: unknown key "${k}"`)
+  }
+  if (c.recheckFirstMin > 0 && c.recheckMaxMin < c.recheckFirstMin) {
+    // only recheckFirstMin set: the cap rises to it
+    if ((v as Record<string, unknown>).recheckMaxMin !== undefined) throw new MachineConfigError(`${where}.recheckMaxMin: must be at least recheckFirstMin (${c.recheckFirstMin})`)
+    c.recheckMaxMin = c.recheckFirstMin
   }
   if (c.mode !== 'off' && !c.hosts.length) throw new MachineConfigError(`${where}.mode: ${c.mode} needs at least one host in ${where}.hosts`)
   return c

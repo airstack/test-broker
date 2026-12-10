@@ -658,7 +658,7 @@ export class BoatRuns implements BoatSide, Runs {
       let best: { box: string; slot: number; slow: boolean; spare: number; spareMem: number } | null = null
       for (const b of this.pool.boxes()) {
         if (!isSshRow(b) || !this.sshClean.has(b.name) || exclude.has(b.name) || (b.state !== 'idle' && b.state !== 'busy')) continue
-        if (this.flags.drain(b.name) || this.stealHigh(b.name) || (strict && this.isSlow(b.name))) continue
+        if (this.flags.drain(b.name) || this.sshDown.has(b.name) || this.stealHigh(b.name) || (strict && this.isSlow(b.name))) continue
         if (b.state === 'busy' && b.infraFails >= Math.max(1, failLimit - 1)) continue
         const cap = this.ssh.cap(b.name)
         if (!cap || s.units > cap.units || s.memMb > cap.memMb) continue
@@ -1887,11 +1887,14 @@ export class BoatRuns implements BoatSide, Runs {
       // the box is up and the snapshot made: the start deadline is met; uploads have their own limits
       s.ready = true
       const ssh = this.isSsh(s.box)
+      // the slot prep could not reach the host (ssh exit 255): it is down, not bad
+      let unreachable = false
       try {
         const dir = slotDir(s.slot)
         if (ssh) {
           // an ssh host is not fresh like a new Boat box: the slot's leftovers go first (#42); a full disk is the host's
           const pr = await this.d.boat.exec(id, sshSlotPrepCommand(s.slot), { timeoutSec: 60 })
+          unreachable = pr.code === 255
           if (pr.code !== 0) throw new Error(`slot prep exited ${pr.code}${pr.code === 255 ? ' (ssh: connection failed)' : ''}: ${pr.out.trim().slice(-200)}`)
           const m = /free_gb=(\d+)/.exec(pr.out)
           if (!m) throw new Error(`slot prep printed no free_gb line (df failed?): ${pr.out.trim().slice(-200)}`)
@@ -1916,7 +1919,10 @@ export class BoatRuns implements BoatSide, Runs {
           // first time it is placed again as a start fault, the second as a box fault (shard()), each time on a box
           // it did not use yet
           const msg = (e as Error).message.split('\n')[0].slice(0, 200)
-          this.pool.charge(s.box, `ssh upload failed: ${msg}`)
+          // a host that does not answer (a reboot, a network fault) is down: no charge, no shards until it answers
+          // again (sshDownCheck, every minute). Any other fault here charges it
+          if (unreachable) this.sshMarkDown(s.box, msg)
+          else this.pool.charge(s.box, `ssh upload failed: ${msg}`)
           s.startFault = `ssh host ${sshHostName(s.box)}: ${msg}`
           s.boxFault = `did not start: ${s.startFault}`
           return result(null, `ssh host ${sshHostName(s.box)} could not take the shard: ${msg}`, true)
@@ -2334,6 +2340,9 @@ export class BoatRuns implements BoatSide, Runs {
 
   resetQuarantine(): number {
     const n = this.pool.reset()
+    // the operator's call: a host's automatic returns start again from none
+    this.sshRecheck.clear()
+    this.sshReturns.clear()
     if (n) this.d.log(`reset: ${n} quarantined box(es) back as stopped`)
     return n
   }
@@ -2543,17 +2552,22 @@ export class BoatRuns implements BoatSide, Runs {
   /** a box a probe may run on now: idle and running, no shard on it or waiting for it, not drained, not probing */
   /** an ssh host only once its startup cleanup is done (an earlier daemon's shards may still run there) */
   private probeable(b: BoxRow): boolean {
-    return b.state === 'idle' && !!b.boatId && !this.occ.has(b.name) && !this.claims.has(b.name) && !this.flags.drain(b.name) && !this.probing.has(b.name) && !(isSshRow(b) && !this.sshClean.has(b.name))
+    return b.state === 'idle' && !!b.boatId && !this.occ.has(b.name) && !this.claims.has(b.name) && !this.flags.drain(b.name) && !this.probing.has(b.name) && !(isSshRow(b) && (!this.sshClean.has(b.name) || this.sshDown.has(b.name)))
+  }
+  /** a quarantined ssh host a recheck probe may run on: nothing of ours on it, not drained, not probing */
+  private recheckable(b: BoxRow): boolean {
+    return b.state === 'quarantined' && isSshRow(b) && !!b.boatId && !this.occ.has(b.name) && !this.flags.drain(b.name) && !this.probing.has(b.name)
   }
 
   /**
    * Probe one box. A fault (an I/O error, a full disk, git gone, an exec that failed or timed out) charges the box
-   * (infraFailLimit in a row quarantines it). Aborted when the box leaves idle (a shard took it): then nothing is
-   * recorded and the probe is killed on the box.
+   * (infraFailLimit in a row quarantines it); an ssh host the probe cannot reach (exit 255) is down instead (no charge).
+   * Aborted when the box leaves idle (a shard took it): then nothing is recorded and the probe is killed on the box.
+   * `recheck`: a quarantined ssh host's recheck (sshRecheckDue): a fault charges nothing, it only keeps the host out.
    */
-  async probe(name: string): Promise<{ box: string; aborted: boolean; result: ProbeResult | null; faults: string[]; secs: number }> {
+  async probe(name: string, o: { recheck?: boolean } = {}): Promise<{ box: string; aborted: boolean; result: ProbeResult | null; faults: string[]; secs: number }> {
     const b = this.pool.d.db.box(name)
-    if (!b || !this.probeable(b)) return { box: name, aborted: true, result: null, faults: [], secs: 0 }
+    if (!b || !(o.recheck ? this.recheckable(b) : this.probeable(b))) return { box: name, aborted: true, result: null, faults: [], secs: 0 }
     const c = this.d.cfg.boat.speed
     const ac = new AbortController()
     this.probing.set(name, ac)
@@ -2580,7 +2594,10 @@ export class BoatRuns implements BoatSide, Runs {
       const size = isSshRow(b) ? `ssh:${this.ssh.peerSize(name)}` : b.size
       this.record(() => this.d.usage!.boxProbe({ t: t0, box: name, size, secs, cpu1: res.cpu1, cpuN: res.cpuN, write: res.write, read: res.read, repoSecs: res.repoSecs, repoMb: res.repoMb, freeGb: res.freeGb, memMb: res.memMb, ioSome: res.ioSome, load1: res.load1, ok: !faults.length, faults }))
       this.d.log(`box ${name}: probe ${faults.length ? `FAULT (${faults.join('; ')})` : 'ok'} in ${secs}s: cpu ${res.cpu1}s/${res.cpuN}s, disk ${res.write}s/${res.read}s${res.repoMb != null ? `, repo ${res.repoMb} MB in ${res.repoSecs}s` : ''}, ${res.freeGb} GB free`)
-      if (faults.length) this.pool.charge(name, `probe: ${faults.join('; ')}`.slice(0, 400))
+      if (faults.length && !o.recheck) {
+        if (isSshRow(b) && r.code === 255) this.sshMarkDown(name, `probe: ${faults.join('; ')}: ${r.out.trim().slice(-200)}`.slice(0, 400))
+        else this.pool.charge(name, `probe: ${faults.join('; ')}`.slice(0, 400))
+      }
       if (res.steal != null && res.stealTicks != null && this.steal.record(name, { pct: res.steal, ticks: res.stealTicks, t: this.d.now(), src: 'probe' }, c) && res.steal >= c.stealSlowPct)
         this.d.log(`box ${name}: probe saw CPU steal ${res.steal}% (the VM's host took that share of the CPU time the box wanted)`)
       this.refreshSpeed()
@@ -2714,10 +2731,19 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   /** an ssh host's own fields for status and boxes (#42): kind, host, its units and RAM, used and free */
-  private sshView(b: BoxRow): { kind?: 'ssh'; host?: string; units?: number; unitsUsed?: number; memMb?: number; memUsedMb?: number; slots?: number } {
+  /** down: since when (min) and why it did not answer; recheck: a quarantined host's next recheck (min from now, 0:
+   *  due), or stopped */
+  private sshView(b: BoxRow): { kind?: 'ssh'; host?: string; units?: number; unitsUsed?: number; memMb?: number; memUsedMb?: number; slots?: number; down?: { min: number; why: string } | null; recheck?: { inMin: number } | { stopped: true } | null } {
     const c = isSshRow(b) ? this.ssh.cap(b.name) : null
     if (!c) return {}
-    return { kind: 'ssh', host: sshHostName(b.name)!, units: c.units, unitsUsed: (this.occ.get(b.name) ?? []).filter((x) => x !== null).length, memMb: c.memMb, memUsedMb: c.memMb - this.memFree(b.name), slots: c.slots }
+    const now = this.d.now()
+    const d = this.sshDown.get(b.name)
+    const r = this.flags.drain(b.name) ? null : this.recheckPlan(b)
+    return {
+      kind: 'ssh', host: sshHostName(b.name)!, units: c.units, unitsUsed: (this.occ.get(b.name) ?? []).filter((x) => x !== null).length, memMb: c.memMb, memUsedMb: c.memMb - this.memFree(b.name), slots: c.slots,
+      down: d ? { min: Math.round((now - d.since) / 60_000), why: d.why } : null,
+      recheck: r ? (r.stopped ? { stopped: true } : { inMin: Math.max(0, Math.ceil((r.at - now) / 60_000)) }) : null,
+    }
   }
 
   status() {
@@ -2754,7 +2780,11 @@ export class BoatRuns implements BoatSide, Runs {
     }
     const sw = () => {
       // an ssh host whose cleanup failed at start (down then): tried again
-      if (this.sshStarted) this.track(this.sshCleanup())
+      if (this.sshStarted) {
+        this.track(this.sshCleanup())
+        this.track(this.sshDownCheck())
+        this.sshRecheckDue()
+      }
       this.dropOffSizes()
       this.dropDrained()
       this.probeDue()
@@ -2811,6 +2841,143 @@ export class BoatRuns implements BoatSide, Runs {
         }
       }),
     )
+  }
+
+  // ---- ssh hosts that are down or quarantined come back on their own
+
+  /** ssh hosts that did not answer (ssh exit 255 at a slot prep or a probe): no shards, no probes until they answer */
+  private sshDown = new Map<string, { since: number; why: string }>()
+  private sshDownChecking = new Set<string>()
+  /** per ssh host: when it went down (the last hour) */
+  private sshDownTimes = new Map<string, number[]>()
+  static readonly DOWN_LIMIT = 3
+  static readonly DOWN_WINDOW_MS = 60 * 60_000
+
+  /** A host that does not answer over ssh is down, not bad (a reboot, a network fault): it is not charged, and it
+   *  takes no shard until sshDownCheck reaches it. A host down DOWN_LIMIT times in DOWN_WINDOW_MS answers a login but
+   *  fails the work (dropped sessions, a broken login): quarantined, and the rechecks (backing off) take over. */
+  sshMarkDown(box: string, why: string) {
+    if (this.sshDown.has(box)) return
+    const now = this.d.now()
+    const times = [...(this.sshDownTimes.get(box) ?? []).filter((t) => now - t < BoatRuns.DOWN_WINDOW_MS), now]
+    this.sshDownTimes.set(box, times)
+    if (times.length >= BoatRuns.DOWN_LIMIT) {
+      this.sshDownTimes.delete(box)
+      this.pool.chargeHard(box, `ssh host down ${times.length} times in ${BoatRuns.DOWN_WINDOW_MS / 60_000} min; last: ${why.slice(0, 300)}`)
+      return
+    }
+    this.sshDown.set(box, { since: now, why })
+    this.d.log(`box ${box}: ssh host down, not charged (${why.slice(0, 300)}); no shards until it answers (checked every minute)`)
+  }
+
+  /** Each down host (the sweep, every minute): one ssh call. With nothing of ours on it, the call kills what an
+   *  earlier shard left in its slots (the host may have rebooted, or kept a shard running while it could not be
+   *  reached); else it only checks the host answers. When it answers, it takes shards again. */
+  async sshDownCheck() {
+    await Promise.all(
+      [...this.sshDown].filter(([n]) => !this.sshDownChecking.has(n)).map(async ([name, d]) => {
+        const b = this.pool.d.db.box(name)
+        if (!b || !b.boatId || !isSshRow(b)) {
+          this.sshDown.delete(name)
+          return
+        }
+        this.sshDownChecking.add(name)
+        try {
+          const r = await this.d.boat.exec(b.boatId, this.occ.has(name) ? 'true' : sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
+          if (r.code !== 0 || this.sshDown.get(name) !== d) return
+          this.sshDown.delete(name)
+          this.d.log(`box ${name}: ssh host answers again after ${Math.round((this.d.now() - d.since) / 60_000)} min; it takes shards again`)
+        } finally {
+          this.sshDownChecking.delete(name)
+        }
+      }),
+    )
+  }
+
+  /** per quarantined ssh host: the quarantine it is for (the row's since), the next recheck, the wait before it (min);
+   *  stopped: rechecks stopped (recheckMaxReturns) */
+  private sshRecheck = new Map<string, { q: number; at: number; stepMin: number; stopped?: boolean }>()
+  /** per ssh host: when a recheck brought it back (the last 24 h) */
+  private sshReturns = new Map<string, number[]>()
+  private sshRechecking = new Set<string>()
+
+  /** a quarantined ssh host's recheck schedule (made on first sight), or null (not quarantined, rechecks off) */
+  private recheckPlan(b: BoxRow) {
+    const c = this.d.cfg.ssh
+    if (!isSshRow(b) || b.state !== 'quarantined' || c.recheckFirstMin <= 0) return null
+    let r = this.sshRecheck.get(b.name)
+    if (!r || r.q !== b.since) {
+      r = { q: b.since, at: b.since + c.recheckFirstMin * 60_000, stepMin: c.recheckFirstMin }
+      this.sshRecheck.set(b.name, r)
+    }
+    return r
+  }
+
+  /**
+   * Recheck the quarantined ssh hosts that are due (the sweep, every minute). Quarantine comes only from infra
+   * failures; an operator takes a host out with a drain, and a drained host is never rechecked. The first recheck is
+   * ssh.recheckFirstMin after the quarantine, then each wait doubles up to recheckMaxMin and stays there. A recheck is
+   * a probe (CPU, disk, free space, git, the ssh call itself), then a kill of what is left in the host's slots; both
+   * pass: the host is back (idle, fail counts cleared). A host back recheckMaxReturns times in 24 h is not rechecked
+   * again until `test-broker reset`.
+   */
+  sshRecheckDue(): string[] {
+    const c = this.d.cfg.ssh
+    const now = this.d.now()
+    const out: string[] = []
+    for (const b of this.pool.boxes()) {
+      const r = this.recheckPlan(b)
+      if (!r) {
+        this.sshRecheck.delete(b.name)
+        continue
+      }
+      if (r.stopped || now < r.at || this.sshRechecking.has(b.name) || !this.recheckable(b)) continue
+      const back = (this.sshReturns.get(b.name) ?? []).filter((t) => now - t < 86_400_000)
+      this.sshReturns.set(b.name, back)
+      if (c.recheckMaxReturns > 0 && back.length >= c.recheckMaxReturns) {
+        r.stopped = true
+        this.d.log(`box ${b.name}: no more automatic rechecks: back from quarantine ${back.length} time(s) in 24 h and quarantined again; test-broker reset brings it back`)
+        continue
+      }
+      out.push(b.name)
+      this.track(this.sshRecheckOne(b.name, r))
+    }
+    return out
+  }
+
+  private async sshRecheckOne(name: string, r: { q: number; at: number; stepMin: number }) {
+    this.sshRechecking.add(name)
+    try {
+      const p = await this.probe(name, { recheck: true })
+      let why: string | null = p.aborted ? 'the probe did not run' : p.faults.length ? p.faults.join('; ') : null
+      const b = this.pool.d.db.box(name)
+      // the kill-all only on the same quarantine with nothing of ours on the host (a reset meanwhile may have placed
+      // a shard there)
+      if (!b || b.state !== 'quarantined' || b.since !== r.q) return
+      if (!why && this.occ.has(name)) why = 'a shard of ours is on the host'
+      if (!why && b.boatId) {
+        const k = await this.d.boat.exec(b.boatId, sshKillAllCommand(), { timeoutSec: 60 }).catch((e) => ({ code: null, out: (e as Error).message }))
+        if (k.code !== 0) why = `the slot cleanup failed (${k.code == null ? 'no exit status' : `exit ${k.code}`})`
+      }
+      const now = this.d.now()
+      const cur = this.pool.d.db.box(name)
+      // still the same quarantine, and still nothing of ours on it nor a drain
+      if (!cur || cur.state !== 'quarantined' || cur.since !== r.q) return
+      if (!why && !this.flags.drain(name) && !this.occ.has(name)) {
+        const was = cur.reason
+        this.pool.unquarantine(name)
+        this.sshRecheck.delete(name)
+        this.sshDown.delete(name)
+        this.sshReturns.set(name, [...(this.sshReturns.get(name) ?? []), now])
+        this.d.log(`box ${name}: back from quarantine: a recheck passed ${Math.round((now - r.q) / 60_000)} min after it (was: ${was ?? 'infra failures'})`)
+        return
+      }
+      r.stepMin = Math.min(r.stepMin * 2, this.d.cfg.ssh.recheckMaxMin)
+      r.at = now + r.stepMin * 60_000
+      this.d.log(`box ${name}: still quarantined: the recheck failed (${(why ?? 'drained or in use').slice(0, 300)}); next one in ${r.stepMin} min`)
+    } finally {
+      this.sshRechecking.delete(name)
+    }
   }
 
   /** cancel every run and wait (at most 30 s: systemd's stop timeout is 90 s) for the boxes to go back */

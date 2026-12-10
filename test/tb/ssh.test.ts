@@ -40,7 +40,7 @@ exit 0
 
 type Shard = { name: string; units?: number; memGb?: number; size?: string; args: string[] }
 
-async function setup(o: { start?: boolean; shards?: Shard[]; hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'; cfg?: (c: MachineConfig) => void; repo?: Record<string, unknown>; suite?: Record<string, unknown>; extraRepos?: unknown[]; extraUrl?: (r: string) => string; artifacts?: string[]; usage?: RunsDb } = {}) {
+async function setup(o: { start?: boolean; shards?: Shard[]; hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'; cfg?: (c: MachineConfig) => void; repo?: Record<string, unknown>; suite?: Record<string, unknown>; extraRepos?: unknown[]; extraUrl?: (r: string) => string; artifacts?: string[]; usage?: RunsDb; now?: () => number } = {}) {
   const root = tmp('tb-ssh-')
   const { work } = makeOrigin(join(root, 'origins'), 'me/app')
   mkdirSync(join(work, '.test-broker'))
@@ -69,7 +69,7 @@ async function setup(o: { start?: boolean; shards?: Shard[]; hosts?: SshHostConf
   const boat = new FakeBoat()
   boat.envs['tbx-h1-shared'] = { version: 1, injects: [] }
   const logs: string[] = []
-  const runs = new BoatRuns({ cfg: mc, stateDir: join(root, 'state'), boat, log: (m) => logs.push(m), isPrivate: async () => true, ...(o.extraUrl ? { extraUrl: o.extraUrl } : {}), ...(o.usage ? { usage: o.usage } : {}) })
+  const runs = new BoatRuns({ cfg: mc, stateDir: join(root, 'state'), boat, log: (m) => logs.push(m), isPrivate: async () => true, ...(o.extraUrl ? { extraUrl: o.extraUrl } : {}), ...(o.usage ? { usage: o.usage } : {}), ...(o.now ? { now: o.now } : {}) })
   const ask = () => runs.tryRun({ repo: 'me/app', cfg, suite: cfg.suites.all, args: [], owner: 'c1' })
   const run = async () => {
     const a = await ask()
@@ -231,7 +231,7 @@ test('a lost connection (ssh exit 255) is a host fault: charged, and the shard r
   assert.ok(t.ssh.calls().some((c) => c.at(-1)!.includes('--kill')))
 })
 
-test('a host that is down: the shard is placed again (another host first, then Boat); the run is not failed', async () => {
+test('a host that is down: the shard is placed again (another host first, then Boat); the run is not failed, the host not charged', async () => {
   const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }], shards: [{ name: 'a', units: 1, args: ['ok'] }] })
   // one host down: the shard goes to the other host
   t.ssh.down('h1')
@@ -239,13 +239,210 @@ test('a host that is down: the shard is placed again (another host first, then B
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.match(r.out, /on=h2/)
   assert.match(r.receipt, /placed again: box ssh-h1 did not start/)
-  // both down: tried on each once, then Boat
+  // h1 is known to be down now: not tried again. h2 goes down too: tried once, then Boat
   t.ssh.down('h2')
   r = await t.run()
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.match(r.out, /on=boat/)
-  assert.match(r.receipt, /after a box fault on ssh-h[12]: did not start/)
-  assert.ok(t.runs.pool.boxes().filter((b) => b.name.startsWith('ssh-')).every((b) => b.infraFails >= 1))
+  assert.match(r.receipt, /placed again: box ssh-h2 did not start/)
+  assert.doesNotMatch(r.receipt, /ssh-h1/)
+  // down is not bad: no charge, so a reboot never quarantines a host
+  assert.ok(t.runs.pool.boxes().filter((b) => b.name.startsWith('ssh-')).every((b) => b.infraFails === 0 && b.state === 'idle'))
+  assert.match(t.logs.join('\n'), /box ssh-h1: ssh host down, not charged/)
+})
+
+test('a down host takes no shard and no probe until it answers; the check each minute brings it back (slots cleaned)', async () => {
+  const t = await setup()
+  t.ssh.down('h1')
+  let r = await t.run()
+  assert.match(r.out, /on=boat/)
+  // still down: the next run does not even try it (no new slot prep over ssh)
+  const preps = () => t.ssh.calls().filter((c) => c[0] === 'ssh' && c.at(-1)!.includes('free_gb=')).length
+  const before = preps()
+  r = await t.run()
+  assert.match(r.out, /on=boat/)
+  assert.equal(preps(), before)
+  const v = t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!
+  assert.ok(v.down && v.down.min >= 0, JSON.stringify(v))
+  const p = await t.runs.probeBox('h1')
+  assert.ok('error' in p, 'a down host is not probed')
+  // the check while it is still down: nothing changes
+  await t.runs.sshDownCheck()
+  assert.ok(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.down)
+  // it answers again: the check kills what is left in its slots and the host takes shards
+  t.ssh.down('h1', false)
+  const kills = () => t.ssh.calls().filter((c) => c[0] === 'ssh' && c.at(-1)!.includes('cib/[0-9]*')).length
+  const k0 = kills()
+  await t.runs.sshDownCheck()
+  assert.equal(kills(), k0 + 1)
+  assert.match(t.logs.join('\n'), /box ssh-h1: ssh host answers again after \d+ min; it takes shards again/)
+  assert.equal(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.down, null)
+  r = await t.run()
+  assert.match(r.out, /on=h1/)
+  assert.equal(row(t, 'ssh-h1')!.infraFails, 0)
+})
+
+test('a probe that cannot reach an ssh host marks it down, not charged', async () => {
+  const t = await setup()
+  t.ssh.down('h1')
+  const p = await t.runs.probeBox('h1')
+  assert.ok(!('error' in p) && p.faults.length, JSON.stringify(p))
+  assert.equal(row(t, 'ssh-h1')!.infraFails, 0)
+  assert.ok(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.down)
+})
+
+/** quarantine ssh-h1 now (3 charges), at the test clock */
+const quarantine = (t: Awaited<ReturnType<typeof setup>>) => {
+  for (let i = 0; i < 3; i++) t.runs.pool.charge('ssh-h1', 'test fault')
+  assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
+}
+const MIN = 60_000
+
+test('a quarantined ssh host is rechecked 2 min after its quarantine; a recheck that passes brings it back', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  quarantine(t)
+  assert.deepEqual(t.runs.sshRecheckDue(), [])
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.recheck, { inMin: 2 })
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  const b = row(t, 'ssh-h1')!
+  assert.equal(b.state, 'idle')
+  assert.equal(b.infraFails, 0)
+  assert.equal(b.reason, null)
+  const log = t.logs.join('\n')
+  assert.match(log, /box ssh-h1: back from quarantine: a recheck passed 2 min after it \(was: 3 infra failures in a row; last: test fault\)/)
+  // the recheck probed the host, then killed what was left in its slots
+  assert.ok(t.ssh.calls().some((c) => c.at(-1)!.includes('probe.cpu1')))
+  assert.ok(t.ssh.calls().some((c) => c.at(-1)!.includes('cib/[0-9]*')))
+  const r = await t.run()
+  assert.match(r.out, /on=h1/)
+})
+
+test('a recheck that fails charges nothing and waits twice as long each time: 2, 4, 8, 16, 30, then every 30 min', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  quarantine(t)
+  t.ssh.down('h1')
+  const waits: number[] = []
+  let last = clk.t
+  for (let i = 0; i < 7; i++) {
+    // step a minute at a time until the next recheck runs
+    for (;;) {
+      clk.t += MIN
+      if (t.runs.sshRecheckDue().length) break
+    }
+    waits.push(Math.round((clk.t - last) / MIN))
+    last = clk.t
+    await t.runs.idle()
+    assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
+  }
+  assert.deepEqual(waits, [2, 4, 8, 16, 30, 30, 30])
+  assert.equal(row(t, 'ssh-h1')!.infraFails, 3, 'a recheck never charges')
+  assert.match(t.logs.join('\n'), /box ssh-h1: still quarantined: the recheck failed \(the probe exec failed \(exit 255\)\); next one in 30 min/)
+  // it answers again: the next recheck brings it back
+  t.ssh.down('h1', false)
+  clk.t += 30 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+})
+
+test('a drained quarantined host is never rechecked (the drain is the operator\'s)', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  quarantine(t)
+  assert.ok(!('error' in t.runs.drainBox('h1', 'mine')))
+  clk.t += 60 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), [])
+  assert.equal(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.recheck, null)
+  assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
+  // undrained: rechecked at the next sweep
+  assert.ok(!('error' in t.runs.undrainBox('h1')))
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+})
+
+test('a host back from quarantine 3 times in 24 h is rechecked no more; reset brings it back and starts the count again', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  for (let i = 0; i < 3; i++) {
+    quarantine(t)
+    clk.t += 2 * MIN
+    assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+    await t.runs.idle()
+    assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+    clk.t += MIN
+  }
+  quarantine(t)
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), [])
+  assert.match(t.logs.join('\n'), /box ssh-h1: no more automatic rechecks: back from quarantine 3 time\(s\) in 24 h/)
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.recheck, { stopped: true })
+  clk.t += 3 * 60 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), [], 'stopped for this quarantine')
+  assert.equal(t.runs.resetQuarantine(), 1)
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  quarantine(t)
+  clk.t += 2 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+})
+
+test('a host down 3 times in 60 min (it answers a login but fails the work) is quarantined; the recheck takes over', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t })
+  for (let i = 0; i < 2; i++) {
+    t.runs.sshMarkDown('ssh-h1', 'slot prep exited 255')
+    assert.equal(row(t, 'ssh-h1')!.infraFails, 0)
+    await t.runs.sshDownCheck()
+    clk.t += 10 * MIN
+  }
+  t.runs.sshMarkDown('ssh-h1', 'slot prep exited 255')
+  const b = row(t, 'ssh-h1')!
+  assert.equal(b.state, 'quarantined')
+  assert.match(b.reason!, /ssh host down 3 times in 60 min/)
+  assert.equal(t.runs.boxesView().boxes.find((x) => x.name === 'ssh-h1')!.down, null)
+  // down marks more than 60 min apart never add up
+  const u = await setup({ now: () => clk.t })
+  for (let i = 0; i < 5; i++) {
+    u.runs.sshMarkDown('ssh-h1', 'x')
+    await u.runs.sshDownCheck()
+    clk.t += 31 * MIN
+  }
+  assert.equal(row(u, 'ssh-h1')!.state, 'idle')
+})
+
+test('a late charge on a quarantined host keeps its quarantine time, reason and recheck schedule', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  quarantine(t)
+  const since = row(t, 'ssh-h1')!.since
+  clk.t += MIN
+  t.runs.pool.charge('ssh-h1', 'late')
+  assert.equal(row(t, 'ssh-h1')!.since, since)
+  clk.t += MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), ['ssh-h1'])
+  await t.runs.idle()
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+})
+
+test('recheckFirstMin 0: no recheck; machine config checks the recheck keys', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0; c.ssh.recheckFirstMin = 0 } })
+  quarantine(t)
+  clk.t += 24 * 60 * MIN
+  assert.deepEqual(t.runs.sshRecheckDue(), [])
+  assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
+  assert.deepEqual([MACHINE_DEFAULTS.ssh.recheckFirstMin, MACHINE_DEFAULTS.ssh.recheckMaxMin, MACHINE_DEFAULTS.ssh.recheckMaxReturns], [2, 30, 3])
+  const c = parseMachineConfig({ ssh: { recheckFirstMin: 5, recheckMaxMin: 60, recheckMaxReturns: 0 } }).ssh
+  assert.deepEqual([c.recheckFirstMin, c.recheckMaxMin, c.recheckMaxReturns], [5, 60, 0])
+  assert.throws(() => parseMachineConfig({ ssh: { recheckFirstMin: 10, recheckMaxMin: 5 } }), MachineConfigError)
+  assert.throws(() => parseMachineConfig({ ssh: { recheckMaxReturns: 1.5 } }), MachineConfigError)
+  // only recheckFirstMin above the default cap: the cap rises to it
+  assert.equal(parseMachineConfig({ ssh: { recheckFirstMin: 45 } }).ssh.recheckMaxMin, 45)
+  assert.throws(() => parseMachineConfig({ ssh: { recheckFirstMin: -1 } }), MachineConfigError)
 })
 
 test('a host with too little free disk takes no shard (ssh.minFreeGb)', async () => {
