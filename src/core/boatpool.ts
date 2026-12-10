@@ -585,7 +585,8 @@ export class BoatPool {
 
   quarantine(name: string, why: string) {
     const b = this.d.db.box(name)
-    if (!b) return
+    // already quarantined: keep its since (an ssh host's recheck schedule counts from it) and its reason
+    if (!b || b.state === 'quarantined') return
     this.setState(name, 'quarantined', { reason: why })
     if (b.boatId && b.state !== 'stopped' && !this.isFixed(b)) {
       const id = b.boatId
@@ -593,13 +594,22 @@ export class BoatPool {
     }
   }
 
+  /** One quarantined box usable again, its fail counts cleared: an always-on box (an ssh host) as idle, a Boat box as
+   *  stopped (reconcile fixes a running one). False when it is not quarantined. */
+  unquarantine(name: string): boolean {
+    const b = this.d.db.box(name)
+    if (!b || b.state !== 'quarantined') return false
+    this.setState(name, this.isFixed(b) ? 'idle' : 'stopped', { infraFails: 0, reason: null, holdUntil: null, holdCharges: 0 })
+    this.lastCounted.delete(name)
+    return true
+  }
+
   /** `resources reset boat`: quarantined boxes become usable again (as stopped; reconcile fixes a running one). */
   reset(): number {
     let n = 0
     for (const b of this.boxes()) {
       if (b.state === 'quarantined') {
-        // an always-on box is up: back as idle
-        this.setState(b.name, this.isFixed(b) ? 'idle' : 'stopped', { infraFails: 0, reason: null, holdUntil: null, holdCharges: 0 })
+        this.unquarantine(b.name)
         n++
       } else if (b.infraFails || b.holdUntil != null || b.holdCharges) this.d.db.updateBox(b.name, { infraFails: 0, holdUntil: null, holdCharges: 0 })
       this.lastCounted.delete(b.name)

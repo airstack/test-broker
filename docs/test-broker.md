@@ -369,7 +369,8 @@ test-broker usage [--days N] [--repo owner/name] [--runs] [--json]
   UTC: Boat updated the sandboxes, every packed shard on a box failed within about 3 s (`no exit status`, `upload
   failed: mkdir exited null`), and healthy boxes were quarantined until a manual reset. The log says `infra failure
   within 30s of the last one counted: one failure with it`. An I/O fault (a box's own fault) counts at once. No
-  automatic recheck of a quarantined box: `test-broker reset` still clears quarantine.
+  automatic recheck of a quarantined Boat box (a recheck would cost a resume): `test-broker reset` still clears
+  quarantine. A quarantined ssh host is rechecked on its own (see ssh hosts, Recheck).
 - The output of such a fallback has one `RESULT:` line, from the run here: `RESULT: LOCAL-PASS (local fallback; Boat
   run <run> not started)` (or `LOCAL-FAIL`), and the exit code is the run's. `LOCAL-` keeps a script that reads
   `RESULT: PASS|FAIL` as a gate result from taking a local fallback for one (#31). The not-started Boat receipt says
@@ -457,6 +458,8 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `mode` | `off` (default): no host is used. `trial`: only a share of the runs puts its shards on the hosts first; the rest run on Boat as before. `on`: every run puts its shards on the hosts first, then on Boat. |
 | `trialShare` | `trial`: the share of runs (0-1, default 0.2) that use the hosts, spread evenly (0.2: every 5th run). |
 | `minFreeGb` | a shard does not start on a host with less free disk in the home (default 10). It goes to another host or Boat. |
+| `recheckFirstMin`, `recheckMaxMin` | a host quarantined for its infra failures is rechecked `recheckFirstMin` (default 2) minutes after its quarantine, then after twice as long each time, up to `recheckMaxMin` (default 30), then every `recheckMaxMin`. `recheckFirstMin` 0: no recheck (only `test-broker reset`). |
+| `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and quarantined again is not rechecked any more: `test-broker reset` only. 0: no limit. |
 | `sshBin`, `scpBin` | the `ssh` and `scp` commands (default `ssh`, `scp`). |
 | `hosts[].name` | 1-31 lowercase letters, digits or `-`. The host's box is `ssh-<name>`. |
 | `hosts[].host` | an ssh alias (`~/.ssh/config`) or a host name, such as a Tailscale name. |
@@ -501,15 +504,31 @@ Boat only. The daemon reads the config at start: restart it after a change (`sys
   checkouts and the package caches stay: warm on purpose. The wrapper kills the slot's group again when the script
   ends. Every kill of a slot's group also removes the slot's RAM scratch, `/dev/shm/cib-<name>-<slot>` (airship's
   remote script keeps its `TMPDIR` there), so an idle slot holds no RAM. Containers a suite starts are the remote script's to remove (test-broker does not touch Docker).
-- **Faults.** A lost connection (ssh exits 255, or no exit status) is a **host fault**: the host is charged, the
-  slot's group is killed, and the shard runs again on another host or on Boat (the box-fault path). A host that does
-  not answer, or has too little free disk, before the shard runs: charged, and the shard is placed again on another
-  host, then Boat; the run is not failed for it. Infra exit codes, I/O faults, OOM kills, hangs, stale trees and
+- **Faults.** A lost connection while a shard runs (ssh exits 255, or no exit status) is a **host fault**: the host
+  is charged, the slot's group is killed, and the shard runs again on another host or on Boat (the box-fault path). A
+  host with too little free disk, or another slot prep fault, before the shard runs: charged, and the shard is placed
+  again on another host, then Boat; the run is not failed for it.
+- **Down.** A host that does not answer the slot prep or a probe (ssh exits 255: a reboot, a network fault) is
+  **down**, not bad: it is **not charged**, the shard is placed again as above, and the host takes no shard and no
+  probe until it answers. The sweep tries it every minute: with nothing of ours on it, the call also kills what is
+  left in its slots (it may have rebooted, or kept a shard running while it could not be reached). The log says `box
+  ssh-<name>: ssh host down, not charged (…)` and then `ssh host answers again after <n> min`. `test-broker boxes`
+  shows `down for <n> min`. A host down 3 times in 60 min accepts a login but fails the work (dropped sessions, a
+  broken login): it is quarantined, and the recheck below takes over. Seen 2026-12-10 14:06 UTC: the provider powered devops2 off and on (about 7 min); 3
+  shards failed their slot prep over ssh within 65 s, and the host stayed quarantined until a manual reset. Infra exit codes, I/O faults, OOM kills, hangs, stale trees and
   incomplete installs work as on a Boat box. Charges follow the same rules (`infraFailLimit` 3 in a row,
   `boat.infraFailWindowSec`). A test command that exits 255 itself looks like a lost connection: it runs once more
   elsewhere, then the receipt says `it may be the tests, not the boxes`.
 - **Quarantine** takes a host out of use. It is never stopped or deleted. `test-broker reset` brings it back (as
-  idle).
+  idle). A host is quarantined only for its infra failures; an operator takes a host out with a **drain**.
+- **Recheck.** A quarantined host that is not drained comes back on its own: `ssh.recheckFirstMin` (2) minutes after
+  its quarantine the sweep probes it (CPU, disk, free space, `git`, the ssh call itself) and kills what is left in its
+  slots. Both pass: the host is idle again, its fail counts cleared (log: `back from quarantine: a recheck passed <n>
+  min after it (was: …)`). Else it stays quarantined, nothing is charged, and the next recheck waits twice as long, up
+  to `recheckMaxMin` (30), then every 30 min: 2, 4, 8, 16, 30, 30, … A host back `recheckMaxReturns` (3) times in
+  24 h and quarantined again is rechecked no more (log: `no more automatic rechecks`) until `test-broker reset`, which
+  also starts its count again. `test-broker boxes` shows `recheck in <n> min`. The count of returns is kept in
+  memory: a restart of test-brokerd starts it again.
 - **Drains.** `test-broker box drain ssh-<name>` (or `<name>`): no new shards; the host is kept (never deleted) until
   `test-broker box undrain`. A retire for speed drains it the same way.
 - **Probes and speed.** An idle host is probed over ssh like an idle Boat box (after `probeIdleSec`, then every

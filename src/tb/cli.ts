@@ -445,7 +445,7 @@ async function cmdReset(argv: string[]): Promise<number> {
 type BoxesView = {
   speed: { mode: string; slowAt: number; clearAt: number; retireAfterMin: number; maxRetirePerDay: number; minSamples: number; stealSlowPct?: number }
   retiredToday: number
-  boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null; kind?: 'ssh'; host?: string; unitsUsed?: number; units?: number }[]
+  boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null; kind?: 'ssh'; host?: string; unitsUsed?: number; units?: number; down?: { min: number; why: string } | null; recheck?: { inMin: number } | { stopped: true } | null }[]
 }
 
 export function boxesText(v: BoxesView): string {
@@ -459,6 +459,8 @@ export function boxesText(v: BoxesView): string {
       b.slow ? `slow${b.slowMin != null ? ` for ${b.slowMin} min` : ''}` : '',
       b.drain ? `drained (${b.drain.by}: ${b.drain.reason})` : '',
       b.infraFails ? `${b.infraFails} infra fail(s)` : '',
+      b.down ? `down for ${b.down.min} min (no answer over ssh; checked every minute)` : '',
+      b.recheck ? ('stopped' in b.recheck ? 'no more automatic rechecks (test-broker reset)' : b.recheck.inMin ? `recheck in ${b.recheck.inMin} min` : 'recheck due') : '',
       b.probing ? 'probing now' : '',
     ].filter(Boolean).join('; ')
     const p = b.probe
