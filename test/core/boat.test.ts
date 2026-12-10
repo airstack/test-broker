@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { CliBoat, KEEP_OUT } from '../../src/core/boat.ts'
+import { BoatOffError, CliBoat, KEEP_OUT, offBoat } from '../../src/core/boat.ts'
 
 // A stub `boat` binary: logs its argv to calls.log and prints canned output per subcommand.
 function stub(script: string): { bin: string; calls: () => string[] } {
@@ -91,4 +91,14 @@ sys.stdout.write(json.dumps({"type":"exit","exitCode":0})+"\\n")'`)
   assert.equal(streamed, 48 * 65536 + 3)
   assert.ok(r.out.length <= KEEP_OUT, `kept ${r.out.length}`)
   assert.ok(r.out.endsWith('END'))
+})
+
+test('offBoat: every call rejects with BoatOffError and the why; no plan', async () => {
+  const b = offBoat('boat.enabled is false')
+  assert.equal(b.plan, undefined)
+  const calls: Promise<unknown>[] = [
+    b.list(), b.envInfo('e'), b.envCreate('e'), b.envMakeSafe('e'), b.starts(), b.create({ name: 'n', size: 'small', environment: 'e', ttlSec: 1 }), b.resume('i'), b.hydrated('i'),
+    b.stop('i'), b.delete('i'), b.extend('i', 1), b.scp('a', 'i', 'b'), b.download('i', 'a', 'b'), b.rename('i', 'n'), b.exec('i', 'true'),
+  ]
+  for (const p of calls) await assert.rejects(p, (e) => e instanceof BoatOffError && (e as Error).message === 'Boat is off on this machine: boat.enabled is false')
 })

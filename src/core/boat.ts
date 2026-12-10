@@ -305,3 +305,20 @@ export class CliBoat implements Boat {
     return { code: st.exitCode ?? null, out: tail(out), ...(st.unauthorized ? { unauthorized: true } : {}), ...(st.notReady ? { notReady: st.notReady } : {}) }
   }
 }
+
+/** a call on a Boat that is off on this machine (offBoat) */
+export class BoatOffError extends Error {}
+
+/**
+ * The Boat of a machine where Boat is off (no CLI, or turned off): every call rejects with BoatOffError, and there is
+ * no `plan`. Nothing reaches a `boat` process. `why`: why Boat is off.
+ */
+export function offBoat(why: string): Boat {
+  const no = async (): Promise<never> => {
+    throw new BoatOffError(`Boat is off on this machine: ${why}`)
+  }
+  return {
+    list: no, envInfo: no, envCreate: no, envMakeSafe: no, starts: no, create: no, resume: no, hydrated: no, stop: no, delete: no, extend: no,
+    scp: no, download: no, rename: no, exec: no,
+  }
+}
