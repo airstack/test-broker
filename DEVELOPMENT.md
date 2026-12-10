@@ -52,7 +52,7 @@ Core (`src/core/`):
 |---|---|
 | `boat.ts` | the `Boat` interface and the Boat CLI wrapper (`CliBoat`) |
 | `frames.ts` | turns `boat exec` JSON frames back into output and an exit code |
-| `boatpool.ts` | a broker's own Boat pool: `setState`, `place`, budget, reconcile, idle stop, quarantine; reads `PoolCfg` |
+| `boatpool.ts` | a broker's own Boat pool: `setState`, `place`, budget, reconcile, idle stop, quarantine, `resetBox`; reads `PoolCfg`; hooks `fixed` (not Boat's boxes) and `keep` (never deleted) |
 | `boxes-db.ts` | the boxes table: `BoxTable` (on any open SQLite file), `BoxesDb` (a file with just that table), `BoxStore` |
 | `clikit.ts` | the CLI kit: a command table, the pre-scan for the command path, standard parsing (`util.parseArgs`, our own checks, "Did you mean"), raw commands, grouped help for 100 columns, color per stream, `--json` errors |
 | `boat-commands.ts` | the shell commands run on a box: run a shard through the wrapper, kill a slot, the seed probe, artifacts |
@@ -70,9 +70,9 @@ test-broker (`src/tb/`):
 | `cli.ts` | the `test-broker` client's entry point: the command table (from `cmd/*.ts`), handed to the kit; re-exports what other modules and tests import |
 | `cmd/run.ts` | the Run tests group: `run` (ask, then run here, follow the remote run, or exit 75; signals; the result file `test-broker-result/1`, one outcome per exit path), `ask`, `hint` |
 | `cmd/runs.ts` | the Runs group: `status` (text and `--json`), `logs`, `cancel`, `usage` |
-| `cmd/box.ts` | the Boxes group: `box list`, `box reset --all`, `box probe`, and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
+| `cmd/box.ts` | the Boxes group: `box list`, `box show`, `box pause`, `box resume`, `box reset <box>` / `--all`, `box probe`, and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
 | `cmd/common.ts` | shared by the commands: `Conn` (the socket), the lenient `parseFlags`, the server-down answers, `request` |
-| `boxstate.ts` | one state model for a box (`boxView`: the state shown and every reason it is out) and `usable` / `recheckUsable`, which every placement, probe and recheck asks |
+| `boxstate.ts` | one state model for a box (`boxView`: the state shown and every reason it is out, with until when) and `usable` / `recheckUsable` / `probeUsable`, which every placement, probe and recheck asks |
 | `version.ts` | the installed release (`VERSION`) |
 | `main.ts` | test-brokerd: the machine config, the broker, the socket |
 | `server.ts` | the unix socket: newline-delimited JSON; a connection holds its lease until it closes |
@@ -86,7 +86,7 @@ test-broker (`src/tb/`):
 | `steer.ts` | steering heavy runs (sameTree, sameCode, perWorktree (log only), budget) |
 | `eta.ts` | how long a shard takes (the queue's waits, the start cost) |
 | `warm.ts` | the warm pool's target |
-| `boxspeed.ts`, `probe.ts` | box speed scores, idle-box probes, box flags (drains) |
+| `boxspeed.ts`, `probe.ts` | box speed scores, idle-box probes, box flags (drains, pauses, `scoreFrom`) |
 | `ssh-hosts.ts` | ssh hosts (#42): their rows in the pool (`ssh-<name>`, never started, stopped or deleted), their room, trial picks, and the Boat interface that sends `ssh:` ids over ssh |
 | `outage.ts` | the Boat outage pause |
 | `housekeep.ts` | the state dir's disk use (compress, delete, seeds) |
