@@ -1776,7 +1776,8 @@ export class BoatRuns implements BoatSide, Runs {
     const env = this.envOf(o.cfg)
     const gate = await this.poolGate(env)
     if ('none' in gate) return gate.none
-    const rules = suite ? this.boxRules(gate, suite) : gate
+    // the suite's box rules, as in waitForBox: usable (never a paused or drained box) also when the suite is gone
+    const rules = this.boxRules(gate, suite ?? ({} as Suite))
     const only: BoxFilter = { ...rules, allow: (b) => b.name !== from && !run.badStarts.has(b.name) && rules.allow(b) }
     const sizes = this.d.cfg.boat.sizes as string[]
     // from an ssh host: the Boat size the shard asks for
@@ -2541,15 +2542,17 @@ export class BoatRuns implements BoatSide, Runs {
   /**
    * `box pause`: no new shards, no probes on the sweep and no rechecks until `until` (null: until `box resume`). Shards
    * on it finish; a claim waiting for it gives up at once (and is placed elsewhere). A Boat box is never deleted for a
-   * pause and keeps its place under maxBoxes (PoolDeps.keep). Pausing a paused box updates its until and reason.
+   * pause and keeps its place under maxBoxes (PoolDeps.keep). Pausing a paused box updates its until, and its reason
+   * when one is given.
    */
   pauseBox(q: string, until: number | null, reason: string | null): { box: string; until: number | null; view: BoxView } | { error: string } {
     const b = this.findBox(q)
     if ('error' in b) return b
     const now = this.d.now()
     if (until != null && (!Number.isFinite(until) || until <= now)) return { error: `the pause of ${b.name} would end in the past` }
-    const why = reason?.trim().slice(0, 300) || null
     const was = this.flags.pause(b.name)
+    // a pause again with no --reason keeps the reason it had (`box pause X --for 4h` to extend it)
+    const why = reason?.trim().slice(0, 300) || was?.reason || null
     this.flags.setPause(b.name, { at: was?.at ?? now, until, reason: why })
     const w = this.claims.get(b.name)
     if (w) this.giveUp(w, `box ${b.name} is paused`)

@@ -2646,6 +2646,12 @@ test('pause: a claim waiting for the box gives up at once and is placed again th
   // both paused boxes are still there, not deleted, and still paused
   assert.deepEqual([t.runs.pool.d.db.box(busy)?.state, t.runs.pool.d.db.box(stopped)?.state], ['idle', 'stopped'])
   assert.ok(t.runs.flags.pause(busy) && t.runs.flags.pause(stopped))
+  // a pause again with no reason (to set an end) keeps the reason; a new reason replaces it
+  const until = Date.now() + 3_600_000
+  assert.ok(!('error' in t.runs.pauseBox(busy, until, null)))
+  assert.deepEqual([t.runs.flags.pause(busy)?.reason, t.runs.flags.pause(busy)?.until], ['OS updates', until])
+  assert.ok(!('error' in t.runs.pauseBox(busy, null, 'disk swap')))
+  assert.equal(t.runs.flags.pause(busy)?.reason, 'disk swap')
 })
 
 test('pause: a paused Boat box counts toward maxBoxes and is never deleted (make room, stoppedDeleteHours, evict); not in the warm target', async () => {

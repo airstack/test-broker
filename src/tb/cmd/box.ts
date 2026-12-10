@@ -211,7 +211,7 @@ export async function cmdBoxProbe(ctx: Ctx): Promise<number> {
 
 /** `box drain` (old): note, then the old behavior exactly */
 export function cmdDrainAlias(ctx: Ctx): Promise<number> {
-  note('box drain', 'box pause', ' (a pause never deletes a box)')
+  note('box drain', 'box pause', ' (a pause by itself never deletes a box)')
   return cmdBox(['drain', ...ctx.argv])
 }
 

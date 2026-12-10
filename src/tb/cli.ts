@@ -140,7 +140,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['box', 'pause'], group: 'Boxes', usage: 'box pause <box>',
     summary: 'take it out of rotation (--for 2h, --reason)',
-    description: 'The box takes no new shards; shards on it finish. A shard waiting for it is placed elsewhere at once. The sweep does not probe it and a quarantined one is not rechecked; `box probe` still works on it (to check a host after updates). A pause never deletes a box: a paused Boat box keeps its place under boat.maxBoxes and stops when idle as usual. Without --for it lasts until `box resume`. Pausing a paused box sets its end and reason again.',
+    description: 'The box takes no new shards; shards on it finish. A shard waiting for it is placed elsewhere at once. The sweep does not probe it and a quarantined one is not rechecked; `box probe` still works on it (to check a host after updates). A pause by itself never deletes a box: a paused Boat box keeps its place under boat.maxBoxes and stops when idle as usual (a drain still deletes it once free). Without --for it lasts until `box resume`. Pausing a paused box sets its end again, and its reason when --reason is given.',
     args: [{ name: 'box', required: true }],
     flags: [
       { name: 'for', type: 'string', value: 'duration', summary: 'end the pause after this long: 90s, 30m, 2h, 1d or minutes (at most 30d)' },
