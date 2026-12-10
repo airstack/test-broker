@@ -11,6 +11,7 @@ import { cmdAsk, cmdHint, cmdRun, EXIT_ADVISED, EXIT_BUSY } from './cmd/run.ts'
 import { cmdSimple, cmdUsage, USAGE_HELP } from './cmd/runs.ts'
 import { cmdServerCtl, cmdServerLogs, cmdServerReload, cmdServerRun, cmdServerStatus } from './cmd/server.ts'
 import { cmdServerInstall, cmdServerUninstall } from './cmd/install.ts'
+import { cmdComplete, cmdCompletion } from './cmd/complete.ts'
 
 // what other modules and the tests import from here (spec §3.2)
 export { askExit, EXIT_ADVISED, EXIT_BUSY, fallbackCpus, parseTtl, peekText } from './cmd/run.ts'
@@ -28,7 +29,7 @@ const usageDocs = USAGE_HELP.slice(USAGE_HELP.indexOf('Units:'))
 
 export const COMMANDS: Command[] = [
   {
-    path: ['run'], group: 'Run tests', usage: 'run <suite> -- <cmd>', parse: 'raw', rawGlobals: 'self',
+    path: ['run'], group: 'Run tests', usage: 'run <suite> -- <cmd>', parse: 'raw', rawGlobals: 'self', args: [{ name: 'suite', complete: 'suite' }], rest: true,
     summary: `run a suite here or on remote boxes (exit ${EXIT_BUSY} busy, ${EXIT_ADVISED} advised against)`,
     synopsis: 'run [options] <suite> [suite args…] -- <command…>',
     description: `Asks test-brokerd, then: runs <command> here with TEST_BROKER_CPUS set (holding the lease until it exits), or follows the remote run (suite args go to its passArgs shards), or exits ${EXIT_BUSY} with why (busy), or exits ${EXIT_ADVISED} with the repo's advice (a heavy run steered off; TEST_BROKER_CONFIRM="<why>" runs it anyway). Here or remote: a suite with remote shards runs on remote boxes (Boat sandboxes or ssh hosts) when one is free, else here; --here keeps it on this machine. Server down: runs <command> directly; server up but no answer in 60s (or an error): runs it directly with TEST_BROKER_CPUS at a quarter of the machine. A remote run that does not start runs here instead and prints RESULT: LOCAL-PASS|LOCAL-FAIL; a heavy suite does not: it exits ${EXIT_BUSY} (TEST_BROKER_LOCAL_FALLBACK=1 lets it run here). --cpus, --force-load, --json and -f/--follow work before or after the suite name; after it, any other argument is a suite arg. --here, --result-file, --no-color and -h work before the suite name only.`,
@@ -68,7 +69,7 @@ export const COMMANDS: Command[] = [
     handler: cmdRun,
   },
   {
-    path: ['ask'], group: 'Run tests', usage: 'ask <suite>', parse: 'raw', synopsis: 'ask [options] <suite>',
+    path: ['ask'], group: 'Run tests', usage: 'ask <suite>', parse: 'raw', synopsis: 'ask [options] <suite>', args: [{ name: 'suite', complete: 'suite' }],
     summary: 'what a run would get now; takes nothing',
     description: 'A peek: what a run would get now, here and on the remote boxes (per shard: now, a wait for a busy box, a resume or a create, and its usual time), the pool, today\'s budget and the steering checks. Takes no lease, no claim and starts nothing: use it to decide whether to run a heavy suite now or batch more changes first. --cpus, --force-load and --json work before or after the suite name; --here before it only, as for run.',
     flags: [
@@ -139,7 +140,7 @@ export const COMMANDS: Command[] = [
     path: ['box', 'show'], group: 'Boxes', usage: 'box show <box>',
     summary: 'one box in detail, with its recent events',
     description: 'One box: the state you see and every reason it is out, where it is (its Boat id, or the ssh host and its slots), units and RAM in use, its speed and probe scores, CPU steal, fail counts and the last reason, a pause or a drain, the next recheck, and its last 20 events (state changes and probes, newest first). <box>: its name, its Boat id, or the end of its name (devops2 finds ssh-devops2).',
-    args: [{ name: 'box', required: true }],
+    args: [{ name: 'box', required: true, complete: 'box' }],
     flags: [{ ...json, summary: 'the whole object as JSON' }],
     examples: [{ cmd: 'test-broker box show devops2', what: 'the ssh host ssh-devops2 in detail' }],
     exits: [{ code: 0, what: 'done' }, { code: 1, what: 'no such box, or the name matches more than one' }, { code: 2, what: 'bad arguments' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (restart it)' }],
@@ -149,7 +150,7 @@ export const COMMANDS: Command[] = [
     path: ['box', 'pause'], group: 'Boxes', usage: 'box pause <box>',
     summary: 'take it out of rotation (--for 2h, --reason)',
     description: 'The box takes no new shards; shards on it finish. A shard waiting for it is placed elsewhere at once. The sweep does not probe it and a quarantined one is not rechecked; `box probe` still works on it (to check a host after updates). A pause by itself never deletes a box: a paused Boat box keeps its place under boat.maxBoxes and stops when idle as usual (a drain still deletes it once free). Without --for it lasts until `box resume`. Pausing a paused box sets its end again, and its reason when --reason is given.',
-    args: [{ name: 'box', required: true }],
+    args: [{ name: 'box', required: true, complete: 'box' }],
     flags: [
       { name: 'for', type: 'string', value: 'duration', summary: 'end the pause after this long: 90s, 30m, 2h, 1d or minutes (at most 30d)' },
       { name: 'reason', type: 'string', value: 'text', summary: 'why, for box list and the log' },
@@ -166,7 +167,7 @@ export const COMMANDS: Command[] = [
     path: ['box', 'resume'], group: 'Boxes', usage: 'box resume <box>',
     summary: 'put it back in rotation',
     description: 'Ends a pause (also a drain made with the old `box drain`). The box takes shards again. An automatic drain (retire, hang, install) and a quarantine stay: see box reset.',
-    args: [{ name: 'box', required: true }],
+    args: [{ name: 'box', required: true, complete: 'box' }],
     flags: [{ ...json, summary: 'the reply as JSON: box, was (the pause, or null)' }],
     examples: [{ cmd: 'test-broker box resume devops2', what: 'put ssh-devops2 back' }],
     exits: [{ code: 0, what: 'resumed (also: it was not paused, with a note)' }, { code: 1, what: 'no such box, or the name matches more than one' }, { code: 2, what: 'bad arguments' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (restart it)' }],
@@ -176,7 +177,7 @@ export const COMMANDS: Command[] = [
     path: ['box', 'reset'], group: 'Boxes', usage: 'box reset <box> | --all', synopsis: 'box reset <box> [--drain] | --all [--json]',
     summary: 'clear a quarantine and fail counts (--drain: an automatic drain)',
     description: 'One box: its quarantine, its fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start again). With --drain, also its automatic drain (retire, hang, install), with no probe: its slow mark and its timeout, steal, hang and install-fault counts go, and its speed counts only shards and probes from now on; an ssh host is cleaned before its next shard (its slots killed; after an install drain, the installs of its repo reset); a Boat box is kept only if it still has work (a drained Boat box is deleted once free). --all: every quarantined box (a Boat box as stopped, an ssh host as idle), and every box\'s fail counts and recheck counts. It does not end a pause (box resume ends it, and a drain made with the old box drain). Without --drain an automatic drain stays (an ssh host\'s comes back by a recheck).',
-    args: [{ name: 'box' }],
+    args: [{ name: 'box', complete: 'box' }],
     flags: [{ name: 'drain', type: 'boolean', summary: 'also remove its automatic drain (retire, hang, install)' }, { name: 'all', type: 'boolean', summary: 'every quarantined box' }, json],
     examples: [
       { cmd: 'test-broker box reset devops2', what: 'clear the quarantine of ssh-devops2' },
@@ -190,7 +191,7 @@ export const COMMANDS: Command[] = [
     path: ['box', 'probe'], group: 'Boxes', usage: 'box probe <box>',
     summary: 'run a speed and health check now',
     description: 'A speed and health check of an idle running box now (about 15 s; a stopped box is not started for it). It works on a paused box too: check a host after updates, then box resume. <box>: its name, its Boat id, or the end of its name. test-brokerd probes idle boxes itself after each start and every 30 min.',
-    args: [{ name: 'box', required: true }],
+    args: [{ name: 'box', required: true, complete: 'box' }],
     flags: [json],
     exits: [{ code: 0, what: 'healthy' }, { code: 1, what: 'a fault, or no such box' }, { code: 2, what: 'bad arguments, or the server is not running' }],
     handler: cmdBoxProbe,
@@ -225,7 +226,7 @@ export const COMMANDS: Command[] = [
     path: ['box', 'remove'], group: 'Boxes', usage: 'box remove <box>',
     summary: 'take an ssh host out of the config',
     description: 'Removes an ssh host from the machine config and reloads the server: the host takes no new shard and goes once no shard of ours is on it. <box>: ssh-<name> or <name>. The last host: ssh.mode is set to off. A Boat box is refused (the pool manages Boat boxes: box pause keeps one out). The file is written as box add ssh writes it.',
-    args: [{ name: 'box', required: true }],
+    args: [{ name: 'box', required: true, complete: 'box' }],
     flags: [{ name: 'dry-run', type: 'boolean', summary: 'print the new ssh part of the config; write nothing' }, json],
     exits: [{ code: 0, what: 'removed (and reloaded, when the server reads this file)' }, { code: 1, what: 'no such ssh host, a Boat box, the file changed meanwhile, or the reload failed' }, { code: 2, what: 'bad arguments' }],
     handler: cmdBoxRemove,
@@ -261,6 +262,24 @@ export const COMMANDS: Command[] = [
     flags: [{ ...json, summary: 'a JSON list: [{ check, status, detail, fix }]' }],
     exits: [{ code: 0, what: 'no check failed (warns allowed)' }, { code: 1, what: 'a check failed' }],
     handler: cmdDoctor,
+  },
+  {
+    path: ['completion'], group: 'Setup', usage: 'completion <shell>',
+    summary: 'print a shell completion script (bash, zsh, fish)',
+    description: 'Prints a completion script for bash, zsh or fish, made from this command table: the commands, their flags, box names (from the server, only when it answers within half a second) and suite names (from this repo\'s .test-broker.json). Make it again after an upgrade.',
+    args: [{ name: 'shell', required: true, choices: ['bash', 'zsh', 'fish'] }],
+    examples: [
+      { cmd: 'test-broker completion bash > ~/.local/share/bash-completion/completions/test-broker', what: 'bash: loaded in each new shell' },
+      { cmd: 'test-broker completion zsh > "${fpath[1]}/_test-broker"', what: 'zsh: a dir on $fpath (compinit loads it)' },
+      { cmd: 'test-broker completion fish > ~/.config/fish/completions/test-broker.fish', what: 'fish' },
+    ],
+    exits: [{ code: 0, what: 'done' }, { code: 2, what: 'no such shell' }],
+    handler: cmdCompletion,
+  },
+  {
+    path: ['__complete'], group: 'Setup', hidden: true, summary: 'values for shell completion (box, suite)',
+    args: [{ name: 'kind', required: true }],
+    handler: cmdComplete,
   },
   {
     path: ['server', 'run'], group: 'Server',
