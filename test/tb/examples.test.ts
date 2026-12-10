@@ -66,11 +66,13 @@ test('examples/remote.sh works on a fake box: bundle, worktree, tree check, npm 
   const bin = join(root, 'bin')
   mkdirSync(bin)
   const log = join(root, 'npm.log')
-  writeFileSync(join(bin, 'npm'), `#!/usr/bin/env bash\necho "npm $* | $(cat a.txt) | tmp=$TMPDIR" >> ${JSON.stringify(log)}\n[ "$1" = test ] && exit "\${NPM_RC:-0}"\nexit 0\n`)
+  writeFileSync(join(bin, 'npm'), `#!/usr/bin/env bash\necho "npm $* | $(cat a.txt) | tmp=$TMPDIR | cpus=$CPUS | tbcpus=\${TEST_BROKER_CPUS:-unset}" >> ${JSON.stringify(log)}\n[ "$1" = test ] && exit "\${NPM_RC:-0}"\nexit 0\n`)
   chmodSync(join(bin, 'npm'), 0o755)
-  const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CIB_REPO: 'me/app', CIB_SHA: sha, CIB_SLOT: '0', CIB_BUNDLE: bundle, CIB_DIRTY: '1', CIB_MIN_FREE_GB: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
+  const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CIB_REPO: 'me/app', CIB_SHA: sha, CIB_SLOT: '0', CIB_BUNDLE: bundle, CIB_DIRTY: '1', CIB_MIN_FREE_GB: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } as NodeJS.ProcessEnv
+  // a box never has it (this test may itself run under test-broker run)
+  delete env.TEST_BROKER_CPUS
   const run = (args: string[], more: Record<string, string> = {}) => spawnSync('bash', [join(slot, 'remote.sh'), sha, ...args], { encoding: 'utf8', env: { ...env, ...more } })
-  let r = run(['unit', '--grep', 'x y'])
+  let r = run(['unit', '--grep', 'x y'], { CIB_CPUS: '3' })
   assert.equal(r.status, 0, r.stdout + r.stderr)
   assert.match(r.stdout, /=== \[\d+s\] checkout [0-9a-f]{12} \(uncommitted changes\)/)
   assert.match(r.stdout, /cib-wrap: tree verified: HEAD [0-9a-f]{12}/)
@@ -79,7 +81,7 @@ test('examples/remote.sh works on a fake box: bundle, worktree, tree check, npm 
   assert.equal(readFileSync(join(wt, 'a.txt'), 'utf8'), 'under test\n')
   let calls = readFileSync(log, 'utf8').trim().split('\n')
   assert.equal(calls.length, 2)
-  assert.match(calls[0], /^npm ci --no-audit --no-fund \| under test \| tmp=.*cib-me__app-0$/)
+  assert.match(calls[0], /^npm ci --no-audit --no-fund \| under test \| tmp=.*cib-me__app-0 \| cpus=3 \| tbcpus=unset$/)
   assert.match(calls[1], /^npm run test:unit -- --grep x y \| under test/)
   // again in the same slot (a reused box): the tests' failure is the exit code; a leftover file is gone
   writeFileSync(join(wt, 'leftover.txt'), 'x')
@@ -89,6 +91,15 @@ test('examples/remote.sh works on a fake box: bundle, worktree, tree check, npm 
   assert.ok(!existsSync(join(wt, 'leftover.txt')) && !existsSync(join(wt, 'test-results')))
   calls = readFileSync(log, 'utf8').trim().split('\n')
   assert.match(calls[calls.length - 1], /^npm test -- \| under test/)
+  // no CIB_CPUS (a Boat box without packing): CPUS is the box's nproc
+  const nproc = execFileSync('nproc', { encoding: 'utf8' }).trim()
+  assert.match(calls[calls.length - 1], new RegExp(`\\| cpus=${nproc} \\| tbcpus=unset$`))
+  // a test exit test-broker keeps for itself (97, 98, 255) becomes 1
+  for (const rc of ['97', '98', '255']) {
+    r = run(['test'], { NPM_RC: rc })
+    assert.equal(r.status, 1, `${rc}: ${r.stdout}`)
+    assert.match(r.stdout, new RegExp(`the tests exited ${rc}, a code test-broker keeps for itself: exit 1 instead`))
+  }
   // a box with no clone: infra exit 90; no node: 89; an unknown mode: 2
   r = run(['test'], { HOME: join(root, 'empty') })
   assert.equal(r.status, 90, r.stdout)

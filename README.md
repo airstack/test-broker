@@ -91,7 +91,8 @@ test-broker completion zsh > "${fpath[1]}/_test-broker"                         
 test-broker completion fish > ~/.config/fish/completions/test-broker.fish              # fish
 ```
 
-Open a new shell after. Make the script again after an upgrade.
+Open a new shell after. Make the script again after an upgrade. The tests run the bash script; the zsh and fish
+scripts are only checked for syntax where those shells are installed (please report problems).
 
 ## Quick start
 

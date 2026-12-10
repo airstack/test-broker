@@ -18,7 +18,10 @@
 #        CIB_BUNDLE   the run's code as a git bundle; its one ref is refs/cib/snap (always set by test-broker)
 #        CIB_BASE     a commit the bundle is built against (it is in the clone already); may be empty
 #        CIB_DIRTY    1: the code has uncommitted changes; 0: a clean commit
-#        CIB_CPUS, CIB_MEM_MB    what this shard may use; TEST_BROKER_CPUS is set too
+#        CIB_CPUS, CIB_MEM_MB    the CPUs and RAM (MB) this shard may use: always set on an ssh host, on a Boat box
+#                     only with boat.packing (else the shard has the whole box). TEST_BROKER_CPUS is NOT set on a
+#                     box (the client sets it only for a run here): this script sets CPUS (CIB_CPUS, else nproc) for
+#                     the test command to size its workers with.
 #
 # Before this script runs, the wrapper (cib-wrap.sh, in the same dir) puts the repo's history into the clone
 # ~/cib/repos/<owner>__<name> when the box lacks it (the "seed"). Code reaches a box ONLY as bundles: the box needs no
@@ -29,8 +32,10 @@
 # against the box and runs the shard on another one:
 #   89 no node or npm on the box     90 no clone or worktree     91 the bundle does not fetch
 #   92 the checkout fails            96 not enough free disk
-# 98 is the wrapper's (a stale file in the checkout). A failed `npm ci` exits 93, which is NOT in that list: a branch
-# can break its own install (a bad version pin), and that is a test failure, not a box fault.
+# Reserved: test-broker gives 97 (a run it gave up on), 98 (the wrapper: a stale file in the checkout) and 255 (ssh
+# lost the connection) their own meaning, so this script never exits with them for a test result: a test command
+# that ends with one of them exits 1 instead. A failed `npm ci` exits 93, which is NOT in the infra list: a branch can
+# break its own install (a bad version pin), and that is a test failure, not a box fault.
 #
 # Boxes are reused across runs, commits and repos: every step here is idempotent. Lines `=== [<n>s] <step>` give the
 # time of each step; test-broker reads them for its run report.
@@ -112,6 +117,9 @@ bash "$HERE/cib-wrap.sh" --verify-tree "$WT" "$SHA" || exit 98
 export TMPDIR="${CIB_SHM_DIR:-/dev/shm}/cib-$NAME-$SLOT"
 rm -rf "$TMPDIR" && mkdir -p "$TMPDIR"
 export TEST_PORT_BASE=$((8700 + 20 * SLOT))
+# the CPUs to size the test workers with (TEST_BROKER_CPUS is not set on a box); use it in your test config, for
+# example vitest's --maxWorkers="$CPUS"
+export CPUS=${CIB_CPUS:-$(nproc)}
 
 # --- install: npm ci decides from package-lock.json, not from a stamp file (test-broker may remove node_modules
 # after an incomplete install, and then expects a full one)
@@ -126,5 +134,7 @@ case "$MODE" in
   e2e) phase "npm run test:e2e $*"; npm run test:e2e -- "$@"; RC=$? ;;
   *) echo "unknown mode: $MODE"; RC=2 ;;
 esac
+# 97, 98 and 255 are test-broker's own (see the top): a test command's must not pass for one of them
+case "$RC" in 97 | 98 | 255) echo "the tests exited $RC, a code test-broker keeps for itself: exit 1 instead"; RC=1 ;; esac
 phase "done: mode $MODE, exit $RC"
 exit "$RC"

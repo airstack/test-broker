@@ -207,7 +207,10 @@ remote.sh <sha> <mode> [args…]
 | `CIB_SLOT` | the slot: this shard's own dir is `~/cib/<slot>` (shards can share a box) |
 | `CIB_BUNDLE` | the run's code as a git bundle; its one ref is `refs/cib/snap` |
 | `CIB_BASE`, `CIB_DIRTY` | the commit the bundle builds on; `1` when the code has uncommitted changes |
-| `CIB_CPUS`, `CIB_MEM_MB`, `TEST_BROKER_CPUS` | what the shard may use |
+| `CIB_CPUS`, `CIB_MEM_MB` | the CPUs and RAM (MB) the shard may use. Always set on an ssh host; on a Boat box only with `boat.packing` (else the shard has the whole box) |
+
+`TEST_BROKER_CPUS` is **not** set on a remote box: the client sets it only for a run here. The example sets `CPUS`
+to `CIB_CPUS` when it is set, else to the box's `nproc`: size your test workers with it.
 
 What the example does, in order (each step is safe to run again: boxes are reused):
 
@@ -216,9 +219,11 @@ What the example does, in order (each step is safe to run again: boxes are reuse
 3. Uses the clone `~/cib/repos/<owner>__<name>` (the wrapper put the history there) and a git worktree per slot;
    else it exits 90. It fetches the run's bundle (else 91) and checks out `<sha>` (else 92).
 4. Runs the tree check (`cib-wrap.sh --verify-tree`): every tracked file must be the commit's (else 98).
-5. Sets a temp dir and a port range per slot (`TMPDIR`, `TEST_PORT_BASE`).
+5. Sets a temp dir and a port range per slot (`TMPDIR`, `TEST_PORT_BASE`), and `CPUS`.
 6. Runs `npm ci` (a failure exits 93: a branch can break its own install, so that is a test failure).
-7. Runs the mode: `npm test`, `npm run test:unit` or `npm run test:e2e`, with the args. Its exit code is the shard's.
+7. Runs the mode: `npm test`, `npm run test:unit` or `npm run test:e2e`, with the args. Its exit code is the shard's,
+   except 97, 98 and 255: test-broker keeps those for itself (a run it gave up on, a stale tree, a lost ssh
+   connection), so the script exits 1 for them.
 
 The script prints lines like `=== [12s] npm ci`: test-broker shows the time of each step from them. The full
 contract: [DEVELOPMENT.md, "The remote script contract"](../DEVELOPMENT.md#the-remote-script-contract).
