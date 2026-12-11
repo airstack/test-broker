@@ -13,6 +13,9 @@ export type MachineConfig = {
   budgetFactor: number
   boatBin: string
   boat: {
+    /** Boat on or off (#72): 'auto' (default): on when the boat CLI answers at the start; true: on, and a CLI that
+     *  fails at the start shows as a FAIL; false: off, no boat call at all (as maxBoxes 0) */
+    enabled: BoatEnabled
     maxBoxes: number
     /** Boat starts per day kept back for the operator */
     startsReserve: number
@@ -95,6 +98,8 @@ export type ProviderConfig = { account?: string; billing?: BillingConfig; limits
  * its shards on them first, then on Boat.
  */
 export type SshMode = 'off' | 'trial' | 'on'
+/** `boat.enabled` (#72) */
+export type BoatEnabled = 'auto' | boolean
 /** One host. name: its box name is `ssh-<name>`; host: an ssh alias or host name (a Tailscale name); user: the login
  *  (else the alias's); cpus and memGb: what shards may use there (units: 2 CPUs each); slots: the most shards at once
  *  (default: as many as fit with boat.packing on, else 1); fsync: false runs shards with fsync off (CIB_NOFSYNC=1,
@@ -159,7 +164,7 @@ export const STEER_LOG_ONLY: readonly SteerCheck[] = ['perWorktree']
 export const MACHINE_DEFAULTS: MachineConfig = {
   budgetFactor: 1,
   boatBin: 'boat',
-  boat: { maxBoxes: 12, startsReserve: 20, startDeadlineSec: 90, silentSec: 600, idleStopMin: 15, shortIdleMin: 2, hintTtlMin: 60, maxWaitSec: 180, stoppedDeleteHours: 48, outageFails: 3, outageWindowMin: 5, outagePauseMin: 5, infraFailWindowSec: 30, ttlSec: 7 * 24 * 3600, artifactsMaxMb: 200, sizes: [...BOX_SIZES], owners: [], hostId: defaultHostId(), packing: false, infraExitCodes: {}, speed: { ...SPEED_DEFAULTS } },
+  boat: { enabled: 'auto', maxBoxes: 12, startsReserve: 20, startDeadlineSec: 90, silentSec: 600, idleStopMin: 15, shortIdleMin: 2, hintTtlMin: 60, maxWaitSec: 180, stoppedDeleteHours: 48, outageFails: 3, outageWindowMin: 5, outagePauseMin: 5, infraFailWindowSec: 30, ttlSec: 7 * 24 * 3600, artifactsMaxMb: 200, sizes: [...BOX_SIZES], owners: [], hostId: defaultHostId(), packing: false, infraExitCodes: {}, speed: { ...SPEED_DEFAULTS } },
   keepDays: 14,
   compressAfterHours: 24,
   steer: { mode: 'log', checks: {}, heavyCpuMin: 15, heavyRuns: 8, sameTreeHours: 12, heavyPerWorktreePerHour: 2, sameCodeRuns: 2, sameCodeHours: 1, softAt: 0.7, fairWindowHours: 3, reserveHours: 0 },
@@ -218,11 +223,16 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
   }
   if (d.boat !== undefined) {
     if (!d.boat || typeof d.boat !== 'object') throw new MachineConfigError(`${where}.boat: must be an object`)
-    const lim: Record<Exclude<keyof MachineConfig['boat'], 'sizes' | 'owners' | 'hostId' | 'packing' | 'infraExitCodes' | 'speed'>, [number, number]> = {
+    const lim: Record<Exclude<keyof MachineConfig['boat'], 'enabled' | 'sizes' | 'owners' | 'hostId' | 'packing' | 'infraExitCodes' | 'speed'>, [number, number]> = {
       maxBoxes: [0, 20], startsReserve: [0, 10000], startDeadlineSec: [5, 600], silentSec: [30, 86400],
       idleStopMin: [1, 1440], shortIdleMin: [1, 1440], hintTtlMin: [1, 1440], maxWaitSec: [0, 900], stoppedDeleteHours: [1, 24 * 30], outageFails: [0, 100], outageWindowMin: [1, 120], outagePauseMin: [1, 120], infraFailWindowSec: [0, 3600], ttlSec: [3600, 30 * 86400], artifactsMaxMb: [1, 2048],
     }
     for (const [k, v] of Object.entries(d.boat)) {
+      if (k === 'enabled') {
+        if (v !== true && v !== false && v !== 'auto') throw new MachineConfigError(`${where}.boat.enabled: must be true, false or "auto"`)
+        c.boat.enabled = v
+        continue
+      }
       if (k === 'sizes') {
         if (!Array.isArray(v) || !v.every((x) => (BOX_SIZES as readonly unknown[]).includes(x))) throw new MachineConfigError(`${where}.boat.sizes: must be a list of ${BOX_SIZES.join(', ')}`)
         c.boat.sizes = [...new Set(v as BoxSize[])]
@@ -257,6 +267,7 @@ export function parseMachineConfig(doc: unknown, where = 'config.json'): Machine
       const [lo, hi] = lim[k as keyof typeof lim]
       c.boat[k as keyof typeof lim] = num(v, `${where}.boat.${k}`, lo, hi)
     }
+    if (c.boat.enabled === true && c.boat.maxBoxes === 0) throw new MachineConfigError(`${where}.boat: boat.enabled is true, but boat.maxBoxes is 0`)
   }
   if (d.steer !== undefined) {
     if (!d.steer || typeof d.steer !== 'object' || Array.isArray(d.steer)) throw new MachineConfigError(`${where}.steer: must be an object`)
