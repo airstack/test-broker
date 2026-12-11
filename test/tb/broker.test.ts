@@ -319,3 +319,125 @@ test('daemon log file: every line also goes to the file; it rotates at 10 MB, 3 
     process.stderr.write = err
   }
 })
+
+// ---- a remote side with Boat off (#72, spec 2026-12-remote-providers §2.5, §3.2, §3.3)
+
+/** one request on the socket; the reply lines until `end` says the reply is whole */
+async function ask1(sock: string, req: object, end: (m: { t: string }) => boolean = () => true): Promise<{ t: string; [k: string]: unknown }[]> {
+  return new Promise((resolve, reject) => {
+    const c = createConnection(sock)
+    const got: { t: string }[] = []
+    let buf = ''
+    c.setEncoding('utf8')
+    c.on('connect', () => c.write(`${JSON.stringify(req)}\n`))
+    c.on('data', (d: string) => {
+      buf += d
+      let i: number
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const m = JSON.parse(buf.slice(0, i))
+        buf = buf.slice(i + 1)
+        got.push(m)
+        if (end(m)) {
+          c.destroy()
+          return resolve(got as { t: string; [k: string]: unknown }[])
+        }
+      }
+    })
+    c.on('error', reject)
+  })
+}
+
+test('Boat off: the budget check does not steer (Boat data only), and the boat answer says boatOff; Boat on: the budget advises, no boatOff', async () => {
+  const root = tmp('tb-boatoff-')
+  const { work } = makeOrigin(join(root, 'origins'), 'me/app')
+  writeFileSync(join(work, '.test-broker.json'), JSON.stringify({ boat: { remoteScript: 'r.sh' }, suites: { e2e: { heavy: true, local: { cpus: 1 }, boat: { shards: [{ name: 'a', args: [] }] } } } }))
+  // a plan with almost no hours left, and a Boat box busy since the day began: the budget is spent, every heavy run is
+  // advised (at any time of day)
+  const now = Date.now()
+  const usage = new RunsDb(':memory:')
+  usage.plan({ t: now - 60_000, hoursLeft: 0.001, periodEnd: now + 10 * 86_400_000, last24hHours: null, startsUsed: null, active: null })
+  usage.boxEvent({ t: Math.floor(now / 86_400_000) * 86_400_000 - 1, box: 'b', size: 'xlarge', state: 'busy', repo: 'me/app' })
+  const tries: string[] = []
+  const side = (boatOn: boolean | undefined) => ({ ...(boatOn === undefined ? {} : { boatOn }), tryRun: async () => (tries.push('try'), { run: 'tb-1', shards: 1 }) })
+  const mk = (boatOn: boolean | undefined, mode: 'advise' | 'off' = 'advise') => {
+    const cfg = structuredClone(MACHINE_DEFAULTS)
+    cfg.steer.mode = mode
+    cfg.steer.checks = { budget: 'advise', sameTree: 'off', sameCode: 'off' }
+    cfg.steer.softAt = 0.1
+    return new Broker({ cfg, stateDir: join(root, `state-${boatOn}-${mode}`), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', log: () => {}, usage, boat: side(boatOn) })
+  }
+  const req = { root: work, suite: 'e2e', flags: {}, pid: 1, args: [] }
+  // Boat on, and a side that does not say (an older double): advised by the budget, no run
+  for (const on of [true, undefined]) {
+    const a = await mk(on).ask(req, 'c1')
+    assert.equal(a.decision, 'advise', JSON.stringify(a))
+    assert.ok(a.decision === 'advise' && a.advise.checks.includes('budget'))
+  }
+  assert.deepEqual(tries, [])
+  // Boat off: the budget is not judged; the run starts, and the answer says it is on ssh hosts
+  const off = await mk(false).ask(req, 'c1')
+  assert.deepEqual(off.decision === 'boat' && off.boat, { run: 'tb-1', shards: 1, follow: 'test-broker logs tb-1 -f', boatOff: true })
+  // Boat on with steering off: the answer has no boatOff (as before #72)
+  const on = await mk(true, 'off').ask(req, 'c1')
+  assert.deepEqual(on.decision === 'boat' && on.boat, { run: 'tb-1', shards: 1, follow: 'test-broker logs tb-1 -f' })
+})
+
+test('status and the remote ops: providers at the top level (also with boat null); no provider: the old answers; a run still answers logs and cancel', async () => {
+  const t = setup()
+  const prov = (sshOn: boolean) => ({ boat: { on: false, setting: 'off' as const, why: 'boat.enabled is false', cause: 'config' as const, keptRows: 0 }, ssh: { on: sshOn, mode: sshOn ? ('on' as const) : ('off' as const), hosts: sshOn ? 1 : 0 } })
+  let sshOn = false
+  const live = new Set(['tb-run-1'])
+  const runs = {
+    hasProviders: () => sshOn,
+    providers: () => prov(sshOn),
+    status: () => ({ boxes: [], runs: [] }),
+    follow: (run: string, fn: (e: { t: 'log'; shard: string; data: string }) => void) => (live.has(run) ? (fn({ t: 'log', shard: 'a', data: 'hi\n' }), () => {}) : null),
+    cancel: (run: string) => live.delete(run),
+    readLog: () => null,
+    resetQuarantine: () => 0,
+    ownerGone: () => {},
+    boxesView: () => ({ speed: {}, retiredToday: 0, boxes: [], hiddenBoatRows: 2 }),
+    drainBox: () => ({ box: 'x', state: 'idle', deleted: false }),
+    undrainBox: () => ({ box: 'x', was: null }),
+    probeBox: async () => ({ box: 'x' }),
+    pauseBox: () => ({ box: 'x' }),
+    resumeBox: () => ({ box: 'x' }),
+    resetBox: () => ({ box: 'x' }),
+    boxDetail: () => ({ box: 'x' }),
+  }
+  const server = new BrokerServer(t.broker, runs, () => {})
+  await server.listen(t.sock)
+  try {
+    // no provider: boat null, providers still there (last: the reply's old fields keep their order)
+    let [st] = await ask1(t.sock, { op: 'status' })
+    assert.equal(st.boat, null)
+    assert.deepEqual(st.providers, prov(false))
+    assert.deepEqual(Object.keys(st), ['t', 'box', 'leases', 'boat', 'server', 'providers'])
+    // the old error for every box op, and for a run there is not
+    for (const req of [{ op: 'boxes' }, { op: 'reset' }, { op: 'drain', box: 'x' }, { op: 'undrain', box: 'x' }, { op: 'probe', box: 'x' }, { op: 'pause', box: 'x' }, { op: 'resume', box: 'x' }, { op: 'resetBox', box: 'x' }, { op: 'box', box: 'x' }, { op: 'logs', run: 'nope' }, { op: 'cancel', run: 'nope' }])
+      assert.deepEqual(await ask1(t.sock, req), [{ t: 'error', error: 'Boat is not set up on this machine' }], JSON.stringify(req))
+    // a run that started before a reload took the last host away: its logs, its cancel
+    const lg = await ask1(t.sock, { op: 'logs', run: 'tb-run-1' }, (m) => m.t === 'end')
+    assert.deepEqual(lg.map((m) => m.t), ['run', 'end'])
+    assert.deepEqual(await ask1(t.sock, { op: 'cancel', run: 'tb-run-1' }), [{ t: 'ok' }])
+    // a host: the side answers
+    sshOn = true
+    ;[st] = await ask1(t.sock, { op: 'status' })
+    assert.deepEqual([st.boat, st.providers], [{ boxes: [], runs: [] }, prov(true)])
+    const [bx] = await ask1(t.sock, { op: 'boxes' })
+    assert.equal(bx.hiddenBoatRows, 2)
+    assert.deepEqual(await ask1(t.sock, { op: 'cancel', run: 'nope' }), [{ t: 'error', error: 'no running run nope' }])
+    assert.deepEqual(await ask1(t.sock, { op: 'logs', run: 'nope' }), [{ t: 'error', error: 'no run nope' }])
+  } finally {
+    await server.close()
+  }
+  // a server with no remote side at all (older doubles): as before, no providers
+  const bare = new BrokerServer(t.broker, null, () => {})
+  await bare.listen(t.sock)
+  try {
+    const [st] = await ask1(t.sock, { op: 'status' })
+    assert.deepEqual([st.boat, 'providers' in st], [null, false])
+  } finally {
+    await bare.close()
+  }
+})

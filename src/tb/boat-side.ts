@@ -35,7 +35,7 @@ import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
 import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain, type Pause } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
-import { boatSetting, type BoatState, type RemoteProviders } from './providers.ts'
+import { boatSetting, type BoatSetting, type BoatState, type RemoteProviders } from './providers.ts'
 import { SSH_SIZE, SshHosts, dropRow, login, isSshRow, sshBoxName, sshHostName, sshKillAllCommand, sshSlotPrepCommand, type SshReconfig } from './ssh-hosts.ts'
 
 const slotDir = (slot: number) => `/home/user/cib/${slot}`
@@ -248,6 +248,10 @@ export type BoatDeps = {
   /** why Boat is off on this machine (#72), fixed for the life of the process; null or absent: Boat is on. Off: `boat`
    *  is offBoat(), no Boat call is made, and the Boat rows of boxes.db are hidden from the pool */
   boatOff?: string | null
+  /** what the start made of `boat.enabled` and why Boat is off (startBoat): for boatState(). Absent: the setting from
+   *  the config, the cause `config` when Boat is off */
+  boatSetting?: BoatSetting
+  boatCause?: BoatState['cause']
 }
 
 /** An extra repo resolved for one run: its commit and the bundle that holds it. */
@@ -374,7 +378,7 @@ export class BoatRuns implements BoatSide, Runs {
   private startedAt = new Map<string, number>()
 
   constructor(d: BoatDeps) {
-    this.d = { now: Date.now, baseOf: defaultBase, wrapScript: WRAP_SCRIPT_PATH, isPrivate: ghIsPrivate, extraUrl: (r) => `https://github.com/${r}.git`, usage: null, ...d, boatOff: d.boatOff ?? null }
+    this.d = { now: Date.now, baseOf: defaultBase, wrapScript: WRAP_SCRIPT_PATH, isPrivate: ghIsPrivate, extraUrl: (r) => `https://github.com/${r}.git`, usage: null, ...d, boatOff: d.boatOff ?? null, boatSetting: d.boatSetting ?? boatSetting(d.cfg), boatCause: d.boatCause ?? (d.boatOff == null ? null : 'config') }
     this.outage = new OutagePause(() => this.d.cfg.boat, this.d.now, d.log)
     this.auth = new BoatAuth(this.d.now, d.log)
     // ssh hosts go around the sign-in check: their calls are not Boat's. Boat off: no sign-in to watch (#72)
@@ -423,9 +427,19 @@ export class BoatRuns implements BoatSide, Runs {
   get boatOff(): string | null {
     return this.d.boatOff
   }
-  /** a provider to place on: Boat, or ssh hosts in the config */
-  private hasProvider(): boolean {
+  /** a provider to place on: Boat, or ssh hosts in the config (a reload may add or take away the hosts) */
+  hasProviders(): boolean {
     return this.boatOn || this.ssh.on
+  }
+
+  /** Boat's state for the life of the process (#72, spec §2.6): `hello`, `status().providers`, reload */
+  boatState(): BoatState {
+    return { on: this.boatOn, setting: this.d.boatSetting, why: this.d.boatOff, cause: this.boatOn ? null : this.d.boatCause, keptRows: this.keptRows() }
+  }
+  /** Boat and the ssh hosts as they are now (#72): the `status` reply's top-level `providers` */
+  providers(): RemoteProviders {
+    const c = this.ssh.cfg
+    return { boat: this.boatState(), ssh: { on: this.ssh.on, mode: c.mode, hosts: this.ssh.on ? c.hosts.length : 0 } }
   }
 
   /** Boat rows the pool hides (Boat off) that were in an up state: they may still be up, and run until their ttl */
@@ -507,7 +521,7 @@ export class BoatRuns implements BoatSide, Runs {
 
   async tryRun(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry> {
     // no provider at all (Boat off, no ssh host): the broker's answer for no Boat side (#72)
-    if (!this.hasProvider()) return { why: NO_PROVIDER_WHY }
+    if (!this.hasProviders()) return { why: NO_PROVIDER_WHY }
     // an agent tests in this worktree: the warm pool counts it (and refreshes its hint)
     this.activity.run(o.cfg.root, o.repo, this.envOf(o.cfg), this.d.now())
     // a slow ask makes the caller wait (and, past its timeout, run here with no lease): log where the time went
@@ -1066,7 +1080,7 @@ export class BoatRuns implements BoatSide, Runs {
    * judged on its own: two shards may name the same box.
    */
   async peek(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }): Promise<BoatPeek | { why: string }> {
-    if (!this.hasProvider()) return { why: NO_PROVIDER_WHY }
+    if (!this.hasProviders()) return { why: NO_PROVIDER_WHY }
     // ssh hosts first (#42): with ssh.mode on (a trial run is picked only at the ask), the shards that fit there now
     const viaSsh = this.ssh.cfg.mode === 'on' && this.sshAllowed(o.cfg, o.suite) ? this.placeSsh(o.suite.boat!.shards, o.suite.boat!.avoidSlow, new Set(), true) : []
     const key = (s: BoatShard): EtaKey => ({ repo: o.repo, suite: o.suite.name, shape: o.args.length ? 'narrowed' : 'whole', shard: s.name, argsKey: s.passArgs ? argsKey(o.args) : '-' })
@@ -2858,7 +2872,9 @@ export class BoatRuns implements BoatSide, Runs {
       }
     })
     boxes.sort((x, y) => Math.max(y.score ?? 0, y.probe?.score ?? 0) - Math.max(x.score ?? 0, x.probe?.score ?? 0) || x.name.localeCompare(y.name))
-    return { speed: c, retiredToday: this.flags.retiredSince(now - 86_400_000), boxes }
+    // Boat off: how many Boat rows of an earlier start the pool hides (#72). Only then: with Boat on the reply is as before
+    const hidden = this.boatOn ? {} : { hiddenBoatRows: this.pool.d.db.boxes().filter((b) => !isSshRow(b)).length }
+    return { speed: c, retiredToday: this.flags.retiredSince(now - 86_400_000), boxes, ...hidden }
   }
 
   // ---- probes (probe.ts): a fixed speed and health check on idle running boxes
@@ -3501,7 +3517,7 @@ export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: s
     }
   }
   if (off) log(`${setting === 'on' ? 'FAIL: boat.enabled is true, but ' : ''}boat off: ${off.why}`)
-  const r = new BoatRuns({ cfg, stateDir, boat: boat ?? offBoat(off!.why), log, usage, boatOff: off ? off.why : null })
+  const r = new BoatRuns({ cfg, stateDir, boat: boat ?? offBoat(off!.why), log, usage, boatOff: off ? off.why : null, boatSetting: setting, boatCause: off?.cause ?? null })
   if (signedOut) r.auth.failed(signedOut)
   // nothing that writes (box states, timers, the ssh hosts) before the socket is ours (#50)
   let stopTimers = () => {}
@@ -3510,12 +3526,5 @@ export async function startBoat(cfg: MachineConfig, stateDir: string, log: (m: s
     stopTimers = r.startTimers()
     void r.startSsh().catch((e) => log(`ssh hosts: ${(e as Error).message}`))
   }
-  const providers = (): RemoteProviders => {
-    const c = r.ssh.cfg
-    return {
-      boat: { on: r.boatOn, setting, why: off?.why ?? null, cause: off?.cause ?? null, keptRows: r.keptRows() },
-      ssh: { on: r.ssh.on, mode: c.mode, hosts: r.ssh.on ? c.hosts.length : 0 },
-    }
-  }
-  return { side: r, runs: r, boatRuns: r, stop: async () => (stopTimers(), await r.stop()), afterListen, providers }
+  return { side: r, runs: r, boatRuns: r, stop: async () => (stopTimers(), await r.stop()), afterListen, providers: () => r.providers() }
 }

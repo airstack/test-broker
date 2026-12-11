@@ -46,7 +46,9 @@ const HOUR = 3_600_000
 /** a Boat box of an earlier start with Boat on */
 const HID = 'tbx-h1-shared-default-abc123'
 
-type Opts = { boatOn?: boolean; owners?: string[]; priv?: boolean; hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'; hidden?: boolean; start?: boolean; cfg?: (c: MachineConfig) => void }
+/** extra: an extra repo `org/gw` (remote.extraRepos) at this commit, fetched from `bare`; privOf: the repo gate's (and
+ *  the extra repo check's) answer per repo, else `priv` */
+type Opts = { boatOn?: boolean; owners?: string[]; priv?: boolean; privOf?: (repo: string) => boolean; hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'; hidden?: boolean; start?: boolean; cfg?: (c: MachineConfig) => void; extra?: { bare: string; sha: string } }
 
 async function setup(o: Opts = {}) {
   const root = tmp('tb-sshonly-')
@@ -59,7 +61,7 @@ async function setup(o: Opts = {}) {
   const suite = (shards: { name: string; units?: number; args: string[] }[], extra: Record<string, unknown> = {}) => ({ local: { cpus: 2 }, boat: { shards, ...extra } })
   const a = { name: 'a', units: 1, args: ['ok'] }
   const doc = {
-    boat: { remoteScript: '.test-broker/remote.sh' },
+    boat: { remoteScript: '.test-broker/remote.sh', ...(o.extra ? { extraRepos: [{ name: 'gw', repo: 'org/gw', ref: o.extra.sha }] } : {}) },
     suites: {
       one: suite([a]),
       two: suite([a, { name: 'b', units: 1, args: ['ok'] }]),
@@ -104,14 +106,14 @@ async function setup(o: Opts = {}) {
   const gateCalls: string[] = []
   const isPrivate = async (r: string) => {
     gateCalls.push(r)
-    return o.priv ?? true
+    return o.privOf ? o.privOf(r) : (o.priv ?? true)
   }
   const fail = failBoat()
   const fake = new FakeBoat()
   fake.envs['tbx-h1-shared'] = { version: 1, injects: [] }
   const logs: string[] = []
   const runs = new BoatRuns({
-    cfg: mc, stateDir, boat: o.boatOn ? fake : fail.boat, log: (m) => logs.push(m), isPrivate, usage, now: () => clk.t,
+    cfg: mc, stateDir, boat: o.boatOn ? fake : fail.boat, log: (m) => logs.push(m), isPrivate, usage, now: () => clk.t, ...(o.extra ? { extraUrl: () => o.extra!.bare } : {}),
     ...(o.boatOn ? {} : { boatOff: 'test' }),
   })
   const req = (suite: string) => ({ repo: 'me/app', cfg, suite: cfg.suites[suite], args: [] as string[] })
@@ -346,6 +348,10 @@ test('Boat off, hidden rows (S1, S2): a Boat row is unchanged, no box command fi
   }
   assert.ok('error' in (await t.runs.probeBox(HID)))
   assert.ok(!t.runs.boxesView().boxes.some((b) => b.name === HID))
+  // what the server says (PR 1b): the boxes reply counts it, the providers name it as kept
+  assert.equal(t.runs.boxesView().hiddenBoatRows, 1)
+  assert.deepEqual(t.runs.providers(), { boat: { on: false, setting: 'auto', why: 'test', cause: 'config', keptRows: 1 }, ssh: { on: true, mode: 'on', hosts: 2 } })
+  assert.equal(t.runs.hasProviders(), true)
   assert.ok(!t.runs.status().boxes.some((b) => b.name === HID))
   // the ticks: refreshSpeed prunes the flags of rows that are gone, not of hidden ones
   t.clk.t += 10 * MIN
@@ -384,6 +390,9 @@ test('B1, Boat on: a repo outside boat.owners runs on the hosts; the gate (no gh
 
 test('B1, Boat on: a private repo in owners: no gate call when every shard fits on the hosts; one when a shard needs Boat, and the shard goes there', async () => {
   const t = await setup({ boatOn: true })
+  // Boat on: the boxes reply as before (no hiddenBoatRows); the providers say on
+  assert.equal('hiddenBoatRows' in t.runs.boxesView(), false)
+  assert.deepEqual(t.runs.boatState(), { on: true, setting: 'auto', why: null, cause: null, keptRows: 0 })
   let r = await t.run('two')
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.deepEqual(t.gateCalls, [])
