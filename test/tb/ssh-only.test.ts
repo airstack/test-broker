@@ -481,6 +481,27 @@ test('extra repos on ssh hosts (#72): no privacy check (no gh call) with Boat of
   await t.end()
 })
 
+test('extra repos, Boat on: a run that fit on the hosts (its bundle unchecked) moves a shard to Boat: the check runs then, and a public extra repo never reaches Boat', async () => {
+  const gw = makeOrigin(join(tmp('tb-gw-'), 'o'), 'org/gw')
+  const t = await setup({ boatOn: true, extra: gw, privOf: (r) => r !== 'org/gw' })
+  // every Boat scp, by its remote path
+  const sent: string[] = []
+  const scp = t.fake.scp.bind(t.fake)
+  t.fake.scp = async (l, id, r, o) => (sent.push(r), scp(l, id, r, o))
+  // h1 paused: the shard fits on h2 at the ask (no gate, no extra repo check: the bundle is built unchecked); h2
+  // loses the connection, no other host is free, and moveShard places the shard on Boat
+  t.runs.pauseBox('h1', null, null)
+  const r = await t.run('lose')
+  assert.notEqual(r.code, 0, r.out + r.receipt)
+  assert.match(r.receipt, /extra repo org\/gw is not private: test-broker ships only private repos to Boat/)
+  // the gate was asked at the move (it passed), then the extra repo check (it refused)
+  assert.deepEqual(t.gateCalls, ['me/app', 'org/gw'])
+  // the shard was placed on Boat, but nothing of the extra repo went there
+  assert.ok(t.fake.calls.some((c) => /^(create|resume) /.test(c)), t.fake.calls.join(','))
+  assert.deepEqual(sent.filter((x) => /extra\/gw\.bundle/.test(x)), [])
+  await t.end()
+})
+
 test('startBoat: off by config makes no boat call; auto with a failing CLI makes one; a missing CLI; enabled true logs a FAIL', async () => {
   const dir = tmp('tb-startboat-')
   const bin = writeFailBoatBin(join(dir, 'bin'))

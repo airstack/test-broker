@@ -153,7 +153,7 @@ test('server status: "boat: off (<why>); ssh hosts: on (<n>)" and the FAIL and w
     h = { boat: 'off', ssh: 'needs-boat' }
     st = { ...status(), boat: null }
     r = await cliRun(['server', 'status'], { sock: s.sock })
-    assert.match(r.out, /^boat: off; ssh hosts: listed, but off: they need the Boat side in this release \(#72\)$/m)
+    assert.match(r.out, /^boat: off; ssh hosts: listed, but off: they need the Boat side in that release \(#72\)$/m)
     // Boat off: the new line; the FAIL and warning lines once each; the why not again on a remote: line
     h = { boat: 'off', ssh: 'on', boatWhy: 'the boat CLI (boat) failed: boom', boatSetting: 'on', boatCause: 'failed', boatKeptRows: 1, sshHosts: 2 }
     st = status(prov({ on: false, setting: 'on', why: 'the boat CLI (boat) failed: boom', cause: 'failed', keptRows: 1 }))

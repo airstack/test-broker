@@ -194,7 +194,7 @@ export async function cmdServerStatus(ctx: Ctx): Promise<number> {
     `${bold('state:')} ${h.stateDir ?? stateDir()}`,
     off
       ? `${bold('boat:')} off (${off.why ?? 'unknown'}); ${bold('ssh hosts:')} ${h.ssh === 'on' ? `on (${h.sshHosts ?? 0})` : (h.ssh ?? 'unknown')}`
-      : `${bold('boat:')} ${h.boat ?? 'unknown'}; ${bold('ssh hosts:')} ${h.ssh === 'needs-boat' ? 'listed, but off: they need the Boat side in this release (#72)' : (h.ssh ?? 'unknown')}`,
+      : `${bold('boat:')} ${h.boat ?? 'unknown'}; ${bold('ssh hosts:')} ${h.ssh === 'needs-boat' ? 'listed, but off: they need the Boat side in that release (#72)' : (h.ssh ?? 'unknown')}`,
   ]
   // statusText's own server line is the one above; it has the FAIL and warning lines when the status names the
   // providers, else they come from the hello. No remote: line: the boat: line above says the why
