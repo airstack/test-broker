@@ -125,8 +125,12 @@ New rule: **the gate is one of the reasons Boat is off for a run**, as sign-in a
   4. `boatOff` set and `useSsh` false: return `{ why: boatOff }` (as today for a signed-out or paused Boat).
   5. `serial(() => reserve({ …, useSsh, boatOff, gateChecked }))`. In `reserve`, shards left for Boat with
      `boatOff` set get it as the why (`reserveBoat` returns it first). Shards left for Boat when the gate was not
-     checked (the hosts filled while the ask waited in the queue): `ssh hosts filled while the ask waited; ask
-     again` (the ask goes on to the local check; no `gh` call under `serial()`).
+     checked (the hosts filled while the ask waited in the queue): `reserve` gives the picks back and answers `ssh
+     hosts filled while the ask waited; ask again` (no `gh` call under `serial()`).
+  6. On that answer, `tryRun` asks the gate, sign-in and the outage pause as in step 3, outside `serial()`, then calls
+     `serial(() => reserve(…))` once more with that answer (one retry, no loop). So Boat takes the shards the hosts
+     no longer hold, as before #72; a repo the gate refuses gets the gate's why, and the ask goes on to the local
+     check.
 - The run stores it: `Run.boatOff: string | null`, set at `reserve` (the reason, or null when the gate passed), and
   `Run.gateChecked: boolean`.
 - `moveShard`, `startAgain` (through `moveShard`) and `waitForBox` (its give-up path), before `envOf` and
@@ -242,6 +246,10 @@ use it.
   host (the ssh picks are undone, as today) and the ask goes on to the local check. The why names the cause:
   - a shard no host could ever hold: `ssh: no host holds <shard> (<units> unit(s), <MB> MB); Boat is off on this
     machine`
+  - a run the hosts together can never hold at once (their slots, units or RAM in all, from the config, against the
+    run's shards): `ssh: the hosts can never hold the <n> shard(s) of this run at once (<k> slot(s) in all; <u>
+    unit(s) in all, the run needs <U>; <MB> MB in all, the run needs <M>): add a host[, or give one more slots
+    (ssh.hosts[].slots)]; Boat is off on this machine` (only the parts that fall short)
   - else: `ssh: no room now for <k> of <n> shard(s) (<host> busy|down|paused|quarantined|…, from boxView); Boat is
     off on this machine`
 - A repo or suite with `remote.ssh: false`: `Boat is off on this machine, and this suite does not use ssh hosts`.
@@ -346,9 +354,9 @@ hosts needs no restart: `BoatRuns` exists with Boat off (2.1); `startBoat` makes
    check of `remote.extraRepos` (`extraBundle`): it guards code shipped to Boat, so a run on the hosts makes none (a
    public extra repo runs there). A shard on Boat still checks, also one that moves there later (a bundle built for
    the hosts is checked before it goes to Boat).
-3. **One new reason a run goes here:** `ssh hosts filled while the ask waited; ask again`, for an ask that fit on the
-   hosts outside the queue but not inside it, when its gate was not checked yet. It is rare (two asks racing for the
-   last slot) and the run goes here as for any other why.
+3. **Two asks racing for the last ssh slot.** An ask that fit on the hosts outside the queue but not inside it
+   (its gate not checked yet) asks the gate then, outside the queue, and is placed once more (2.3, step 6). A repo
+   the gate lets through goes to Boat, as before; one the gate refuses runs here with the gate's why.
 
 `status --json` `boat` is an object on an ssh-only machine where it was null. A reader that took `boat: null` as
 "Boat off" must read `providers.boat.on` (`install.sh` only waits for an answer; airship machines have Boat on).

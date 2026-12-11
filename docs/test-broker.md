@@ -762,8 +762,9 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
 - Repo gate: only repos whose owner is in `boat.owners` (default `[]`: none) **and** that GitHub says are private
   (`gh api repos/<repo>` with the dev user's login; cached 30 min, a "no" or a failed check 5 min) go to Boat. The
   gate is Boat's only (#72): it never applies to ssh hosts. A run whose shards all fit on the hosts runs there with no
-  gate check (no `gh` call). The gate is checked when a shard needs Boat: at the ask, or at a retry that moves a
-  shard to Boat. A run of a repo that fails the gate never moves to Boat, also on a retry; when its shards do not all
+  gate check (no `gh` call). The gate is checked when a shard needs Boat: at the ask (also when another ask took the
+  last host slot meanwhile: the ask then checks the gate and is placed once more, so Boat can take it), or at a retry
+  that moves a shard to Boat. A run of a repo that fails the gate never moves to Boat, also on a retry; when its shards do not all
   fit on the hosts, it runs locally, and the ask says why.
 - Code reaches a Boat box by bundle, never from GitHub: the run bundle (the snapshot; the whole history when there is
   no base). A clean commit that is not on origin also comes as a bundle, so a bundle does not mean uncommitted
@@ -956,7 +957,10 @@ start. While Boat is off, no `gh` call is made for the repo gate.
   runs does; the others run here (there is no Boat to take them). `doctor` warns on `trial` with Boat off.
 - A run is all on ssh hosts, or not remote at all. Shards that do not fit: the run takes no host and goes on to the
   local check. The why names the cause: `ssh: no host holds <shard> (<units> unit(s), <MB> MB); Boat is off on this
-  machine`, or `ssh: no room now for <k> of <n> shard(s) (<host> busy|down|paused|…); Boat is off on this machine`.
+  machine`; `ssh: the hosts can never hold the <n> shard(s) of this run at once (<k> slot(s) in all; …): add a host,
+  or give one more slots (ssh.hosts[].slots); Boat is off on this machine` (the hosts' slots, units or RAM in all fall
+  short of the run's shards); or `ssh: no room now for <k> of <n> shard(s) (<host> busy|down|paused|…); Boat is off
+  on this machine`.
 - A repo or suite with `remote.ssh: false`: `Boat is off on this machine, and this suite does not use ssh hosts`.
 - A shard placed again (a host fault, a hang, a host that did not take it) goes to another host, never Boat; with
   none free it ends (`no other ssh host free now (Boat is off on this machine)`).

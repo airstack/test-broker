@@ -187,11 +187,18 @@ test('Boat off, ssh only: runs that fit, half fit and never fit; peeks; status; 
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.match(r.out, /on=h1/)
   assert.match(r.out, /on=h2/)
-  // three shards on two one-slot hosts: half fit; the run takes no host and goes here
+  // three shards on two one-slot hosts: two fit, but the hosts never hold three at once (2 slots in all); the run
+  // takes no host, goes here, and the why says it never fits
   let a = await t.ask('three')
   assert.ok('why' in a, JSON.stringify(a))
-  assert.match(a.why, /^ssh: no room now for 1 of 3 shard\(s\) \(h1 busy, h2 busy\); Boat is off on this machine$/)
+  assert.equal(a.why, 'ssh: the hosts can never hold the 3 shard(s) of this run at once (2 slot(s) in all): add a host, or give one more slots (ssh.hosts[].slots); Boat is off on this machine')
   assert.deepEqual([t.row('ssh-h1')!.state, t.row('ssh-h2')!.state], ['idle', 'idle'], 'the ssh picks were given back')
+  // two shards that fit on the hosts, one of them paused: no room now (not never)
+  t.runs.pauseBox('h2', null, null)
+  a = await t.ask('two')
+  assert.ok('why' in a, JSON.stringify(a))
+  assert.match(a.why, /^ssh: no room now for 1 of 2 shard\(s\) \(h1 busy, h2 paused[^)]*\); Boat is off on this machine$/)
+  t.runs.resumeBox('h2')
   // a shard no host can hold
   a = await t.ask('big')
   assert.ok('why' in a && a.why === 'ssh: no host holds big (4 unit(s), 16384 MB); Boat is off on this machine', JSON.stringify(a))
@@ -223,6 +230,16 @@ test('Boat off, ssh only: runs that fit, half fit and never fit; peeks; status; 
   await t.runs.idle()
   // a hint still answers (and does nothing for Boat)
   t.runs.hint({ root: t.cfg.root, repo: 'me/app', cfg: t.cfg })
+  await t.end()
+  noBoat(t)
+})
+
+test('Boat off: a run the hosts never hold for their units in all says so (not "no room now")', async () => {
+  // one host, 4 CPUs (2 units), 4 slots: three 1-unit shards never fit at once
+  const t = await setup({ hosts: [{ ...H1, slots: 4 }] })
+  const a = await t.ask('three')
+  assert.ok('why' in a, JSON.stringify(a))
+  assert.equal(a.why, 'ssh: the hosts can never hold the 3 shard(s) of this run at once (2 unit(s) in all, the run needs 3; 8192 MB in all, the run needs 12288): add a host; Boat is off on this machine')
   await t.end()
   noBoat(t)
 })
@@ -440,14 +457,41 @@ test('B1, Boat on: a run whose gate was not checked: a host fault with no free h
   await t.end()
 })
 
-test('B1, Boat on: two asks race for the last host slots; the one whose gate was not asked goes here (no gh call inside the queue)', async () => {
+test('B1, Boat on: two asks race for the last host slots; the one that lost asks the gate outside the queue, once, and goes to Boat (no gh call inside the queue)', async () => {
   const t = await setup({ boatOn: true })
   const [a, b] = await Promise.all([t.ask('two'), t.ask('two')])
   assert.ok('run' in a, JSON.stringify(a))
-  assert.deepEqual(b, { why: 'ssh hosts filled while the ask waited; ask again' })
-  assert.deepEqual(t.gateCalls, [])
-  await t.follow(a.run)
+  assert.ok('run' in b, JSON.stringify(b))
+  // the gate was asked once: for the run that lost the race, after its first place in the queue
+  assert.deepEqual(t.gateCalls, ['me/app'])
+  const ra = await t.follow(a.run)
+  const rb = await t.follow(b.run)
+  assert.equal(ra.code, 0, ra.out + ra.receipt)
+  assert.equal(rb.code, 0, rb.out + rb.receipt)
+  assert.match(ra.out, /on=h1/)
+  assert.match(ra.out, /on=h2/)
+  assert.doesNotMatch(rb.out, /on=h[12]/)
+  assert.match(rb.out, /on=boat/)
   await t.end()
+})
+
+test('B1, Boat on: the same race with a repo the gate refuses: the run that lost goes here with the gate\'s why, and Boat is not called', async () => {
+  // the owner not in boat.owners (no gh call), then a public repo (one gh call, for the run that lost)
+  const cases: [Opts, string, string[]][] = [
+    [{ owners: [] }, 'Boat: owner me is not in boat.owners on this machine', []],
+    [{ priv: false }, 'Boat: me/app is not private', ['me/app']],
+  ]
+  for (const [o, why, gate] of cases) {
+    const t = await setup({ boatOn: true, ...o })
+    const [a, b] = await Promise.all([t.ask('two'), t.ask('two')])
+    assert.ok('run' in a, JSON.stringify(a))
+    assert.deepEqual(b, { why }, 'the broker runs it here')
+    assert.deepEqual(t.gateCalls, gate)
+    const ra = await t.follow(a.run)
+    assert.equal(ra.code, 0, ra.out + ra.receipt)
+    assert.ok(!t.fake.calls.some((c) => /^(create|resume|env|place)/.test(c)), t.fake.calls.join(','))
+    await t.end()
+  }
 })
 
 test('extra repos on ssh hosts (#72): no privacy check (no gh call) with Boat off, a public repo ships; with Boat on a shard on Boat still checks', async () => {
