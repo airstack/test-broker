@@ -6,6 +6,9 @@
     "artifacts": ["test-results"]
   },
   "suites": {
+    "lint": {
+      "local": { "cpus": 2, "minCpus": 1 }
+    },
     "unit": {
       "local": { "cpus": 4, "minCpus": 2, "memGb": 4 },
       "remote": {
@@ -17,14 +20,11 @@
       "local": { "cpus": 8, "minCpus": 4, "memGb": 8, "locks": ["port:3000"] },
       "remote": {
         "shards": [
-          { "name": "e2e-1", "size": "large", "args": ["e2e", "--shard=1/2"] },
-          { "name": "e2e-2", "size": "large", "args": ["e2e", "--shard=2/2"] }
+          { "name": "e2e-1", "units": 2, "memGb": 6, "args": ["e2e", "--shard=1/2"], "passArgs": true },
+          { "name": "e2e-2", "units": 2, "memGb": 6, "args": ["e2e", "--shard=2/2"], "passArgs": true }
         ],
         "maxSec": 1800
       }
-    },
-    "lint": {
-      "local": { "cpus": 2, "minCpus": 1 }
     }
   }
 }

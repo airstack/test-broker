@@ -30,6 +30,17 @@ For someone changing the code. What it does and how to use it: [README.md](READM
   `release.sh` checks the tag is above the last one, pushes it, and makes a GitHub release whose notes list the
   PRs merged since the last tag. `install.sh` prints the version (`git describe`; a commit after the last tag
   shows as `v0.2.0-3-gabc1234`).
+- `release.sh` also attaches the release tarball, `test-broker-vX.Y.Z.tar.gz`, made by `scripts/pack.sh vX.Y.Z`:
+  `git archive` of the tag without `test/`, plus `VERSION` (the tag), `RELEASE` (the commit) and `SHA256SUMS` (every
+  other file; `install.sh` refuses an unpack that does not match it). It is the install with no clone (README,
+  Install): unpack it and run its `scripts/install.sh`. Make one by hand with `scripts/pack.sh <tag or commit> <out
+  dir>`. The order in `release.sh`: the local tag, then the pack (a failure deletes the local tag; nothing is
+  public), then the push, then a **draft** release with the tarball in one step, then publish. So a public release
+  always has its tarball; a failure says what to run next.
+- Why not `npm install -g`: Node does not strip types from `.ts` files under `node_modules`
+  (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), and test-broker has no build step. npm would also need a version
+  in `package.json` (a version bump per release) and, with a system Node, root for its global prefix. The tarball
+  keeps the tag as the only version and installs into `~/.local/share/test-broker`, as a clone does.
 - Bump: patch for fixes, minor for new features or behavior changes, major once there is a stable interface to
   break (`test-broker usage --json`, schema `test-broker-usage/2`: only add fields to it; the CLI's exit codes).
 
@@ -55,6 +66,7 @@ Core (`src/core/`):
 | `boatpool.ts` | a broker's own Boat pool: `setState`, `place`, budget, reconcile, idle stop, quarantine, `resetBox`; reads `PoolCfg`; hooks `fixed` (not Boat's boxes) and `keep` (never deleted) |
 | `boxes-db.ts` | the boxes table: `BoxTable` (on any open SQLite file), `BoxesDb` (a file with just that table), `BoxStore` |
 | `clikit.ts` | the CLI kit: a command table, the pre-scan for the command path, standard parsing (`util.parseArgs`, our own checks, "Did you mean"), raw commands, grouped help for 100 columns, color per stream, `--json` errors |
+| `completion.ts` | shell completion scripts (bash, zsh, fish) made from a kit command table: commands, flags, an arg's `choices`, and an arg's `complete` kind listed at completion time by `<app> __complete <kind>` |
 | `boat-commands.ts` | the shell commands run on a box: run a shard through the wrapper, kill a slot, the seed probe, artifacts |
 | `mirror.ts` | one bare mirror per repo (URL passed on every fetch, hooks/fsmonitor off); by-sha fetch; bundles; `cloneForRun`; gated gc; `isMerged`; per-repo mutex; `repoDir` |
 | `snapshot.ts` | the working tree as a commit (temp index), head candidates, the bundle stream |
@@ -73,6 +85,8 @@ test-broker (`src/tb/`):
 | `cmd/box.ts` | the Boxes group: `box list`, `box show`, `box pause`, `box resume`, `box reset <box>` (`--drain`: the `resetDrain` op) / `--all`, `box probe`, `box add ssh` and `box remove` (the machine config changed through `cmd/setup.ts`), and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
 | `cmd/setup.ts` | the Setup group: `config path`, `config show`, `config check`, `doctor` (its checks: `boatSide` from the server's `hello` or the `boat` CLI, #72; `sshHostCheck` through `SshHost`). The safe write of the machine config (`readConfigFile`, `writeConfigFile`: the symlink's target, a backup with the newest 5 kept, a temp file and a rename, nothing written when it changed meanwhile) and `applyConfigChange` (parse, `--dry-run`, write, reload when the server reads that file) |
 | `cmd/server.ts` | the Server group: `server run` (imports `main.ts` only then), `start`/`stop`/`restart` (`systemctl --user`, the no-unit and no-bus answers, `--yes`), `status` (the `hello` op), `reload`, `logs` (the file) |
+| `cmd/install.ts` | `server install` / `server uninstall` (the user units from `scripts/*.service`, the same text as `install.sh`; `installRoot`: the `current` link of a release) and doctor's `serviceCheck` |
+| `cmd/complete.ts` | `completion <shell>` and the hidden `__complete <kind>`, kind `box` or `suite` (box names only from a server that answers within 0.5 s) |
 | `cmd/common.ts` | shared by the commands: `Conn` (the socket), the lenient `parseFlags`, the server-down answers, `request` |
 | `boxstate.ts` | one state model for a box (`boxView`: the state shown and every reason it is out, with until when) and `usable` / `recheckUsable` / `probeUsable`, which every placement, probe and recheck asks |
 | `version.ts` | the installed release (`VERSION`), its server code's hash (`SERVER_TREE`), `versionMatch` |
@@ -181,23 +195,31 @@ test in `test/tb/reload.test.ts`. A key that cannot change while the server runs
    old op that changes what it does.
 4. Never style `run`'s output, `usage`, the old names or anything under `--json`.
 5. Add it to the CLI section of `docs/test-broker.md`, and a test.
+6. Shell completion picks it up from the table. Give a positional arg `choices` (fixed values) or `complete: '<kind>'`
+   (values `__complete <kind>` lists: `box`, `suite`). A flag whose `value` is `path` completes as a file.
 
 `parse: 'raw'` hands the handler argv as is (after the path): `run` and the lenient commands (`ask`, `status`,
 `logs`, `cancel`) use it to keep their old parsing.
 
 ## Installing without a restart
 
-`scripts/install.sh` restarts test-brokerd (and cancels its remote runs) only when a file the server runs changed:
-when the hash `scripts/server-tree.sh` prints for the new commit differs from the running release's. That script
-holds the one list of paths that do not count: `src/tb/cli.ts`, `src/tb/cmd/`, `src/core/clikit.ts`,
-`bin/test-broker` (the client only), the web view, the install, release and server-tree scripts, tests and docs. A
-file the server imports (`boxstate.ts`, `version.ts`, anything else in `src/tb/` or `src/core/`) restarts it. Keep
-the client's modules out of the server's imports, or add them to the list.
+`scripts/install.sh` restarts test-brokerd (and cancels its remote runs) only when a file the server runs changed.
+`scripts/server-tree.sh <dir>` hashes the files on disk of a release dir (no git: the same for a clone and a
+tarball install): each regular file and symlink, minus one anchored list of client-only paths, sorted, as path, exec
+bit and sha256 (a symlink: its target). The list: `src/tb/cli.ts`, `src/tb/cmd/`, `src/core/clikit.ts`,
+`src/core/completion.ts`, `bin/test-broker` (exactly; not `bin/test-brokerd`), the web view, the scripts that are not
+the server's, tests, examples, `docs/` and the top level's `*.md` (a `.md` deeper down counts), and the files the
+install and the pack write (`VERSION`, `RELEASE`, `SERVER_TREE`, `SHA256SUMS`, `EXECUTABLES`). A `find` that fails
+ends it with no hash. A file the server imports (`boxstate.ts`, `version.ts`, anything else in
+`src/tb/` or `src/core/`) restarts it. Keep the client's modules out of the server's imports, or add them to the list.
 
-`install.sh` writes that hash next to `VERSION` as `SERVER_TREE` (and, when it skips the restart, into the running
-release's dir too). The server reports its release's `version` and `serverTree` in `hello` and `status`;
-`versionMatch` (`version.ts`) compares them with the client's, so `server status` and `doctor` ask for a restart only
-when the server code differs, not after a client-only release. `cmd/server.ts` imports `main.ts` only inside `server run` (a dynamic import), so the other commands
+`install.sh` hashes the new release and the dir the running daemon was started from (from `/proc/<MainPID>/cmdline`),
+both fresh, and skips the restart only when the daemon is active, that dir is known, both hashes are equal (a hash
+that fails, for an unreadable dir, is no hash), the daemon runs with the unit's `PATH` (`/proc/<MainPID>/environ`),
+and the unit did not change. With no user bus while a server answers it changes nothing and exits 1. It writes the new release's hash next to `VERSION` as `SERVER_TREE`. The server reports its
+release's `version` and `serverTree` in `hello` and `status`; `versionMatch` (`version.ts`) compares them with the
+client's, so `server status` and `doctor` ask for a restart only when the server code differs, not after a
+client-only release. `cmd/server.ts` imports `main.ts` only inside `server run` (a dynamic import), so the other commands
 never load the server.
 
 ## The scheduler loop (ci-broker)

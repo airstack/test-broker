@@ -192,7 +192,7 @@ test('server start|stop|restart: no unit; no user bus; stop and restart with run
   const sc = fakeSystemctl(m.root)
   let r = await cli(['server', 'start'], { ...m.env, PATH: sc.PATH })
   assert.equal(r.code, 1)
-  assert.match(r.err, /^test-broker: no service unit \(.*config\/systemd\/user\/test-brokerd\.service\); run scripts\/install\.sh, or 'test-broker server run'\n$/)
+  assert.match(r.err, /^test-broker: no service unit \(.*config\/systemd\/user\/test-brokerd\.service\); run 'test-broker server install', or 'test-broker server run'\n$/)
   assert.deepEqual(sc.calls(), [])
   unit(m)
   // a server with a lease here and a remote run going
@@ -333,9 +333,8 @@ test('server status and doctor after a client-only release (#78): no restart ask
 })
 
 test('scripts/server-tree.sh (#78): the same hash when only client files changed; another when a server file did', () => {
+  // the files on disk of a dir (no git); the full cases (mode, symlinks, the import graph) are in install-cmd.test.ts
   const root = tmp('tb-tree-')
-  const g = (...a: string[]) => execFileSync('git', ['-C', root, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { encoding: 'utf8' })
-  execFileSync('git', ['init', '-q', root])
   mkdirSync(join(root, 'src', 'tb', 'cmd'), { recursive: true })
   mkdirSync(join(root, 'src', 'core'), { recursive: true })
   const put = (f: string, v: string) => writeFileSync(join(root, f), v)
@@ -345,22 +344,15 @@ test('scripts/server-tree.sh (#78): the same hash when only client files changed
   put('src/core/clikit.ts', '1')
   put('src/core/boatpool.ts', '1')
   put('README.md', '1')
-  g('add', '-A')
-  g('commit', '-qm', 'one')
-  const hash = (rev = 'HEAD') => execFileSync(join(REPO, 'scripts', 'server-tree.sh'), [root, rev], { encoding: 'utf8' }).trim()
+  const hash = () => execFileSync(join(REPO, 'scripts', 'server-tree.sh'), [root], { encoding: 'utf8' }).trim()
   const first = hash()
-  assert.match(first, /^[0-9a-f]{40,64}$/)
+  assert.match(first, /^[0-9a-f]{64}$/)
   for (const f of ['src/tb/cli.ts', 'src/tb/cmd/box.ts', 'src/core/clikit.ts', 'README.md']) put(f, '2')
   mkdirSync(join(root, 'test'))
   put('test/x.test.ts', '1')
-  g('add', '-A')
-  g('commit', '-qm', 'client only')
   assert.equal(hash(), first)
   put('src/core/boatpool.ts', '2')
-  g('add', '-A')
-  g('commit', '-qm', 'server')
   assert.notEqual(hash(), first)
-  assert.equal(hash('HEAD~2'), first, 'any commit, by name')
 })
 
 test('server start against an older server (no hello op, #78): says so at once, exit 0; no 15 s wait', async () => {

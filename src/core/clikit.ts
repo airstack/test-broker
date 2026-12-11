@@ -13,7 +13,15 @@ export type Flag = {
   multiple?: boolean
   hidden?: boolean
 }
-export type Arg = { name: string; required?: boolean; variadic?: boolean }
+export type Arg = {
+  name: string
+  required?: boolean
+  variadic?: boolean
+  /** shell completion: the values it takes (the handler still checks them) */
+  choices?: string[]
+  /** shell completion: a kind of value the app lists at completion time (`<app> __complete <kind>`) */
+  complete?: string
+}
 export type Values = Record<string, string | boolean | string[] | undefined>
 
 export type Command = {

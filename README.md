@@ -3,17 +3,16 @@
 > **Beta.** test-broker works every day on the author's machines, but expect rough edges. Please report problems in
 > [GitHub issues](https://github.com/airstack/test-broker/issues).
 
-test-broker manages distributed test runs, here and on remote boxes. It decides **where a test run may start,
-now**. Many AI agents (or people) on one dev machine all want to
-run tests at the same time. Without a broker they overload the CPUs, and every run gets slow. test-broker answers
-each ask in under 2 seconds and never queues. The answer is one of:
+Many AI agents (or people) on one dev machine all want to run tests at the same time. Without a broker they overload
+the CPUs, and every run gets slow. test-broker decides **where a test run may start, now**. It answers each ask in
+under 2 seconds and never queues. The answer is one of:
 
 - **run it here with N CPUs**: the command runs on this machine with `TEST_BROKER_CPUS=N`;
-- **running on Boat**: the suite runs in [Boat](https://boat.dev) cloud sandboxes (optional), and the output streams
-  back;
+- **run it on remote boxes**: the suite's shards run on your own ssh hosts or in [Boat](https://boat.dev) cloud
+  sandboxes (both optional), and the output streams back;
 - **busy**: nothing ran (exit 75), and the message says why, so the caller can wait or do other work.
 
-It runs as a small daemon for your user (`test-brokerd`, a systemd user service). No root is needed.
+It runs as a small server for your user (`test-brokerd`, a systemd user service). No root is needed.
 
 The repo also holds **ci-broker**, an opt-in and experimental broker for GitHub Actions self-hosted runners. It is
 not installed by default. See [ci/README.md](ci/README.md).
@@ -23,23 +22,30 @@ not installed by default. See [ci/README.md](ci/README.md).
 - Linux with systemd (a user session; `loginctl enable-linger` keeps it up after you log out)
 - Node.js 24 or later on `PATH` (test-broker uses Node's built-in TypeScript support and `node:sqlite`; there is no
   build step and no npm dependency at run time)
-- git
-- Optional, for Boat: the [Boat CLI](https://boat.dev) (logged in) and the GitHub CLI `gh` (logged in). Boat is off
-  until you turn it on (see [Boat](#boat-optional)).
+- git, curl and tar
+- Optional, for remote runs: the [Boat CLI](https://boat.dev) and the GitHub CLI `gh` (both logged in), and your own
+  ssh hosts if you have some. In this release ssh hosts run inside the Boat side of the server, so they need the Boat
+  CLI too ([#72](https://github.com/airstack/test-broker/issues/72)). Remote runs are off until you turn them on (see
+  [Boat](#boat-optional)).
 
 ## Install
 
-1. Clone the repo:
+Each release has a tarball on its [GitHub release page](https://github.com/airstack/test-broker/releases). Install
+from it (no git clone):
+
+1. Download and unpack the release you want (here v0.12.0, the first release with a tarball):
    ```bash
-   git clone https://github.com/airstack/test-broker.git ~/test-broker
-   cd ~/test-broker
+   v=v0.12.0
+   cd "$(mktemp -d)"
+   curl -fsSL "https://github.com/airstack/test-broker/releases/download/$v/test-broker-$v.tar.gz" | tar -xz
    ```
-2. Install the command and the service. This copies the checkout's `HEAD` to
-   `~/.local/share/test-broker/releases/<sha>/`, links `~/.local/bin/test-broker`, and starts
-   `test-brokerd.service`:
+2. Install the command and the service. This copies the code to
+   `~/.local/share/test-broker/releases/<sha>/`, links `~/.local/bin/test-broker`, and starts the services
+   `test-brokerd` and `test-broker-web`:
    ```bash
-   scripts/install.sh
+   "./test-broker-$v/scripts/install.sh"
    ```
+   The unpacked dir is not needed after this.
 3. Keep the service running after you log out:
    ```bash
    loginctl enable-linger "$USER"
@@ -49,37 +55,70 @@ not installed by default. See [ci/README.md](ci/README.md).
    test-broker doctor
    ```
 
-To update, run `git checkout main && git pull` and then `scripts/install.sh` again. To install a given release, check out its tag first
-(`git checkout v0.2.0`; the list: `git tag -l 'v*'` or the GitHub releases page). To roll back, install an older tag.
-The install prints the version it installed and writes it to `~/.local/share/test-broker/current/VERSION`. The
-install refuses a checkout with uncommitted changes. A restart cancels running Boat runs; local commands go on,
-without a lease. The daemon restarts only when a file it runs changed.
+**From a git clone** (to follow `main`, or to change the code): `git clone
+https://github.com/airstack/test-broker.git ~/test-broker`, then `~/test-broker/scripts/install.sh`. It installs the
+checkout's `HEAD` and refuses a checkout with uncommitted changes.
 
-To uninstall:
+**Upgrade.**
+
+- Tarball: do steps 1 and 2 again with the new version. To roll back, install an older version the same way.
+- Clone: `git checkout main && git pull`, then `scripts/install.sh`. For a given release, check out its tag first
+  (`git checkout v0.12.0`; the list: `git tag -l 'v*'`).
+
+The install prints the version it installed and writes it to `~/.local/share/test-broker/current/VERSION`. The
+daemon restarts only when a file it runs changed. A restart cancels running remote runs; local commands go on,
+without a lease.
+
+**The service only.** `test-broker server install [--web]` writes the systemd user unit(s) for the code it runs from,
+then runs `daemon-reload` and `enable --now`. It says when lingering is off. Run it again after you install `boat` or
+`gh`, or after you move Node (the unit's `PATH` names them). `--dry-run` shows the units first.
+
+**Uninstall:**
 
 ```bash
-systemctl --user disable --now test-brokerd.service
-rm -f ~/.config/systemd/user/test-brokerd.service ~/.local/bin/test-broker
-rm -rf ~/.local/share/test-broker        # the releases
-rm -rf ~/.local/state/test-broker        # optional: run history and logs
+test-broker server uninstall               # stops the service, removes its units
+rm -f ~/.local/bin/test-broker
+rm -rf ~/.local/share/test-broker          # the releases
+rm -rf ~/.config/test-broker               # optional: the config
+rm -rf ~/.local/state/test-broker          # optional: run history and logs
 ```
+
+**Shell completion** (commands, flags, box names and suite names):
+
+```bash
+test-broker completion bash > ~/.local/share/bash-completion/completions/test-broker   # bash
+test-broker completion zsh > "${fpath[1]}/_test-broker"                                # zsh: a dir on $fpath
+test-broker completion fish > ~/.config/fish/completions/test-broker.fish              # fish
+```
+
+Open a new shell after. Make the script again after an upgrade. The tests run the bash script; the zsh and fish
+scripts are only checked for syntax where those shells are installed (please report problems).
 
 ## Quick start
 
-1. Install (above): `scripts/install.sh`. It starts the server as a systemd user service.
-2. Start the server if it is not up (or, with no systemd user service, `test-broker server run` in a terminal; it
-   runs in the foreground only, and Ctrl-C or closing that terminal stops it):
-   ```bash
-   test-broker server start
-   ```
-3. Check the setup. Each check prints `ok`, `warn` or `fail`, and a fix for each warn and fail:
+1. Install (above). The server runs as a systemd user service. With no user service, run it in a terminal instead:
+   `test-broker server run` (it runs in the foreground only: Ctrl-C or closing that terminal stops it).
+2. Check the setup. Each check prints `ok`, `warn` or `fail`, and a fix for each warn and fail:
    ```bash
    test-broker doctor
    ```
-4. In a repo with a `.test-broker.json` (next section), run a first suite:
+3. In a repo, add a `.test-broker.json` (next section), then run a first suite through the broker:
    ```bash
    test-broker run unit -- npm test
    ```
+4. See what ran: `test-broker status`, and `test-broker usage`.
+
+The [getting-started guide](docs/getting-started.md) goes from here to a first remote run on an ssh host.
+
+## Docs
+
+| doc | what |
+|---|---|
+| [docs/getting-started.md](docs/getting-started.md) | from zero to a first remote run: install, an ssh host, `.test-broker.json`, `remote.sh` |
+| [examples/](examples/) | an example `.test-broker.json` and a working `remote.sh` for a Node repo |
+| [docs/test-broker.md](docs/test-broker.md) | the full reference: every command, Boat pools, packing, ssh hosts, steering, usage reports |
+| [DEVELOPMENT.md](DEVELOPMENT.md) | for changing the code: layout, tests, releases, the remote script contract |
+| [ci/README.md](ci/README.md) | ci-broker (opt-in, experimental) |
 
 ## Use it in a repo
 
@@ -159,6 +198,7 @@ Setup
   config show [--repo]        the config in effect, with defaults filled in
   config check                validate the machine config and this repo's config
   doctor                      check the server, Boat, each ssh host and this repo
+  completion <shell>          print a shell completion script (bash, zsh, fish)
 
 Server
   server run                  run the server in the foreground
@@ -166,6 +206,8 @@ Server
   server status               is it up, its version, uptime, socket
   server reload               apply config changes without stopping runs
   server logs [-f]            the server log
+  server install [--web]      install the service: the systemd user unit, started at login
+  server uninstall            stop the service and remove its unit(s)
 
 Options: --json  --no-color  -h, --help  -V, --version
 ```
@@ -193,8 +235,8 @@ Boat is off by default. To turn it on:
    boxes) and a remote script that runs one shard on a box. `boat` is the old name of `remote`; it still works. See
    [examples/.test-broker.json](examples/.test-broker.json) and the remote script contract in
    [DEVELOPMENT.md](DEVELOPMENT.md#the-remote-script-contract).
-4. Run `scripts/install.sh` again (it puts `boat` and `gh` on the service's `PATH`), then try
-   `test-broker ask <suite>`.
+4. Run `test-broker server install` again (it puts `boat` and `gh` on the service's `PATH`), then
+   `test-broker server restart`, then try `test-broker ask <suite>`.
 
 Code goes to a box as a git bundle of your working tree (a snapshot), never from GitHub. The boxes' Boat environment
 injects no secrets.
@@ -211,7 +253,7 @@ on.
 
 ## Web view (read-only)
 
-`scripts/install.sh` also runs `test-broker-web`, a read-only web page of the daemon: live and recent runs, a run's
+`scripts/install.sh` (and `test-broker server install --web`) also runs `test-broker-web`, a read-only web page of the daemon: live and recent runs, a run's
 log (it refreshes while the run goes on), the Boat boxes and usage. It is its own service, so a fault in it never
 touches the daemon or its runs. It has no route that changes anything.
 
@@ -264,7 +306,8 @@ src/core/   shared by both brokers: the Boat CLI wrapper, the box pool, the on-b
 src/tb/     test-broker (the CLI and test-brokerd)
 src/ci/     ci-broker (opt-in; test-broker never imports it)
 ci/         ci-broker's scripts, workflow templates and example profile
-scripts/    the test-broker install and its systemd unit
+scripts/    the test-broker install, its systemd unit templates, the release and its tarball
+examples/   an example .test-broker.json and remote.sh
 test/       node:test suites (test/core, test/tb, test/ci)
 ```
 

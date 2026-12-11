@@ -15,6 +15,7 @@ import { login } from '../ssh-hosts.ts'
 import { cliVersion, serverTree, versionMatch } from '../version.ts'
 import { CliError, Conn, EXIT_FAILED, request, within } from './common.ts'
 import type { Hello } from './server.ts'
+import { serviceCheck } from './install.ts'
 
 /** the machine config file (the server reads `<configDir>/config.json`, machine-config.ts) */
 export const machineConfigPath = (env = process.env) => join(configDir(env), 'config.json')
@@ -349,6 +350,8 @@ export async function doctorChecks(): Promise<Check[]> {
       C.splice(i + 1, 0, { check: 'config path', status: 'warn', detail: `the server reads ${sp}, this shell ${path} (another XDG_CONFIG_HOME)`, fix: 'run the CLI with the server\'s XDG_CONFIG_HOME, or fix the unit\'s environment' })
     }
   }
+  // 3b. the service: its unit is installed and enabled (#79)
+  C.push(await serviceCheck())
   if (cfg) {
     // 4. Boat
     const side = await boatSide(cfg, srv, () => boatCli(cfg.boatBin))
