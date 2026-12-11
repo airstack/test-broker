@@ -745,6 +745,50 @@ test('box reset <box>: its quarantine and fail counts; an ssh host\'s down mark 
   assert.match(JSON.stringify(t.runs.resetBox('zz')), /no box zz/)
 })
 
+test('box reset <box> --drain (resetDrain, #78): an ssh host\'s automatic drain goes with its quarantine and down mark; its recheck plan goes; a pause stays', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  quarantine(t)
+  t.runs.sshMarkDown('ssh-h1', 'no route')
+  t.runs.flags.setDrain('ssh-h1', { at: clk.t, by: 'hang', reason: 'hung twice' })
+  t.runs.pauseBox('h1', null, 'mine')
+  clk.t += MIN
+  assert.ok(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.view.out.some((o) => o.kind === 'retired'))
+  const r = t.runs.resetDrain('h1')
+  assert.deepEqual(r, { box: 'ssh-h1', cleared: ['quarantine', 'fail counts', 'down mark', 'hang drain'], drain: { at: clk.t - MIN, by: 'hang', reason: 'hung twice' } })
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  assert.equal(t.runs.flags.drain('ssh-h1'), null)
+  assert.equal(t.runs.flags.scoreFrom('ssh-h1'), clk.t)
+  assert.ok(t.runs.flags.pause('ssh-h1'), 'a pause stays: box resume ends it')
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.view.out.map((o) => o.kind), ['paused'])
+  t.runs.resumeBox('h1')
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.view.shown, 'idle')
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.recheck, null, 'nothing left to recheck')
+  assert.match(t.logs.join('\n'), /box ssh-h1: reset by the operator \(quarantine, fail counts, down mark, hang drain cleared\) \(the drain was: hung twice\)/)
+})
+
+test('box reset <box> --drain (#78): the hang and install-fault counts go too; an ssh host is cleaned (slots killed, the drain\'s repo installs reset) before its next shard', async () => {
+  const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }] })
+  const priv = t.runs as unknown as { hangs: Map<string, number[]>; installFaults: Map<string, number>; sshClean: Set<string> }
+  priv.hangs.set('ssh-h1', [Date.now()])
+  priv.installFaults.set('ssh-h1#0#me/app', 2)
+  priv.installFaults.set('ssh-h2#0#me/app', 1)
+  t.runs.flags.setDrain('ssh-h1', { at: Date.now(), by: 'install', reason: 'install failed twice', repo: 'me/app' })
+  assert.ok(priv.sshClean.has('ssh-h1'))
+  const before = t.ssh.calls().length
+  const r = t.runs.resetDrain('h1')
+  assert.deepEqual((r as { cleared: string[] }).cleared, ['install drain'])
+  assert.equal(priv.hangs.has('ssh-h1'), false)
+  assert.deepEqual([...priv.installFaults.keys()], ['ssh-h2#0#me/app'], 'only this box\'s counts')
+  assert.equal(priv.sshClean.has('ssh-h1'), false, 'no shard until it is cleaned')
+  await t.runs.idle()
+  assert.ok(priv.sshClean.has('ssh-h1'), 'cleaned')
+  const calls = t.ssh.calls().slice(before).map((c) => c.at(-1)!)
+  assert.ok(calls.some((c) => c.includes('cib/[0-9]*')), 'the slots killed')
+  assert.ok(calls.some((c) => c.includes('me__app') && c.includes('removed $total')), 'the repo\'s installs reset')
+  assert.match(t.logs.join('\n'), /box ssh-h1: install reset of me\/app in each slot: removed 0/)
+})
+
 test('box show: the view, the row, speed, fails, the pause, the recheck plan and the last 20 events newest first', async () => {
   const clk = { t: Date.now() }
   const usage = new RunsDb(':memory:')

@@ -157,6 +157,33 @@ test('a config that does not parse changes nothing: ok false, the error, logged'
   assert.deepEqual(logs, ['reload (SIGHUP): failed: config.json: budgetFactor: must be a number from 0.05 to 1; nothing changed'])
 })
 
+test('a throw while applying (#78): the Boat side goes back to the config in use, the broker never sees the new one; ok false, logged', async () => {
+  const cfg = base()
+  const b = broker({ cfg })
+  const next = structuredClone(cfg)
+  next.budgetFactor = 0.3
+  const seen: MachineConfig[] = []
+  const target = {
+    exclusive: <T>(fn: () => T) => Promise.resolve(fn()),
+    reconfigure: (c: MachineConfig) => {
+      seen.push(c)
+      if (seen.length === 1) throw new Error('boom')
+    },
+  }
+  const logs: string[] = []
+  const r = await reload({ broker: b, boat: target, load: () => next, log: (m) => logs.push(m) })
+  assert.deepEqual(r, { ok: false, changes: [], restartNeeded: [], errors: ['applying the config failed: boom'] })
+  assert.equal(b.cfg, cfg, 'the broker keeps the config in use')
+  assert.deepEqual(seen.map((c) => c.budgetFactor), [0.3, cfg.budgetFactor])
+  assert.equal(seen[1], cfg, 'the Boat side is put back on the very config in use')
+  assert.deepEqual(logs, ['reload: failed while applying it: boom; the config in use stays'])
+  // putting it back fails too: said, with what to do
+  const always = { exclusive: target.exclusive, reconfigure: () => { throw new Error('boom') } }
+  const r2 = await reload({ broker: b, boat: always, load: () => next, log: () => {} })
+  assert.deepEqual(r2.errors, ['applying the config failed: boom; putting the old config back failed too (boom): restart the server'])
+  assert.equal(b.cfg, cfg)
+})
+
 // ---- the Boat side, with ssh hosts
 
 // the run path of ssh.test.ts, with `hold <name>`: the shard runs until the test writes ~/release-<name> on the host
@@ -551,4 +578,31 @@ test('a host replaced by another machine starts with no speed of the old one: st
   // probe.test.ts pin that), so the scores rebuilt after the swap start empty
   t.runs.refreshSpeed()
   assert.equal(ins.scores.has('ssh-h1'), false)
+})
+
+test('a replaced host keeps what the operator set on the name (a pause, an operator drain), not the old machine\'s automatic drain; a removed host loses its pause (#78)', async () => {
+  const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }] })
+  t.runs.pauseBox('h1', null, 'moving it')
+  t.runs.flags.setDrain('ssh-h2', { at: 1, by: 'retire', reason: 'slow' })
+  await t.reloadWith((c) => {
+    c.ssh.hosts[0].host = 'h1b'
+    c.ssh.hosts[1].host = 'h2b'
+  })
+  await t.runs.idle()
+  assert.equal(t.runs.flags.pause('ssh-h1')?.reason, 'moving it', 'the pause stays on the new host')
+  assert.equal(t.shown('ssh-h1'), 'paused')
+  assert.match(t.logs.join('\n'), /box ssh-h1: ssh host h1 is free: replaced by the new one \(cleaned before its first shard\); still paused: test-broker box resume puts it in rotation/)
+  assert.equal(t.runs.flags.drain('ssh-h2'), null, 'the old machine\'s retire drain goes')
+  assert.notEqual(t.shown('ssh-h2'), 'retired')
+  // an operator drain (the old box drain) is a pause in the new model: it stays too
+  t.runs.drainBox('h2', 'mine')
+  await t.reloadWith((c) => (c.ssh.hosts[1].host = 'h2c'))
+  await t.runs.idle()
+  assert.equal(t.runs.flags.drain('ssh-h2')?.by, 'operator')
+  assert.equal(t.shown('ssh-h2'), 'paused')
+  // removed: its pause goes with it (a host added later under the name starts with none)
+  await t.reloadWith((c) => (c.ssh.hosts = c.ssh.hosts.filter((h) => h.name !== 'h1')))
+  await t.runs.idle()
+  assert.equal(t.runs.flags.pause('ssh-h1'), null)
+  assert.equal(t.shown('ssh-h1'), undefined)
 })

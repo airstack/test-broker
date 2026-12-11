@@ -30,12 +30,13 @@ export const COMMANDS: Command[] = [
     path: ['run'], group: 'Run tests', usage: 'run <suite> -- <cmd>', parse: 'raw', rawGlobals: 'self',
     summary: `run a suite here or on remote boxes (exit ${EXIT_BUSY} busy, ${EXIT_ADVISED} advised against)`,
     synopsis: 'run [options] <suite> [suite args…] -- <command…>',
-    description: `Asks test-brokerd, then: runs <command> here with TEST_BROKER_CPUS set (holding the lease until it exits), or follows the remote run (suite args go to its passArgs shards), or exits ${EXIT_BUSY} with why (busy), or exits ${EXIT_ADVISED} with the repo's advice (a heavy run steered off; TEST_BROKER_CONFIRM="<why>" runs it anyway). Here or remote: a suite with remote shards runs on remote boxes (Boat sandboxes or ssh hosts) when one is free, else here; --here keeps it on this machine. Server down: runs <command> directly; server up but no answer in 60s (or an error): runs it directly with TEST_BROKER_CPUS at a quarter of the machine. A remote run that does not start runs here instead and prints RESULT: LOCAL-PASS|LOCAL-FAIL; a heavy suite does not: it exits ${EXIT_BUSY} (TEST_BROKER_LOCAL_FALLBACK=1 lets it run here). --cpus, --force-load and --json work before or after the suite name; after it, any other argument is a suite arg. --here, --result-file, --no-color and -h work before the suite name only.`,
+    description: `Asks test-brokerd, then: runs <command> here with TEST_BROKER_CPUS set (holding the lease until it exits), or follows the remote run (suite args go to its passArgs shards), or exits ${EXIT_BUSY} with why (busy), or exits ${EXIT_ADVISED} with the repo's advice (a heavy run steered off; TEST_BROKER_CONFIRM="<why>" runs it anyway). Here or remote: a suite with remote shards runs on remote boxes (Boat sandboxes or ssh hosts) when one is free, else here; --here keeps it on this machine. Server down: runs <command> directly; server up but no answer in 60s (or an error): runs it directly with TEST_BROKER_CPUS at a quarter of the machine. A remote run that does not start runs here instead and prints RESULT: LOCAL-PASS|LOCAL-FAIL; a heavy suite does not: it exits ${EXIT_BUSY} (TEST_BROKER_LOCAL_FALLBACK=1 lets it run here). --cpus, --force-load, --json and -f/--follow work before or after the suite name; after it, any other argument is a suite arg. --here, --result-file, --no-color and -h work before the suite name only.`,
     flags: [
       { name: 'here', type: 'boolean', summary: 'run on this machine only: no remote boxes' },
       cpus, forceLoad,
       { ...json, summary: 'print the answer as one JSON line on stdout first' },
       { name: 'result-file', type: 'string', value: 'path', summary: 'write the result there as JSON when run ends (test-broker-result/1); also TEST_BROKER_RESULT_FILE' },
+      { name: 'follow', short: 'f', type: 'boolean', summary: 'accepted for old callers: run always follows a remote run to its end' },
       { ...noBoat, hidden: true },
     ],
     examples: [
@@ -66,10 +67,14 @@ export const COMMANDS: Command[] = [
     handler: cmdRun,
   },
   {
-    path: ['ask'], group: 'Run tests', usage: 'ask <suite>', parse: 'raw', synopsis: 'ask <suite> [options]',
+    path: ['ask'], group: 'Run tests', usage: 'ask <suite>', parse: 'raw', synopsis: 'ask [options] <suite>',
     summary: 'what a run would get now; takes nothing',
-    description: 'A peek: what a run would get now, here and on the remote boxes (per shard: now, a wait for a busy box, a resume or a create, and its usual time), the pool, today\'s budget and the steering checks. Takes no lease, no claim and starts nothing: use it to decide whether to run a heavy suite now or batch more changes first.',
-    flags: [cpus, noBoat, forceLoad, json],
+    description: 'A peek: what a run would get now, here and on the remote boxes (per shard: now, a wait for a busy box, a resume or a create, and its usual time), the pool, today\'s budget and the steering checks. Takes no lease, no claim and starts nothing: use it to decide whether to run a heavy suite now or batch more changes first. --cpus, --force-load and --json work before or after the suite name; --here before it only, as for run.',
+    flags: [
+      { name: 'here', type: 'boolean', summary: 'what a run on this machine only would get: no remote boxes' },
+      cpus, forceLoad, json,
+      { ...noBoat, hidden: true },
+    ],
     exits: [
       { code: 0, what: 'the run would start now (remote, or here)' },
       { code: 2, what: 'an error, or the server is not running' },
@@ -167,16 +172,17 @@ export const COMMANDS: Command[] = [
     handler: cmdBoxResume,
   },
   {
-    path: ['box', 'reset'], group: 'Boxes', usage: 'box reset <box> | --all', synopsis: 'box reset <box> | --all [--json]',
-    summary: 'clear a quarantine and its fail counts',
-    description: 'One box: its quarantine, its fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start again). --all: every quarantined box (a Boat box as stopped, an ssh host as idle), and every box\'s fail counts. It does not end a pause (box resume) or remove an automatic drain (an ssh host\'s comes back by a recheck).',
+    path: ['box', 'reset'], group: 'Boxes', usage: 'box reset <box> | --all', synopsis: 'box reset <box> [--drain] | --all [--json]',
+    summary: 'clear a quarantine and fail counts (--drain: an automatic drain)',
+    description: 'One box: its quarantine, its fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start again). With --drain, also its automatic drain (retire, hang, install), with no probe: its slow mark and its timeout, steal, hang and install-fault counts go, and its speed counts only shards and probes from now on; an ssh host is cleaned before its next shard (its slots killed; after an install drain, the installs of its repo reset); a Boat box is kept only if it still has work (a drained Boat box is deleted once free). --all: every quarantined box (a Boat box as stopped, an ssh host as idle), and every box\'s fail counts and recheck counts. It does not end a pause (box resume ends it, and a drain made with the old box drain). Without --drain an automatic drain stays (an ssh host\'s comes back by a recheck).',
     args: [{ name: 'box' }],
-    flags: [{ name: 'all', type: 'boolean', summary: 'every quarantined box' }, json],
+    flags: [{ name: 'drain', type: 'boolean', summary: 'also remove its automatic drain (retire, hang, install)' }, { name: 'all', type: 'boolean', summary: 'every quarantined box' }, json],
     examples: [
       { cmd: 'test-broker box reset devops2', what: 'clear the quarantine of ssh-devops2' },
+      { cmd: 'test-broker box reset devops2 --drain', what: 'also end its retire, hang or install drain: it takes shards again now' },
       { cmd: 'test-broker box reset --all', what: 'every quarantined box back' },
     ],
-    exits: [{ code: 0, what: 'done (also: nothing to reset, with a note)' }, { code: 1, what: 'it failed, or no such box' }, { code: 2, what: 'bad arguments' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (box reset <box> only; restart it)' }],
+    exits: [{ code: 0, what: 'done (also: nothing to reset, with a note)' }, { code: 1, what: 'it failed, or no such box' }, { code: 2, what: 'bad arguments' }, { code: 69, what: 'the server is not running' }, { code: 70, what: 'the server is older than this client (box reset <box> and --drain only; restart it)' }],
     handler: cmdBoxReset,
   },
   {
@@ -258,7 +264,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['server', 'run'], group: 'Server',
     summary: 'run the server in the foreground',
-    description: 'Runs test-brokerd in this process (the same code the service runs), with its log on stderr and in the server log. Ctrl-C (or SIGTERM) stops it and cancels its remote runs; SIGHUP reloads the config. For a machine with no systemd user service, or to watch it.',
+    description: 'Runs test-brokerd in this process (the same code the service runs), with its log on stderr and in the server log. It runs in the foreground only: Ctrl-C (or SIGTERM) stops it and cancels its remote runs, and so does closing its terminal (SIGHUP in a terminal stops it; elsewhere SIGHUP reloads the config). test-broker server reload applies config changes either way. To keep a server running after you log out, use the service: test-broker server start. For a machine with no systemd user service, or to watch it.',
     exits: [{ code: 0, what: 'stopped' }, { code: 1, what: 'it could not start (another server answers on the socket, a bad config)' }],
     handler: cmdServerRun,
   },

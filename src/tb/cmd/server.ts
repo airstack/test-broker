@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Ctx } from '../../core/clikit.ts'
 import { configDir, socketPath, stateDir } from '../machine-config.ts'
-import { cliVersion } from '../version.ts'
+import { cliVersion, serverTree, versionMatch, type VersionMatch } from '../version.ts'
 import { statusText, type StatusView } from './runs.ts'
 import { ago, CliError, Conn, EXIT_FAILED, request, UsageError, within } from './common.ts'
 
@@ -23,6 +23,9 @@ export const serverLogPath = (env = process.env) => join(stateDir(env), 'test-br
 
 /** `server run`: the server in this process, in the foreground (bin/test-brokerd runs the same code). Ctrl-C stops it. */
 export async function cmdServerRun(ctx: Ctx): Promise<number> {
+  // in the foreground, stdout and stderr are a terminal or a pipe that can close under it: a failed write is an
+  // 'error' event (EIO, EPIPE), and with no handler it would crash the server (the log file keeps every line)
+  for (const st of [process.stdout, process.stderr]) st.on('error', () => {})
   // the server's modules only here: the other commands never load them
   const { runServer } = await import('../main.ts')
   try {
@@ -30,8 +33,8 @@ export async function cmdServerRun(ctx: Ctx): Promise<number> {
   } catch (e) {
     throw new CliError((e as Error).message, EXIT_FAILED)
   }
-  if (!ctx.json) ctx.err(`test-brokerd running in the foreground on ${socketPath()} (pid ${process.pid}); Ctrl-C stops it\n`)
-  // the server ends the process (SIGTERM, SIGINT)
+  if (!ctx.json) ctx.err(`test-brokerd running in the foreground on ${socketPath()} (pid ${process.pid}); Ctrl-C stops it${process.stdout.isTTY || process.stderr.isTTY ? ', and so does closing this terminal' : ''}\n`)
+  // the server ends the process (SIGTERM, SIGINT; SIGHUP in a terminal)
   return new Promise<number>(() => {})
 }
 
@@ -75,13 +78,15 @@ export function systemctl(verb: string): Promise<void> {
   )
 }
 
-/** the server's hello within `ms`, or null */
-async function hello(ms: number): Promise<Record<string, unknown> | null> {
+/** the server's hello within `ms`; `old`: it answers, but has no hello op (a server older than this client); null:
+ *  no answer */
+async function hello(ms: number): Promise<Record<string, unknown> | { old: string } | null> {
   const c = await Conn.open()
   if (!c) return null
   c.send({ op: 'hello' })
   const m = await within(c.next(), ms)
   c.close()
+  if (m && m.t === 'error' && m.error.startsWith('unknown op ')) return { old: m.error }
   return m && m.t === 'hello' ? (m as Record<string, unknown>) : null
 }
 
@@ -108,10 +113,17 @@ export async function cmdServerCtl(verb: 'start' | 'stop' | 'restart', ctx: Ctx)
     return 0
   }
   // started: wait (at most 15 s) for it to answer
-  let h: Record<string, unknown> | null = null
+  let h: Record<string, unknown> | { old: string } | null = null
   for (let i = 0; i < 30 && !h; i++) {
     h = await hello(1000)
     if (!h) await new Promise((r) => setTimeout(r, 500))
+  }
+  if (h && 'old' in h) {
+    // it answers, with no hello op: an older server (`start` of a unit that was running, or a unit that runs an older
+    // release); the other ops still work, but the new commands need a newer server
+    if (ctx.json) ctx.out(`${JSON.stringify({ verb, ok: true, answers: true, older: true })}\n`)
+    else ctx.out(`test-brokerd ${verb === 'start' ? 'runs' : 'restarted'}, but it is older than this client (it has no hello op), on ${socketPath()}${verb === 'start' ? ': it was running already; test-broker server restart runs the installed version' : ': the unit runs an older release; run scripts/install.sh'}\n`)
+    return 0
   }
   if (ctx.json) ctx.out(`${JSON.stringify({ verb, ok: true, answers: !!h, ...(h ? { version: h.version, pid: h.pid } : {}) })}\n`)
   else if (h) ctx.out(`test-brokerd ${verb === 'start' ? 'started' : 'restarted'}: ${String(h.version ?? 'unknown').split(/\s+/)[0]}, pid ${h.pid}, on ${socketPath()}\n`)
@@ -119,7 +131,12 @@ export async function cmdServerCtl(verb: 'start' | 'stop' | 'restart', ctx: Ctx)
   return 0
 }
 
-export type Hello = { t: 'hello'; version: string | null; pid: number; startedAt: number; socket?: string; configPath?: string; stateDir?: string; boat?: string; ssh?: string }
+export type Hello = { t: 'hello'; version: string | null; serverTree?: string | null; pid: number; startedAt: number; socket?: string; configPath?: string; stateDir?: string; boat?: string; ssh?: string }
+
+/** what the server line adds about the client's version */
+export function versionNote(match: VersionMatch, client: string): string {
+  return match === 'same' ? '' : match === 'client-only' ? ` (this client: ${client}, a client-only change: no restart needed)` : ` (this client: ${client})`
+}
 
 /** `server status [--json]`: is it up, its version, uptime, socket, config; then leases, runs and boxes by state */
 export async function cmdServerStatus(ctx: Ctx): Promise<number> {
@@ -129,8 +146,8 @@ export async function cmdServerStatus(ctx: Ctx): Promise<number> {
   const s = st.t === 'status' ? (st as unknown as StatusView) : null
   const server = String(h.version ?? 'unknown').split(/\s+/)[0]
   const client = cliVersion()
-  const differs = server !== client
-  if (differs) ctx.err(`${ctx.style('err', 'yellow', 'warning:')} the server runs ${server}, this client is ${client}; restart it to run this version: test-broker server restart\n`)
+  const match = versionMatch(h, { version: client, serverTree: serverTree() })
+  if (match === 'differs') ctx.err(`${ctx.style('err', 'yellow', 'warning:')} the server runs ${server}, this client is ${client}; restart it to run this version: test-broker server restart\n`)
   const now = Date.now()
   if (ctx.json) {
     const { t: _t, ...rest } = h
@@ -142,12 +159,12 @@ export async function cmdServerStatus(ctx: Ctx): Promise<number> {
         shown.set(v, (shown.get(v) ?? 0) + 1)
       }
     }
-    ctx.out(`${JSON.stringify({ ...rest, clientVersion: client, leases: s?.leases.length ?? 0, runs: (s?.boat?.runs ?? []).filter((r) => !r.done).length, boxes: Object.fromEntries(shown) })}\n`)
+    ctx.out(`${JSON.stringify({ ...rest, clientVersion: client, versionMatch: match, leases: s?.leases.length ?? 0, runs: (s?.boat?.runs ?? []).filter((r) => !r.done).length, boxes: Object.fromEntries(shown) })}\n`)
     return 0
   }
   const bold = (t: string) => ctx.style('out', 'bold', t)
   const L = [
-    `${bold('server:')} test-brokerd ${server}, up ${ago(now - h.startedAt)}, pid ${h.pid}${differs ? ` (this client: ${client})` : ''}`,
+    `${bold('server:')} test-brokerd ${server}, up ${ago(now - h.startedAt)}, pid ${h.pid}${versionNote(match, client)}`,
     `${bold('socket:')} ${h.socket ?? socketPath()}`,
     `${bold('config:')} ${h.configPath ?? join(configDir(), 'config.json')}`,
     `${bold('state:')} ${h.stateDir ?? stateDir()}`,

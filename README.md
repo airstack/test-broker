@@ -67,7 +67,8 @@ rm -rf ~/.local/state/test-broker        # optional: run history and logs
 ## Quick start
 
 1. Install (above): `scripts/install.sh`. It starts the server as a systemd user service.
-2. Start the server if it is not up (or, with no systemd user service, `test-broker server run` in a terminal):
+2. Start the server if it is not up (or, with no systemd user service, `test-broker server run` in a terminal; it
+   runs in the foreground only, and Ctrl-C or closing that terminal stops it):
    ```bash
    test-broker server start
    ```
@@ -148,7 +149,7 @@ Boxes
   box show <box>              one box in detail, with its recent events
   box pause <box>             take it out of rotation (--for 2h, --reason)
   box resume <box>            put it back in rotation
-  box reset <box> | --all     clear a quarantine and its fail counts
+  box reset <box> | --all     clear a quarantine and fail counts (--drain: an automatic drain)
   box probe <box>             run a speed and health check now
   box add ssh <name>          add an ssh host (--host, --cpus, --mem-gb)
   box remove <box>            take an ssh host out of the config
@@ -172,7 +173,8 @@ Options: --json  --no-color  -h, --help  -V, --version
 `test-broker help <command>` (or `<command> --help`) prints its options, examples and exit codes. `test-broker
 --version` prints the installed release. The old names `boxes`, `reset`, `box drain` and `box undrain` still work,
 with their old output, until a later release (`box drain` keeps its old behavior: a Boat box is deleted once free;
-`box pause` never deletes a box).
+`box pause` never deletes a box). In place of `box undrain`: `box resume`, or `box reset <box> --drain` for an
+automatic drain (retire, hang, install).
 
 ## Boat (optional)
 

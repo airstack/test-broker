@@ -15,18 +15,19 @@ never styled.
 **Run tests**
 
 ```
-test-broker run [--here] [--result-file <path>] [--cpus N] [--force-load] [--json] <suite> [suite args…] -- <direct command…>
-test-broker ask <suite> [--json]        # a peek: what a run would get, here and on Boat; no lease, claim or start
+test-broker run [--here] [--result-file <path>] [--cpus N] [--force-load] [--json] [-f] <suite> [suite args…] -- <direct command…>
+test-broker ask [--here] [--cpus N] [--force-load] [--json] <suite>   # a peek: what a run would get, here and on Boat; no lease, claim or start
 test-broker hint --worktree <path> [--ttl 60m] [--gone]   # optional: an agent works here, tests are likely soon
 ```
 
-`run`'s `--cpus`, `--force-load` and `--json` work before or after the suite name; after it, any other argument is a
-suite arg. `--here`, `--result-file`, `-h` and `--no-color` work before the suite name only (after it they are suite
+`run`'s `--cpus`, `--force-load`, `--json` and `-f`/`--follow` work before or after the suite name (`-f` is accepted
+for old callers: `run` always follows a remote run to its end); after it, any other argument is a suite arg. `--here`, `--result-file`, `-h` and `--no-color` work before the suite name only (after it they are suite
 args). Its output and exit codes do not change in v1 (scripts read them).
 
 Here or remote: a suite with remote shards (`remote` in `.test-broker.json`) runs on remote boxes (Boat sandboxes or
 ssh hosts) when one can take it, else here. `--here` keeps it on this machine. `--no-boat` is the old name of
-`--here`; it still works and is hidden in the help.
+`--here`; it still works and is hidden in the help. `ask` takes `--here` the same way (before the suite name): what
+a run on this machine only would get.
 
 Signals: while the command runs here, SIGINT, SIGTERM and SIGHUP go to it, and `run` exits with its code. While `run`
 waits for an answer or follows a remote run, a signal closes the connection (the server cancels the remote run), and
@@ -83,7 +84,8 @@ test-broker box show <box> [--json]     # one box in detail, with its last 20 ev
 test-broker box pause <box> [--for 2h] [--reason "<why>"] [--json]   # no new shards until resumed (or --for ends)
 test-broker box resume <box> [--json]   # back in rotation
 test-broker box reset <box> [--json]    # one box: its quarantine, fail counts, hold (ssh: down mark, recheck counts)
-test-broker box reset --all [--json]    # every quarantined box back, fail counts cleared
+test-broker box reset <box> --drain     # the same, and its automatic drain (retire, hang, install)
+test-broker box reset --all [--json]    # every quarantined box back, fail counts and recheck counts cleared
 test-broker box probe <box> [--json]    # a speed and health check of an idle box now (also a paused one)
 test-broker box add ssh <name> --host <alias> --cpus N --mem-gb N [--user U] [--slots N] [--provider P]
                     [--no-fsync] [--no-pin] [--enable] [--dry-run] [--no-check] [--json]
@@ -112,13 +114,27 @@ box that is not paused says so and exits 0. Pauses are in `state/box-flags.json`
 
 **Reset.** `box reset <box>` clears one box's quarantine (a Boat box comes back as stopped, an ssh host as idle), its
 fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start
-again). Nothing to clear: a note, exit 0. It does not end a pause or remove an automatic drain. `box reset --all` is
-today's reset of every quarantined box.
+again). Nothing to clear: a note, exit 0. It does not end a pause; without `--drain` it does not remove an automatic
+drain. `box reset --all` is today's reset of every quarantined box.
+
+**End an automatic drain.** `box reset <box> --drain` does what `box reset <box>` does, and also removes the box's
+automatic drain (retire, hang or install). Its slow mark goes, its speed counts only shards and probes from now on
+(`scoreFrom`), and its timeout, CPU-steal, slow-disk, hang and install-fault counts are cleared, so old samples or
+one more fault do not drain it again at once. It runs no probe: unlike a recheck, it does not check that the box is
+healthy or fast. An ssh host is then cleaned before its next shard, as at a server start: what is left in its slots
+is killed, and after an install drain the installs (`node_modules`) of the drain's repo are reset in each slot
+(every repo's, for a drain that names none). This never runs while a shard of ours is on the host, and the host
+takes no shard until it passes (a failure is logged and tried again by the sweep each minute). A Boat box gets no
+cleanup. It only helps a Boat box that still has work: a Boat box with an automatic drain is deleted as soon as it
+is free, so `--drain` keeps it only when it runs before that. An operator drain (the old
+`box drain`) shows as a pause: `box resume` ends it. The reply's `drain` is the drain it removed (null: none). It is
+a new socket op (`resetDrain`), so an older server answers that it is older than the client (exit 70) and changes
+nothing. Use it instead of `box undrain`, which goes in a later release.
 
 The old names work until a later release, with their old output, after one note on stderr: `boxes` (now `box
 list`), `reset` (now `box reset --all`), `box drain` (now `box pause`; it keeps its old behavior: a Boat box is
-deleted once free, an ssh host is kept) and `box undrain` (now `box resume`; it removes any drain, also an automatic
-one).
+deleted once free, an ssh host is kept) and `box undrain` (now `box resume`, or `box reset <box> --drain` for an
+automatic drain; it removes any drain, also an automatic one).
 
 **Setup**
 
@@ -179,7 +195,7 @@ These work with the server down.
 **Server**
 
 ```
-test-broker server run                  # the server in the foreground, in this process (Ctrl-C stops it)
+test-broker server run                  # the server in the foreground, in this process (Ctrl-C or closing the terminal stops it)
 test-broker server start                # systemctl --user start test-brokerd.service, then wait for it to answer
 test-broker server stop [--yes]         # stop it: cancels its remote runs, drops its leases
 test-broker server restart [--yes]      # stop, then start (a new release, or a restart-only key)
@@ -190,7 +206,11 @@ test-broker server logs [-f] [-n N]     # the last N lines (default 50) of test-
 
 - `server run` runs `src/tb/main.ts` in the CLI's own process: the same code the unit runs (`bin/test-brokerd` calls
   `main.ts` directly). Use it where there is no systemd user service, or to watch the server. A second server on the
-  same socket exits 1 and leaves the first alone.
+  same socket exits 1 and leaves the first alone. It is for the foreground only: Ctrl-C stops it (and cancels its
+  remote runs), and so does closing its terminal. In a terminal (stdout or stderr is a TTY) SIGHUP means the terminal
+  closed, so it stops the server, as Ctrl-C does; without a terminal (the unit) SIGHUP reloads the config. Use
+  `test-broker server reload` to reload it either way. To keep a server running after you log out, use the service
+  (`server start`), not `server run` in the background.
 - `server start`, `stop` and `restart` need the unit `scripts/install.sh` writes
   (`~/.config/systemd/user/test-brokerd.service`); without it they say so and exit 1. `systemctl --user` needs your
   user's service manager: with no login session (a cron job, an ssh command with no session) it fails with "Failed
@@ -198,8 +218,15 @@ test-broker server logs [-f] [-n N]     # the last N lines (default 50) of test-
   session.
 - `stop` and `restart` cancel every remote run and drop every lease here. With any of them active they print `<n>
   run(s) will be cancelled` and ask; when stdin is not a terminal (a script, an agent) they need `--yes`, else exit 1.
-- `server status` warns when the server runs another version than the client (`test-broker server restart` runs the
-  installed one). `ssh hosts: needs-boat` (JSON `"ssh": "needs-boat"`): ssh hosts are listed, but the Boat side is
+- `server status` (and `doctor`) warns when the server runs other server code than the client's release
+  (`test-broker server restart` runs the installed one). A client-only release (only the CLI, the web view, scripts,
+  tests or docs changed: `install.sh` does not restart the server for it) is not a reason to restart: the server line
+  says `a client-only change: no restart needed`, and there is no warning. They tell the two apart by `SERVER_TREE`:
+  `install.sh` writes, next to `VERSION`, the hash of the release's server-side files (`scripts/server-tree.sh`), and
+  the server reports its own release's hash in `hello` and `status` (`serverTree`). Same hash: the same server code.
+  `server status --json` has `versionMatch`: `same`, `client-only` or `differs`.
+- `server start` against a server that answers but is older than the client (no `hello` op) says so at once and
+  exits 0: `server restart` runs the installed version. `ssh hosts: needs-boat` (JSON `"ssh": "needs-boat"`): ssh hosts are listed, but the Boat side is
   off, and the hosts run inside it in this release (#72).
 - `server logs` reads the file in the state dir: it works with the server down.
 
@@ -221,10 +248,12 @@ none.
    - **removed**: `removing` in `box list`: no new shards; a claim waiting for it gives up at once (its shard is
      placed elsewhere); its config and connection serve the shards of ours still on it. Once none is (the sweep
      looks every minute), its row goes. Listed again before that, with the same `host` and `user`: the removal is
-     cancelled.
+     cancelled. Once it goes, its pause and any drain go with it.
    - **`host` or `user` changed**: as removed plus added under the same name. The old connection serves the running
      shards; the new host is connected, cleaned and used only once the old one is free. Its speed starts again: the
-     old machine's steal, timeouts, scores and probes do not count (`scoreFrom` in `box-flags.json`).
+     old machine's steal, timeouts, scores and probes do not count (`scoreFrom` in `box-flags.json`). The old
+     machine's automatic drain (retire, hang, install) and slow mark go. What you set on the name stays: a pause, and
+     a drain made with the old `box drain`, so a host you paused to move it stays out until `box resume`.
    - **other fields** (`cpus`, `memGb`, `slots`, `fsync`, `pin`, `provider`): the next placement uses them. A host
      that shrank below the units in use takes no new shard until its use fits.
    - `ssh.mode` `off` → `on` or `trial`: every listed host is added; → `off`: every host is removed.
@@ -549,8 +578,11 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   (see CLI, Pause); `test-broker box resume <box>` puts it back. A pause never deletes a box. The automatic drains
   (retire's, an install's and a hang's) take a Boat box out for good: no new shards, deleted once free (at once when
   it is free), and the pool makes a new one when it needs one; an ssh host is kept and rechecked (ssh hosts,
-  Recheck). The old `test-broker box drain <box>` keeps its old behavior (a Boat box is deleted once free) and `box
-  undrain` removes any drain. Pauses and drains are in `state/box-flags.json`. `test-broker box list` lists every box
+  Recheck). `test-broker box reset <box> --drain` ends an automatic drain by hand (see CLI, End an automatic drain).
+  On a Boat box it helps only while the box still has work: a drained Boat box is deleted as soon as it is free,
+  so once it is gone there is nothing to keep. The old
+  `test-broker box drain <box>` keeps its old behavior (a Boat box is deleted once free) and `box undrain` removes any
+  drain. Pauses and drains are in `state/box-flags.json`. `test-broker box list` lists every box
   with its score, shards scored, slow time and why it is out, slowest first; `test-broker box show <box>` gives one box
   in detail; `status` shows each box's `speed`, `slow`, `drained` and `view`. No verb pins a suite to a box: boxes come
   and go, and speed ranking already prefers the fast ones.
@@ -699,7 +731,7 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `mode` | `off` (default): no host is used. `trial`: only a share of the runs puts its shards on the hosts first; the rest run on Boat as before. `on`: every run puts its shards on the hosts first, then on Boat. |
 | `trialShare` | `trial`: the share of runs (0-1, default 0.2) that use the hosts, spread evenly (0.2: every 5th run). |
 | `minFreeGb` | a shard does not start on a host with less free disk in the home (default 10). It goes to another host or Boat. |
-| `recheckFirstMin`, `recheckMaxMin` | a host quarantined for its infra failures, or with an automatic drain (retire, hang, install), is rechecked `recheckFirstMin` (default 2) minutes after its quarantine or drain, then after twice as long each time, up to `recheckMaxMin` (default 30), then every `recheckMaxMin`. `recheckFirstMin` 0: no recheck (only `test-broker box reset <host>` for a quarantine, `box undrain` for a drain). |
+| `recheckFirstMin`, `recheckMaxMin` | a host quarantined for its infra failures, or with an automatic drain (retire, hang, install), is rechecked `recheckFirstMin` (default 2) minutes after its quarantine or drain, then after twice as long each time, up to `recheckMaxMin` (default 30), then every `recheckMaxMin`. `recheckFirstMin` 0: no recheck (only `test-broker box reset <host>` for a quarantine, `box reset <host> --drain` for a drain). |
 | `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and out again is not rechecked any more: `test-broker box reset <host>` (or `--all`) only. 0: no limit. |
 | `sshBin`, `scpBin` | the `ssh` and `scp` commands (default `ssh`, `scp`). |
 | `hosts[].name` | 1-31 lowercase letters, digits or `-`. The host's box is `ssh-<name>`. |
@@ -783,7 +815,7 @@ and `ssh.scpBin` need a restart).
 - **Retire.** A retire for speed drains a host as it does a Boat box, but it does not count in
   `speed.maxRetirePerDay` (that limit protects the Boat pool), and the recheck above brings the host back.
 - **Old drains.** `test-broker box drain ssh-<name>` (or `<name>`): no new shards; the host is kept (never deleted)
-  until `test-broker box undrain` or `box resume`.
+  until `test-broker box resume` (or the old `box undrain`).
 - **Probes and speed.** An idle host is probed over ssh like an idle Boat box (after `probeIdleSec`, then every
   `probeEveryMin`). Its probe score is against the Boat boxes with as many CPUs (8 CPUs: `large`; runs.db stores the
   probe's size as `ssh:large`). Its run score compares its shard times with the same shards on Boat boxes. Peers are

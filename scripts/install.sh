@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install test-broker for the current user from this checkout's HEAD, then (re)start its user unit. No root.
-#   ~/.local/share/test-broker/releases/<sha>/   the code (git archive of HEAD); VERSION: its release tag
+#   ~/.local/share/test-broker/releases/<sha>/   the code (git archive of HEAD); VERSION: its release tag;
+#                                                SERVER_TREE: the hash of its server-side code (scripts/server-tree.sh)
 #   ~/.local/share/test-broker/current           -> the release in use
 #   ~/.local/bin/test-broker                     -> current/bin/test-broker
 #   ~/.config/systemd/user/test-brokerd.service  runs current/bin/test-brokerd
@@ -30,14 +31,29 @@ fi
 touch "$dest"
 # every install: the sha may have got its tag since its folder was made (install, then release.sh, then install)
 echo "$version" > "$dest/VERSION.tmp" && mv -f "$dest/VERSION.tmp" "$dest/VERSION"
-# the daemon restarts (and cancels its Boat runs) only when a file it runs changed since the release it runs now
-prev=$(cat "$base/current/RELEASE" 2>/dev/null || true)
+# the server-side code's hash (the client-only files left out: scripts/server-tree.sh has the list). The server
+# reports its own release's in `hello` and `status`; the client compares it with its own, so a client-only release
+# (no restart below) is not a version to restart for
+tree=$("$src/scripts/server-tree.sh" "$src" "$sha")
+echo "$tree" > "$dest/SERVER_TREE.tmp" && mv -f "$dest/SERVER_TREE.tmp" "$dest/SERVER_TREE"
+# the release the running daemon was started from (a skipped restart, a crash restart or a reboot can leave it on
+# another release than `current`; it reads files from it at run time)
+run_dir=
+pid=$(systemctl --user show -p MainPID --value test-brokerd.service 2>/dev/null || echo 0)
+if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/cmdline" ]; then
+  run_dir=$(tr '\0' '\n' < "/proc/$pid/cmdline" | grep -o "$base/releases/[^/]*" | head -1 || true)
+fi
+# the daemon restarts (and cancels its Boat runs) only when the server-side code changed since the release it runs now
+prev=$(cat "${run_dir:-$base/current}/RELEASE" 2>/dev/null || true)
 restart_daemon=1
 if [ -n "$prev" ] && [ "$prev" != "$sha" ] && git -C "$src" cat-file -e "$prev^{commit}" 2>/dev/null \
   && systemctl --user is-active --quiet test-brokerd.service \
-  && [ -z "$(git -C "$src" diff --name-only "$prev" "$sha" -- . ':!src/tb/web.ts' ':!src/tb/web' ':!src/tb/cli.ts' ':!src/tb/cmd' ':!src/core/clikit.ts' \
-       ':!bin/test-broker-web' ':!scripts/test-broker-web.service' ':!scripts/install.sh' ':!scripts/release.sh' ':!test' ':!docs' ':!*.md')" ]; then
+  && [ "$("$src/scripts/server-tree.sh" "$src" "$prev")" = "$tree" ]; then
   restart_daemon=0
+  # the running daemon's release says the same hash (one installed before SERVER_TREE was written has none)
+  if [ -n "$run_dir" ] && [ -d "$run_dir" ]; then
+    echo "$tree" > "$run_dir/SERVER_TREE.tmp" && mv -f "$run_dir/SERVER_TREE.tmp" "$run_dir/SERVER_TREE"
+  fi
 fi
 ln -sfn "$dest" "$base/current"
 mkdir -p "$HOME/.local/bin"

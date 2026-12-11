@@ -109,10 +109,24 @@ export async function reload(o: { broker: Broker; boat: ReloadTarget | null; loa
       o.log(`reload${o.via ? ` (${o.via})` : ''}: failed: ${msg}; nothing changed`)
       return { ok: false, changes: [], restartNeeded: [], errors: [msg] }
     }
-    const p = planReload(o.broker.cfg, next, !!o.boat)
-    // one synchronous step: the broker and the Boat side (its pool and its ssh hosts) see the new config together
+    const prev = o.broker.cfg
+    const p = planReload(prev, next, !!o.boat)
+    // one synchronous step: the broker and the Boat side (its pool and its ssh hosts) see the new config together.
+    // The Boat side first: a throw there (#78) puts it back on the config in use, and the broker never saw the new one
+    try {
+      o.boat?.reconfigure(p.use)
+    } catch (e) {
+      const msg = (e as Error).message
+      let back = ''
+      try {
+        o.boat?.reconfigure(prev)
+      } catch (e2) {
+        back = `; putting the old config back failed too (${(e2 as Error).message}): restart the server`
+      }
+      o.log(`reload${o.via ? ` (${o.via})` : ''}: failed while applying it: ${msg}; the config in use stays${back}`)
+      return { ok: false, changes: [], restartNeeded: [], errors: [`applying the config failed: ${msg}${back}`] }
+    }
     o.broker.setConfig(p.use)
-    o.boat?.reconfigure(p.use)
     for (const c of p.changes) o.log(`reload: ${c}`)
     o.log(`reload${o.via ? ` (${o.via})` : ''}: done (${p.changes.length} change(s)${p.restartNeeded.length ? `; restart needed for: ${p.restartNeeded.join(', ')}` : ''})`)
     return { ok: true, changes: p.changes, restartNeeded: p.restartNeeded, errors: [] }

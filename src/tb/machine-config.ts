@@ -108,12 +108,13 @@ export type SshConfig = {
   trialShare: number
   /** a shard does not start on a host with less free disk than this (GB): it goes to another host or Boat */
   minFreeGb: number
-  /** a host quarantined by its infra failures (never a drain: that is the operator's) is probed again this many
-   *  minutes after its quarantine, then after twice as long each time, up to recheckMaxMin, then every recheckMaxMin;
-   *  a probe that passes brings it back. 0: no recheck (only `test-broker reset`) */
+  /** a host quarantined by its infra failures, or with an automatic drain (retire, hang, install; never a pause or an
+   *  operator drain), is rechecked this many minutes after it, then after twice as long each time, up to
+   *  recheckMaxMin, then every recheckMaxMin; a recheck that passes brings it back. 0: no recheck (only
+   *  `test-broker box reset <box>`, with --drain for an automatic drain) */
   recheckFirstMin: number
   recheckMaxMin: number
-  /** a host brought back this many times in 24 h is rechecked no more (it keeps failing): `test-broker reset` only.
+  /** a host brought back this many times in 24 h is rechecked no more (it keeps failing): `test-broker box reset` only.
    *  0: no limit */
   recheckMaxReturns: number
   sshBin: string
