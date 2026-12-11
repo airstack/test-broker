@@ -55,8 +55,8 @@ ok    node: node v24.11.0
 ok    config: ~/.config/test-broker/config.json is not there: the defaults apply
 ok    server: test-brokerd v0.12.0, pid 4242, on /run/user/1000/test-broker.sock
 ok    service: test-brokerd.service enabled, runs ~/.local/share/test-broker/current/bin/test-brokerd
-warn  boat: Boat is off (the boat CLI (boat) is not on the PATH): every run is here
-      fix: to use Boat: install the boat CLI, boat login, set boat.maxBoxes above 0, then test-broker server restart
+warn  boat: no remote provider: every run is here
+      fix: test-broker box add ssh …, or set boat.enabled: false
 ok    repo: not inside a git worktree: no repo to check
 
 0 fail, 1 warn, 5 ok
@@ -66,22 +66,17 @@ If the `service` check warns that there is no unit, write it: `test-broker serve
 `~/.config/systemd/user/test-brokerd.service`, then runs `systemctl --user daemon-reload` and `enable --now`. With no
 systemd user session (a container, for example), run the server in a terminal instead: `test-broker server run`.
 
+The `boat` warn above means: no `boat` CLI, and no ssh host yet. Step 3 adds an ssh host. If you will not use Boat,
+turn it off, so test-broker never calls a `boat` program: put `{ "boat": { "enabled": false } }` in
+`~/.config/test-broker/config.json`, then run `test-broker server restart` (Boat on or off needs a restart). Then
+the `boat` line is ok.
+
 ## 3. Add an ssh host
 
 An ssh host is an always-on machine that runs test shards over ssh. test-broker uses it before Boat.
 
-> **Limit in this release ([#72](https://github.com/airstack/test-broker/issues/72)).** ssh hosts run inside the
-> Boat side of the server. So, for now, an ssh host also needs:
-> - the `boat` CLI on the dev machine (installed; it may be signed out), and `boat.maxBoxes` above 0;
-> - your GitHub owner name in `boat.owners`, and a **private** repo: test-broker asks GitHub with your `gh` login
->   (so `gh` must be installed and logged in).
->
-> ```json
-> { "boat": { "owners": ["your-github-name"], "maxBoxes": 1 } }
-> ```
->
-> Put this in `~/.config/test-broker/config.json`, then run `test-broker server install` (it puts `boat` and `gh`
-> on the service's `PATH`) and `test-broker server restart`.
+ssh hosts work with Boat on or off. With no Boat, no `boat` or `gh` login is needed, and any repo (public or
+private) may use the hosts: the repo check (`boat.owners`, private repos only) is Boat's only.
 
 On the host, as root, once:
 
@@ -239,10 +234,10 @@ test-broker run unit -- npm run test:unit
 ```
 
 When a remote box is free, the shard runs there. stderr says where it runs, and stdout has each output line of the
-shard with its name in front, then a receipt (about like this):
+shard with its name in front, then a receipt (about like this; with Boat on, the first line says `running on Boat`):
 
 ```
-test-broker: running on Boat: tb-812-k3x9q (1 shard(s)); Ctrl-C cancels it
+test-broker: running on ssh hosts: tb-812-k3x9q (1 shard(s)); Ctrl-C cancels it
 [unit] === [0s] checkout 4f2a9c81d0e3 (uncommitted changes)
 [unit] === [6s] npm ci
 [unit] === [31s] npm run test:unit
@@ -277,11 +272,13 @@ The web view shows the same: `http://127.0.0.1:18100/ui/`, with the token from `
 stops idle ones. It uses ssh hosts first, then Boat. To turn it on:
 
 1. Install the Boat CLI and log in (`boat login`). Log in to `gh` too.
-2. In `~/.config/test-broker/config.json`, name the GitHub owners whose **private** repos may use Boat, and the most
-   boxes at once:
+2. In `~/.config/test-broker/config.json`, turn Boat on, and name the GitHub owners whose **private** repos may use
+   Boat, and the most boxes at once:
    ```json
-   { "boat": { "owners": ["your-github-name"], "maxBoxes": 4 } }
+   { "boat": { "enabled": true, "owners": ["your-github-name"], "maxBoxes": 4 } }
    ```
+   With `enabled: true`, a `boat` CLI that fails at a server start is a FAIL in `status` and `doctor`, not a quiet
+   switch to Boat off. (If you set `"enabled": false` in step 2, this replaces it.)
 3. Run `test-broker server install` (it puts `boat` and `gh` on the service's `PATH`), then
    `test-broker server restart`.
 4. Check: `test-broker doctor` (the `boat` line), then `test-broker ask unit`.

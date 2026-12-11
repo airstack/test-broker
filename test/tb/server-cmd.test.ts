@@ -87,7 +87,7 @@ test('server run: the server in the foreground; status, reload (a change, ssh ho
     assert.equal(r.code, 0, r.err)
     assert.match(r.out, /^server: test-brokerd \S+, up \d+s, pid \d+/)
     assert.match(r.out, new RegExp(`socket: ${m.env.TEST_BROKER_SOCKET}`))
-    assert.match(r.out, /boat: off; ssh hosts: on/)
+    assert.match(r.out, /boat: off \(boat\.enabled is false\); ssh hosts: on \(1\)/)
     assert.match(r.out, /leases here: none/)
     // status: the side answers (boat), providers at the top level
     r = await cli(['status', '--json'], m.env)

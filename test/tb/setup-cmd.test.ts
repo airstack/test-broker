@@ -1,12 +1,12 @@
-// The Setup group (spec §8): config path, show, check; doctor with the fake ssh (a down host is a fail; ssh hosts with
-// Boat off are a fail, #72); box add ssh (a dry run, a new file, a symlink, the backups and the 5 kept, the mtime race,
+// The Setup group (spec §8): config path, show, check; doctor with the fake ssh (a down host is a fail; check 4's
+// rules with Boat off, #72); box add ssh (with Boat on or off) (a dry run, a new file, a symlink, the backups and the 5 kept, the mtime race,
 // --enable, the reload, another configPath) and box remove (the last host sets ssh.mode off; a Boat box). Every test
 // has its own XDG_CONFIG_HOME, state dir and socket, a fake boat CLI, the fake ssh and a fake (or its own) server:
 // never the real config, the live server, Boat or ssh.
 import '../tmp-root.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -22,8 +22,9 @@ type Env = Record<string, string>
 type Res = { code: number; out: string; err: string }
 type Chk = { check: string; status: string; detail: string; fix: string | null }
 
-/** a temp machine: config dir, state dir, socket, a fake boat CLI, the fake ssh; cwd outside any worktree */
-function machine(o: { boat?: 'ok' | 'signed-out' | 'missing' } = {}) {
+/** a temp machine: config dir, state dir, socket, a fake boat CLI (it logs each call's argv to `boatCalls`), the fake
+ *  ssh; cwd outside any worktree */
+function machine(o: { boat?: 'ok' | 'signed-out' | 'missing' | 'failing' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'tb-setup-'))
   const bin = join(root, 'bin')
   mkdirSync(bin)
@@ -31,9 +32,12 @@ function machine(o: { boat?: 'ok' | 'signed-out' | 'missing' } = {}) {
   if (o.boat !== 'missing') {
     writeFileSync(
       boat,
-      o.boat === 'signed-out'
-        ? `#!/usr/bin/env bash\necho '{"error":{"code":"unauthorized","status":401}}' >&2; exit 1\n`
-        : `#!/usr/bin/env bash\n[ "$1" = limits ] && echo '{"starts":{"day":{"remaining":7},"hour":{"remaining":3},"minute":{"remaining":1}}}' && exit 0\nexit 1\n`,
+      `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(join(root, 'boat-calls.log'))}\n` +
+        (o.boat === 'signed-out'
+          ? `echo '{"error":{"code":"unauthorized","status":401}}' >&2; exit 1\n`
+          : o.boat === 'failing'
+            ? `echo 'boat: something else entirely' >&2; exit 1\n`
+            : `[ "$1" = limits ] && echo '{"starts":{"day":{"remaining":7},"hour":{"remaining":3},"minute":{"remaining":1}}}' && exit 0\nexit 1\n`),
     )
     chmodSync(boat, 0o755)
   }
@@ -60,7 +64,8 @@ function machine(o: { boat?: 'ok' | 'signed-out' | 'missing' } = {}) {
       p.stderr.on('data', (d) => (err += d))
       p.on('close', (code) => resolve({ code: code ?? -1, out, err }))
     })
-  return { root, env, cfgFile, boat, ssh, cwd, write, read, cli }
+  const boatCalls = () => (existsSync(join(root, 'boat-calls.log')) ? readFileSync(join(root, 'boat-calls.log'), 'utf8').split('\n').filter(Boolean) : [])
+  return { root, env, cfgFile, boat, ssh, cwd, write, read, cli, boatCalls }
 }
 
 /** a config with the fake boat and the fake ssh */
@@ -246,74 +251,156 @@ test('doctor: each check; a down host is a fail; warns for few CPUs; the ssh opt
   assert.equal(by.config.fix, 'fix the file: test-broker config check')
 })
 
-test('doctor and box add ssh: Boat off is a warn, and a fail (box add: refused, #72) with ssh hosts on', async () => {
-  // the client alone (no server): boat.maxBoxes 0
+/** doctor's check 4 lines (#72: the first one, then a warn for Boat boxes still up and one for ssh.mode trial) */
+const boatOf = (r: Res) => (JSON.parse(r.out) as Chk[]).filter((c) => c.check === 'boat')
+const h1 = { name: 'h1', host: 'h1', cpus: 2, memGb: 2 }
+
+test('doctor check 4 with the server down (#72): Boat off by config is ok, no boat CLI is ok with hosts, a CLI that fails is a warn, boat.enabled true is a fail', async () => {
+  // off by config, no ssh hosts: local only, no boat call
   const m = machine()
   m.write({ ...base(m), boat: { maxBoxes: 0 } })
   let r = await m.cli(['doctor', '--json'])
-  let boat = (JSON.parse(r.out) as Chk[]).find((c) => c.check === 'boat')!
-  assert.equal(boat.status, 'warn')
-  assert.match(boat.detail, /^Boat is off \(boat\.maxBoxes is 0 in the machine config\)/)
-  m.write({ ...base(m, { mode: 'on', hosts: [{ name: 'h1', host: 'h1', cpus: 2, memGb: 2 }] }), boat: { maxBoxes: 0 } })
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is off (boat.maxBoxes is 0): local only']])
+  m.write({ ...base(m), boat: { enabled: false } })
   r = await m.cli(['doctor', '--json'])
-  boat = (JSON.parse(r.out) as Chk[]).find((c) => c.check === 'boat')!
-  assert.equal(boat.status, 'fail')
-  assert.match(boat.detail, /ssh hosts need the Boat side in this release \(#72\)/)
-  r = await m.cli(['box', 'add', 'ssh', 'h2', '--host', 'h2', '--cpus', '2', '--mem-gb', '2'])
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is off (boat.enabled is false): local only']])
+  // off by config, ssh hosts on: ok; ssh.mode trial: one more line, a warn
+  m.write({ ...base(m, { mode: 'on', hosts: [h1] }), boat: { enabled: false } })
+  r = await m.cli(['doctor', '--json'])
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is off (boat.enabled is false); runs go to ssh hosts, then here']])
+  m.write({ ...base(m, { mode: 'trial', trialShare: 0.25, hosts: [h1] }), boat: { enabled: false } })
+  r = await m.cli(['doctor', '--json'])
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail, c.fix]), [
+    ['ok', 'Boat is off (boat.enabled is false); runs go to ssh hosts, then here', null],
+    ['warn', 'only 25% of the runs use the hosts, the rest run here', 'ssh.mode on'],
+  ])
+  assert.deepEqual(m.boatCalls(), [], 'no boat call while Boat is off by config')
+  // boat.enabled true with boat.maxBoxes 0: a config error
+  m.write({ ...base(m), boat: { enabled: true, maxBoxes: 0 } })
+  r = await m.cli(['doctor', '--json'])
   assert.equal(r.code, 1)
-  assert.match(r.err, /^test-broker box add ssh: ssh hosts need the Boat side in this release \(#72\), and Boat is off: boat\.maxBoxes is 0/)
-  r = await m.cli(['box', 'add', 'ssh', 'h2', '--host', 'h2', '--cpus', '2', '--mem-gb', '2', '--json'])
+  const cfgChk = (JSON.parse(r.out) as Chk[]).find((c) => c.check === 'config')!
+  assert.equal(cfgChk.status, 'fail')
+  assert.match(cfgChk.detail, /boat\.enabled is true, but boat\.maxBoxes is 0/)
+  m.write({ ...base(m), boat: { enabled: 'yes' } })
+  r = await m.cli(['config', 'check'])
   assert.equal(r.code, 1)
-  assert.match(JSON.parse(r.out).error, /#72/)
-  // the client alone: no boat CLI
+  assert.match(r.err, /boat\.enabled: must be true, false or "auto"/)
+  // no boat CLI (auto): ok with ssh hosts, a warn without
   const n = machine({ boat: 'missing' })
   n.write(base(n))
-  r = await n.cli(['box', 'add', 'ssh', 'h2', '--host', 'h2', '--cpus', '2', '--mem-gb', '2'])
+  r = await n.cli(['doctor', '--json'])
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail, c.fix]), [['warn', 'no remote provider: every run is here', 'test-broker box add ssh …, or set boat.enabled: false']])
+  n.write(base(n, { mode: 'on', hosts: [h1] }))
+  r = await n.cli(['doctor', '--json'])
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', `Boat is off (no boat CLI on the PATH (boatBin: ${n.boat})); runs go to ssh hosts, then here`]])
+  // boat.enabled true and no boat CLI: a fail (exit 1)
+  n.write({ ...base(n, { mode: 'on', hosts: [h1] }), boat: { enabled: true } })
+  r = await n.cli(['doctor', '--json'])
   assert.equal(r.code, 1)
-  assert.match(r.err, /#72.*the boat CLI \(.*\) is not on the PATH/)
-  // signed out: the server would start its Boat side (and wait for a login): ssh hosts can run; doctor warns
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['fail', `boat.enabled is true, but Boat is off: no boat CLI on the PATH (boatBin: ${n.boat})`]])
+  assert.match(boatOf(r)[0].fix!, /boat\.enabled to "auto" or false/)
+  // a boat CLI that is there but fails (auto): a warn; one call, boat limits --json
+  const f = machine({ boat: 'failing' })
+  f.write(base(f, { mode: 'on', hosts: [h1] }))
+  r = await f.cli(['doctor', '--json'])
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.fix]), [['warn', 'check the CLI (boat limits --json), or set boat.enabled: false']])
+  assert.match(boatOf(r)[0].detail, /^Boat is off: the boat CLI \(.*\) failed: .*something else entirely/)
+  assert.deepEqual(f.boatCalls(), ['limits --json'])
+  // signed out: Boat is on (the server waits for a login); a warn
   const s = machine({ boat: 'signed-out' })
   s.write(base(s))
   r = await s.cli(['doctor', '--json'])
-  boat = (JSON.parse(r.out) as Chk[]).find((c) => c.check === 'boat')!
-  assert.deepEqual([boat.status, boat.detail], ['warn', 'Boat is on, but the boat CLI is signed out: runs go here (or to ssh hosts)'])
-  r = await s.cli(['box', 'add', 'ssh', 'h2', '--host', 'h2', '--cpus', '2', '--mem-gb', '2', '--dry-run'])
-  assert.equal(r.code, 0, r.err)
-  // the server's word: boat off in its hello (the boat CLI failed at its start), whatever the client's boat says
-  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET, () => hello({ boat: 'off', ssh: 'needs-boat', configPath: m.cfgFile }))
+  assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['warn', 'Boat is on, but the boat CLI is signed out: runs go here (or to ssh hosts)']])
+})
+
+test('doctor check 4 from the server\'s hello (#72): its Boat state, Boat boxes still up, an older server (needs-boat: a fail), the restart notes', async () => {
+  const m = machine()
+  m.write(base(m, { mode: 'on', hosts: [h1] }))
+  let h: object = {}
+  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET, () => hello({ configPath: m.cfgFile, ...h }))
   try {
-    m.write(base(m, { mode: 'on', hosts: [{ name: 'h1', host: 'h1', cpus: 2, memGb: 2 }] }))
-    r = await m.cli(['box', 'add', 'ssh', 'h2', '--host', 'h2', '--cpus', '2', '--mem-gb', '2'])
-    assert.equal(r.code, 1)
-    assert.match(r.err, /#72\), and Boat is off: the server runs with Boat off/)
+    // Boat off by the server's config (this one too), 2 Boat boxes kept: ok, then a warn; no boat call
+    m.write({ ...base(m, { mode: 'on', hosts: [h1] }), boat: { enabled: false } })
+    h = { boat: 'off', boatWhy: 'boat.enabled is false', boatSetting: 'off', boatCause: 'config', boatKeptRows: 2, ssh: 'on', sshHosts: 1 }
+    let r = await m.cli(['doctor', '--json'])
+    assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [
+      ['ok', 'Boat is off (boat.enabled is false); runs go to ssh hosts, then here'],
+      ['warn', '2 Boat box(es) may still be up (they were up when Boat turned off): they run until their ttl'],
+    ])
+    assert.match(boatOf(r)[1].fix!, /^boat stop <id> for each/)
+    assert.deepEqual(m.boatCalls(), [])
+    // boat.enabled true, and the CLI failed at the server's start: a fail
+    m.write(base(m, { mode: 'on', hosts: [h1] }))
+    h = { boat: 'off', boatWhy: 'the boat CLI (boat) failed: boom', boatSetting: 'on', boatCause: 'failed', boatKeptRows: 0, ssh: 'on', sshHosts: 1 }
     r = await m.cli(['doctor', '--json'])
-    boat = (JSON.parse(r.out) as Chk[]).find((c) => c.check === 'boat')!
-    assert.equal(boat.status, 'fail')
+    assert.equal(r.code, 1)
+    assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['fail', 'boat.enabled is true, but Boat is off: the boat CLI (boat) failed: boom']])
+    // no boat CLI at the server's start, no ssh hosts: a warn
+    h = { boat: 'off', boatWhy: 'no boat CLI on the PATH (boatBin: boat)', boatSetting: 'auto', boatCause: 'missing', boatKeptRows: 0, ssh: 'off', sshHosts: 0 }
+    r = await m.cli(['doctor', '--json'])
+    assert.deepEqual(boatOf(r).map((c) => c.status), ['warn'])
+    // Boat on: the CLI checked from this shell, as before
+    h = { boat: 'on', boatWhy: null, boatSetting: 'auto', boatCause: null, boatKeptRows: 0, ssh: 'on', sshHosts: 1 }
+    r = await m.cli(['doctor', '--json'])
+    assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is on: signed in; 7 start(s) left today']])
+    // an older server (v0.11: no boat* fields), Boat off, no ssh host listed: a warn
+    h = { boat: 'off', ssh: 'off' }
+    r = await m.cli(['doctor', '--json'])
+    assert.equal(r.code, 0, r.out)
+    assert.deepEqual(boatOf(r).map((c) => c.status), ['warn'])
+    assert.match(boatOf(r)[0].detail, /^Boat is off: the server runs with Boat off/)
+    // the same with ssh hosts listed (hello ssh: needs-boat): it uses none of them: a fail, fixed by a restart
+    h = { boat: 'off', ssh: 'needs-boat' }
+    r = await m.cli(['doctor', '--json'])
+    assert.equal(r.code, 1, r.out)
+    assert.deepEqual(boatOf(r).map((c) => c.status), ['warn', 'fail'])
+    assert.match(boatOf(r)[1].detail, /^ssh hosts are listed, but this server is an older release that uses no ssh host while Boat is off: no shard goes to them/)
+    assert.equal(boatOf(r)[1].fix, 'restart the server on this release: test-broker server restart')
+    // the server runs Boat, the config now turns it off: ok, a restart note, no boat call
+    const calls = m.boatCalls().length
+    m.write({ ...base(m, { mode: 'on', hosts: [h1] }), boat: { enabled: false } })
+    h = { boat: 'on', boatWhy: null, boatSetting: 'auto', boatCause: null, boatKeptRows: 0, ssh: 'on', sshHosts: 1 }
+    r = await m.cli(['doctor', '--json'])
+    assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is on; boat.enabled is false in the machine config: Boat is off from the next restart (test-broker server restart)']])
+    assert.equal(m.boatCalls().length, calls, 'no boat call for a Boat the config turned off')
+    // the server runs with Boat off by its config, the config now says true (or auto): a restart note, no boat call
+    m.write({ ...base(m, { mode: 'on', hosts: [h1] }), boat: { enabled: true } })
+    h = { boat: 'off', boatWhy: 'boat.enabled is false', boatSetting: 'off', boatCause: 'config', boatKeptRows: 0, ssh: 'on', sshHosts: 1 }
+    r = await m.cli(['doctor', '--json'])
+    assert.deepEqual(boatOf(r).map((c) => [c.status, c.detail]), [['ok', 'Boat is off (boat.enabled is false); runs go to ssh hosts, then here; the machine config now has boat.enabled true: Boat is on from the next restart (test-broker server restart)']])
+    m.write(base(m, { mode: 'on', hosts: [h1] }))
+    r = await m.cli(['doctor', '--json'])
+    assert.match(boatOf(r)[0].detail, /; the machine config now has boat\.enabled "auto": Boat may be on from the next restart/)
+    assert.equal(m.boatCalls().length, calls)
   } finally {
     await srv.close()
   }
 })
 
-test('box add ssh against a real server with Boat off: refused (#72); nothing written', async () => {
+test('box add ssh with Boat off (#72): not refused; the host is added and the server reloaded', async () => {
+  // the client alone: boat.maxBoxes 0, no boat CLI
+  const n = machine({ boat: 'missing' })
+  n.write({ ...base(n), boat: { maxBoxes: 0 } })
+  let r = await n.cli(['box', 'add', 'ssh', 'h2', '--host', 'h2', '--cpus', '2', '--mem-gb', '2', '--dry-run'])
+  assert.equal(r.code, 0, r.err)
+  assert.doesNotMatch(r.err, /#72|Boat side/)
+  // a server with Boat off: added and reloaded; no boat call
   const m = machine()
-  m.write({ ...base(m, { mode: 'on', hosts: [{ name: 'h1', host: 'h1', cpus: 2, memGb: 2 }] }), boat: { maxBoxes: 0 } })
-  const before = readFileSync(m.cfgFile, 'utf8')
-  const p: ChildProcess = spawn(BIN, ['server', 'run'], { env: { ...process.env, ...m.env }, stdio: ['ignore', 'pipe', 'pipe'] })
+  m.write({ ...base(m, { mode: 'on', hosts: [h1] }), boat: { enabled: false } })
+  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET, (q) =>
+    q.op === 'hello' ? hello({ configPath: m.cfgFile, boat: 'off', boatWhy: 'boat.enabled is false', boatSetting: 'off', boatCause: 'config', boatKeptRows: 0, sshHosts: 1 }) : q.op === 'reload' ? reloadOk(['ssh host h2 added (h2, 2 CPUs, 2 GB, 1 slot(s))']) : { t: 'error', error: 'no' },
+  )
   try {
-    await new Promise<void>((resolve, reject) => {
-      let buf = ''
-      p.stderr!.on('data', (d) => {
-        buf += d
-        if (/listening on/.test(buf)) resolve()
-      })
-      p.once('exit', (c) => reject(new Error(`exited ${c}: ${buf}`)))
-    })
-    const r = await m.cli(['box', 'add', 'ssh', 'h2', '--host', 'h2', '--cpus', '2', '--mem-gb', '2'])
-    assert.equal(r.code, 1)
-    assert.match(r.err, /ssh hosts need the Boat side in this release \(#72\)/)
-    assert.equal(readFileSync(m.cfgFile, 'utf8'), before)
+    r = await m.cli(['box', 'add', 'ssh', 'h2', '--host', 'h2', '--cpus', '2', '--mem-gb', '2'])
+    assert.equal(r.code, 0, r.err)
+    assert.match(r.out, /^added ssh host h2 \(h2, 2 CPUs, 2 GB\)/)
+    assert.match(r.out, /reloaded: 1 change\(s\)\n {2}ssh host h2 added/)
+    assert.deepEqual(m.read().ssh.hosts.map((x: { name: string }) => x.name), ['h1', 'h2'])
+    assert.ok(srv.ops.includes('reload'))
+    assert.deepEqual(m.boatCalls(), [])
   } finally {
-    p.kill('SIGKILL')
+    await srv.close()
   }
 })
 

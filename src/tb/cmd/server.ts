@@ -8,8 +8,9 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Ctx } from '../../core/clikit.ts'
 import { configDir, socketPath, stateDir } from '../machine-config.ts'
+import type { BoatSetting, BoatState } from '../providers.ts'
 import { cliVersion, serverTree, versionMatch, type VersionMatch } from '../version.ts'
-import { statusText, type StatusView } from './runs.ts'
+import { boatOffLines, providersOf, statusText, type StatusView } from './runs.ts'
 import { ago, CliError, Conn, EXIT_FAILED, request, UsageError, within } from './common.ts'
 
 export const UNIT = 'test-brokerd.service'
@@ -141,11 +142,22 @@ export async function cmdServerCtl(verb: 'start' | 'stop' | 'restart', ctx: Ctx)
   return 0
 }
 
-export type Hello = { t: 'hello'; version: string | null; serverTree?: string | null; pid: number; startedAt: number; socket?: string; configPath?: string; stateDir?: string; boat?: string; ssh?: string }
+/** the `hello` answer. boat: on | off; ssh: on | off (needs-boat: a v0.11 server with hosts listed and Boat off). The
+ *  boat* fields and sshHosts are new with #72 (spec 2026-12-remote-providers §2.6); an older server sends none */
+export type Hello = {
+  t: 'hello'; version: string | null; serverTree?: string | null; pid: number; startedAt: number; socket?: string; configPath?: string; stateDir?: string; boat?: string; ssh?: string
+  boatWhy?: string | null; boatSetting?: BoatSetting; boatCause?: BoatState['cause']; boatKeptRows?: number; sshHosts?: number
+}
 
 /** what the server line adds about the client's version */
 export function versionNote(match: VersionMatch, client: string): string {
   return match === 'same' ? '' : match === 'client-only' ? ` (this client: ${client}, a client-only change: no restart needed)` : ` (this client: ${client})`
+}
+
+/** Boat's state from a hello, or null from an older server (one without `boatSetting`, #72) */
+export function helloBoat(h: Hello): BoatState | null {
+  if (!h.boatSetting || (h.boat !== 'on' && h.boat !== 'off')) return null
+  return { on: h.boat === 'on', setting: h.boatSetting, why: h.boatWhy ?? null, cause: h.boatCause ?? null, keptRows: h.boatKeptRows ?? 0 }
 }
 
 /** `server status [--json]`: is it up, its version, uptime, socket, config; then leases, runs and boxes by state */
@@ -173,15 +185,21 @@ export async function cmdServerStatus(ctx: Ctx): Promise<number> {
     return 0
   }
   const bold = (t: string) => ctx.style('out', 'bold', t)
+  // Boat off on a server that says why (#72): the new wording; else (Boat on, or an older server) today's
+  const off = helloBoat(h)?.on === false ? helloBoat(h) : null
   const L = [
     `${bold('server:')} test-brokerd ${server}, up ${ago(now - h.startedAt)}, pid ${h.pid}${versionNote(match, client)}`,
     `${bold('socket:')} ${h.socket ?? socketPath()}`,
     `${bold('config:')} ${h.configPath ?? join(configDir(), 'config.json')}`,
     `${bold('state:')} ${h.stateDir ?? stateDir()}`,
-    `${bold('boat:')} ${h.boat ?? 'unknown'}; ${bold('ssh hosts:')} ${h.ssh === 'needs-boat' ? 'listed, but off: they need the Boat side in this release (#72)' : (h.ssh ?? 'unknown')}`,
+    off
+      ? `${bold('boat:')} off (${off.why ?? 'unknown'}); ${bold('ssh hosts:')} ${h.ssh === 'on' ? `on (${h.sshHosts ?? 0})` : (h.ssh ?? 'unknown')}`
+      : `${bold('boat:')} ${h.boat ?? 'unknown'}; ${bold('ssh hosts:')} ${h.ssh === 'needs-boat' ? 'listed, but off: they need the Boat side in this release (#72)' : (h.ssh ?? 'unknown')}`,
   ]
-  // statusText's own server line is the one above
-  if (s) L.push(...statusText(s, now, ctx.color.out).replace(/\n$/, '').split('\n').slice(1))
+  // statusText's own server line is the one above; it has the FAIL and warning lines when the status names the
+  // providers, else they come from the hello. No remote: line: the boat: line above says the why
+  if (off && !(s && providersOf(s))) L.push(...boatOffLines(off, ctx.color.out))
+  if (s) L.push(...statusText(s, now, ctx.color.out, { remoteLine: false }).replace(/\n$/, '').split('\n').slice(1))
   ctx.out(`${L.join('\n')}\n`)
   return 0
 }

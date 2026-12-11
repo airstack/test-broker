@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { paint, type Ctx } from '../../core/clikit.ts'
 import { loadMachineConfig, MACHINE_DEFAULTS, stateDir, type MachineConfig } from '../machine-config.ts'
+import { boatFail, type BoatState, type RemoteProviders } from '../providers.ts'
 import { RunsDb } from '../runs-db.ts'
 import { formatRuns, formatUsage, usageReport } from '../usage.ts'
 import { stateColor, viewOf, type WireBox } from './box.ts'
@@ -172,8 +173,25 @@ type StatusLease = { id: string; repo: string; suite: string; cpus: number; sinc
 export type StatusView = {
   box: { nproc: number; load1: number; leasedCpus: number; freeCpus: number; memAvailGb: number }
   leases: StatusLease[]
-  boat: { boxes: WireBox[]; runs: StatusRun[]; outage?: { paused?: boolean; until?: number | null; last?: string | null } } | null
+  /** `providers` in it: read only when the top level has none (an early build of #72) */
+  boat: { boxes: WireBox[]; runs: StatusRun[]; outage?: { paused?: boolean; until?: number | null; last?: string | null }; providers?: RemoteProviders } | null
+  /** the remote providers (#72): at the top level, also when `boat` is null (no provider) */
+  providers?: RemoteProviders
   server?: { version: string | null; pid: number; startedAt: number }
+}
+
+/** the providers a status names (#72), or null (an older server). The top level is the place; `boat.providers` is
+ *  a harmless fallback (the same object) */
+export const providersOf = (s: StatusView): RemoteProviders | null => s.providers ?? s.boat?.providers ?? null
+
+/** the lines `status` and `server status` add when Boat is off (#72): `boat.enabled` true with Boat off (FAIL), and
+ *  Boat boxes that were up when Boat turned off. None with Boat on. */
+export function boatOffLines(b: BoatState, color: boolean): string[] {
+  if (b.on) return []
+  const L: string[] = []
+  if (boatFail(b)) L.push(paint(color, 'red', `FAIL: boat.enabled is true, but Boat is off: ${b.why ?? 'unknown'} (test-broker doctor)`))
+  if (b.keptRows > 0) L.push(`${paint(color, 'yellow', 'warning:')} ${b.keptRows} Boat box(es) may still be up (they were up when Boat turned off)`)
+  return L
 }
 
 const MAX_ROWS = 10
@@ -184,8 +202,9 @@ function capped(lines: string[]): string[] {
   return lines.length > MAX_ROWS ? [...lines.slice(0, MAX_ROWS), `  … and ${lines.length - MAX_ROWS} more (status --json lists all)`] : lines
 }
 
-/** `status` without --json: the server, leases here, runs, and boxes by state (about 40 lines at most) */
-export function statusText(s: StatusView, now: number, color: boolean): string {
+/** `status` without --json: the server, leases here, runs, and boxes by state (about 40 lines at most). remoteLine
+ *  false: no `remote:` line (`server status` says Boat's why on its own `boat:` line) */
+export function statusText(s: StatusView, now: number, color: boolean, opt: { remoteLine?: boolean } = {}): string {
   const bold = (t: string) => paint(color, 'bold', t)
   const L: string[] = []
   const sv = s.server
@@ -194,9 +213,16 @@ export function statusText(s: StatusView, now: number, color: boolean): string {
   L.push(`${bold('here:')} ${b.nproc} CPUs, load ${b.load1}, ${b.leasedCpus} leased, ${b.freeCpus} free, ${b.memAvailGb} GB mem available`)
   L.push(s.leases.length ? bold(`leases here (${s.leases.length}):`) : `${bold('leases here:')} none`)
   L.push(...capped(s.leases.map((l) => `  ${l.id}  ${l.repo} ${l.suite}  ${l.cpus} CPU(s)  since ${ago(now - l.since)}${l.pid != null ? `  pid ${l.pid}` : ''}${l.branch ? `  ${l.branch}` : ''}${l.fallbackOf ? `  (for ${l.fallbackOf})` : ''}`)))
+  // Boat off (#72): read before the no-provider answer, so its FAIL and warning lines print there too
+  const pv = providersOf(s)
+  const boatOff = pv && !pv.boat.on ? pv.boat : null
   if (!s.boat) {
-    L.push(`${bold('runs and boxes:')} Boat is not set up on this machine`)
+    L.push(`${bold('runs and boxes:')} Boat is not set up on this machine`, ...(boatOff ? boatOffLines(boatOff, color) : []))
     return `${L.join('\n')}\n`
+  }
+  if (boatOff) {
+    if (opt.remoteLine !== false && pv!.ssh.on) L.push(`${bold('remote:')} ssh hosts only (Boat off: ${boatOff.why ?? 'unknown'})`)
+    L.push(...boatOffLines(boatOff, color))
   }
   const runs = [...s.boat.runs].sort((x, y) => +x.done - +y.done || y.startedAt - x.startedAt)
   const live = runs.filter((r) => !r.done).length
@@ -210,6 +236,6 @@ export function statusText(s: StatusView, now: number, color: boolean): string {
   const out = views.filter(({ v }) => v.out.length)
   L.push(...capped(out.map(({ b: x, v }) => `  ${x.name}  ${v.out.map((o) => `${paint(color, stateColor(o.kind === 'drained' ? 'paused' : o.kind), o.kind === 'drained' ? 'paused' : o.kind)}${o.by === 'you' ? ' by you' : ''}${o.until != null && o.kind === 'paused' ? ` (${ago(o.until - now)} left)` : ''}${o.why ? `: ${o.why}` : ''}`).join('; ')}`)))
   const o = s.boat.outage
-  if (o?.paused) L.push(`${bold('Boat paused')}${o.until ? ` until ${new Date(o.until).toISOString().slice(11, 16)} UTC` : ''}: box starts kept failing${o.last ? ` (last: ${o.last})` : ''}`)
+  if (o?.paused && !boatOff) L.push(`${bold('Boat paused')}${o.until ? ` until ${new Date(o.until).toISOString().slice(11, 16)} UTC` : ''}: box starts kept failing${o.last ? ` (last: ${o.last})` : ''}`)
   return `${L.join('\n')}\n`
 }
