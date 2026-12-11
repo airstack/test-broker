@@ -442,3 +442,19 @@ test('status and the remote ops: providers at the top level (also with boat null
     await bare.close()
   }
 })
+
+test('broker: a repo config with the old key boat (#69) is a fatal error answer (run fails closed); other config errors are not', async () => {
+  const root = tmp('tb-bk-')
+  mkdirSync(join(root, 'w'), { recursive: true })
+  const mk = (doc: unknown) => {
+    writeFileSync(join(root, 'w', '.test-broker.json'), JSON.stringify(doc))
+    return new Broker({ cfg: structuredClone(MACHINE_DEFAULTS), stateDir: join(root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', log: () => {} })
+  }
+  const old = await mk({ boat: { remoteScript: 'r.sh' }, suites: { unit: { local: { cpus: 1 } } } }).ask({ root: join(root, 'w'), suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
+  assert.equal(old.decision, 'error')
+  assert.equal((old as { fatal?: boolean }).fatal, true)
+  assert.match((old as { error: string }).error, /"boat" is the old name of "remote"/)
+  const other = await mk({ suites: { unit: { local: { cpus: 'x' } } } }).ask({ root: join(root, 'w'), suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
+  assert.equal(other.decision, 'error')
+  assert.equal((other as { fatal?: boolean }).fatal, undefined, 'other config errors still fail open (the direct run)')
+})

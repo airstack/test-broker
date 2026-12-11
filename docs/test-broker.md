@@ -456,7 +456,8 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   to the host's name), an `account` label, `billing` (`model`, `unit`, `billsIdle`, `price` `{ amount, currency,
   per: unit | month }`; unset keys take the kind's defaults: Boat a plan in plan hours, ssh a flat price) and
   `limits[]` (`metric`, `window` `hour | day | month | period`, `target` and/or `cap`, `overCap` `refuse | allow`).
-  Limits are this machine's own and show as machine meters. A cap is reported only (`enforced: false`) until #61:
+  Limits are this machine's own and show as machine meters. A cap is reported only (`enforced: false`) until #61: `run` on such a tree fails closed: exit 2 and nothing runs (other repo config errors run the command directly, so
+  a dev is never blocked; an old tree's gate must not run a whole suite here with no lease).
 
   ```json
   { "providers": { "boat": { "account": "simple10", "limits": [{ "metric": "starts", "window": "day", "cap": 100, "overCap": "refuse" }] } } }

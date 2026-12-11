@@ -10,7 +10,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import type { EarlierPass } from '../steer.ts'
 import { brokerVersion } from '../version.ts'
 import { loadMachineConfig, socketPath } from '../machine-config.ts'
-import { loadRepoConfig, pickPassEnv } from '../repo-config.ts'
+import { BOAT_KEY_REMOVED_IN, loadRepoConfig, pickPassEnv } from '../repo-config.ts'
 import { CliError, parseDuration, type Ctx } from '../../core/clikit.ts'
 import { boxLine, Conn, describeReason, oldNotRunning, parseFlags, UsageError, warn, within, worktreeRoot } from './common.ts'
 
@@ -313,6 +313,8 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
     if (flags.json) process.stdout.write(`${JSON.stringify(a)}\n`)
     if (a.decision === 'error') {
       c.close()
+      // a tree older than the rename of boat to remote (#69): nothing runs, exit 2 (the result file says error)
+      if (a.fatal) throw new CliError(`${a.error}. Nothing ran: this tree is older than test-broker ${BOAT_KEY_REMOVED_IN}; update it (merge the default branch) and run again`, 2, { plain: true })
       return result(await capped(a.error))
     }
     if (a.decision === 'advise') {

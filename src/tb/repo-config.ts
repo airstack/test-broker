@@ -50,6 +50,10 @@ export type RepoConfig = {
 export type ExtraRepo = { name: string; repo: string; ref: { sha: string } | { file: string; key: string[] } }
 
 export class RepoConfigError extends Error {}
+/** a repo config with the old key `boat` (Release B, #69): the tree is older than the rename. `run` fails closed on it
+ *  (exit 2, nothing runs), not the fail-open direct run of other config errors: a stale tree's gate must not run a
+ *  whole suite here with no lease */
+export class BoatKeyError extends RepoConfigError {}
 
 /**
  * The caller's env vars a remote run passes to the box: the repo's `remote.passEnv` names that are set in `env` (an empty
@@ -163,7 +167,7 @@ export const BOAT_KEY_REMOVED_IN = 'v0.13.0'
 
 /** `boat`, the old name of `remote` (#68), is gone since Release B (#69): a file that still has it fails, naming the fix */
 function noBoatKey(o: Record<string, unknown>, where: string): void {
-  if (Object.hasOwn(o, 'boat')) throw new RepoConfigError(`${where}: "boat" is the old name of "remote" (test-broker ${BOAT_KEY_REMOVED_IN}): rename it`)
+  if (Object.hasOwn(o, 'boat')) throw new BoatKeyError(`${where}: "boat" is the old name of "remote" (test-broker ${BOAT_KEY_REMOVED_IN}): rename it`)
 }
 
 export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_FILE): RepoConfig {

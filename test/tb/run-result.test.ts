@@ -320,6 +320,23 @@ test('direct: the server down, not in a worktree, a first ask that errors or tim
   }
 })
 
+test('error (2): a tree with the old key boat (#69) runs nothing: exit 2, the rename message, the result file says error', async () => {
+  const f = resultPath()
+  const msg = '.test-broker.json: "boat" is the old name of "remote" (test-broker v0.13.0): rename it'
+  const s = await fakeServer((_r, send) => send({ t: 'answer', answer: { decision: 'error', error: msg, fatal: true } }))
+  try {
+    const marker = join(tmp('tb-ran-'), 'ran')
+    const r = await cliRun(['run', 'unit', '--', 'sh', '-c', `touch ${marker}`], { sock: s.sock, env: { TEST_BROKER_RESULT_FILE: f } })
+    assert.equal(r.code, 2, r.out + r.err)
+    assert.ok(!existsSync(marker), 'the command never ran')
+    assert.match(r.err, /"boat" is the old name of "remote".*Nothing ran: this tree is older than test-broker v0\.13\.0; update it/)
+    const res = read(f)
+    assert.deepEqual([res.outcome, res.exitCode], ['error', 2])
+  } finally {
+    await s.close()
+  }
+})
+
 test('error (2): bad arguments; a bad --result-file value writes to the env var\'s path, else nowhere', async () => {
   const none = join(tmp('tb-none-'), 'none.sock')
   const f = resultPath()

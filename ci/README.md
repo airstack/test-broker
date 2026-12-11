@@ -416,7 +416,7 @@ A resource that is declared and not marked failing is usable. Health is kept per
   Boat brings the box up. A Boat "not ready (state: updating)" answer to a resume does not count.
   `status` shows it. It does not count toward `maxBoxes`, and it is deleted after `pool.deleteAfterDays`.
 - `ci-broker resources` shows health. `ci-broker resources reset <id>` clears failing flags and quarantine
-  (test-broker: `test-broker reset`).
+  (test-broker: `test-broker box reset --all`).
 
 ## Debugging
 

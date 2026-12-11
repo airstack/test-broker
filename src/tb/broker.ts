@@ -11,7 +11,7 @@ import { adviceText, heavyClass, judge, pickAdvice, type EarlierPass, type Steer
 import { buildSnapshot } from '../core/snapshot.ts'
 import type { MachineConfig } from './machine-config.ts'
 import { NOT_SET_UP } from './providers.ts'
-import { loadRepoConfig, pickPassEnv, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
+import { BoatKeyError, loadRepoConfig, pickPassEnv, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
 import type { BoatPeek } from './boat-side.ts'
 
 /** env: the caller's values of the repo's remote.passEnv names (the client sends only those; others are dropped) */
@@ -26,7 +26,7 @@ export type Answer =
   /** runId: the run's runs.db row (none when nothing was recorded) */
   | { decision: 'local'; local: { lease: string; cpus: number; locks: string[]; runId?: string }; box: BoxView; boatWhy?: string; peek?: PeekInfo }
   | { decision: 'busy'; busy: { reasons: BusyReason[]; retryAfterSec: number; boatWhy?: string; noFallback?: true }; box: BoxView; peek?: PeekInfo }
-  | { decision: 'error'; error: string }
+  | { decision: 'error'; error: string; fatal?: true }
   /** steered: not run; `message` is the facts and the repo's advice; rerun with TEST_BROKER_CONFIRM to run it */
   /** earlierPass: the earlier pass an advise-mode sameTree check found (the result file's `earlierPass`) */
   | { decision: 'advise'; advise: { message: string; checks: string[]; earlierPass?: EarlierPass } }
@@ -179,7 +179,7 @@ export class Broker {
       cfg = this.d.loadConfig(req.root)
       repo = await this.d.repoOf(req.root)
     } catch (e) {
-      return { decision: 'error', error: e instanceof RepoConfigError ? e.message : (e as Error).message }
+      return { decision: 'error', error: e instanceof RepoConfigError ? e.message : (e as Error).message, ...(e instanceof BoatKeyError ? { fatal: true as const } : {}) }
     }
     const suite = cfg.suites[req.suite]
     if (!suite) return { decision: 'error', error: `no suite "${req.suite}" in ${cfg.root}/.test-broker.json (suites: ${Object.keys(cfg.suites).join(', ')})` }
