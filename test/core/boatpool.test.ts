@@ -411,3 +411,31 @@ test('keep (test-broker\'s paused boxes): never deleted for its time stopped or 
   pool.d.keep = undefined
   assert.equal(pool.evict(a, 'test'), true)
 })
+
+test('hidden (test-broker with Boat off): rows left out of boxes(), never touched, never adopted again by reconcile; ci-broker passes none', async () => {
+  const h = harness({ cfg: { pool: { idleStopSec: 60, warmHours: null, deleteAfterDays: 7, ttlSec: 100 } } })
+  h.boat.addBox('cib-tst-acme-default-aaaaaa', 'ready')
+  h.boat.addBox('cib-tst-acme-default-bbbbbb', 'stopped')
+  const pool = h.d.c.pool!
+  await pool.reconcile()
+  const [a, b] = pool.boxes().map((x) => x.name)
+  pool.setState(b, 'quarantined', { reason: 'test' })
+  const before = h.d.c.db.boxes().map((x) => ({ ...x }))
+  pool.d.hidden = (x) => x.name === a || x.name === b
+  assert.deepEqual(pool.boxes(), [])
+  assert.equal(pool.liveCount(), 0)
+  assert.equal(pool.pendingStarts(), 0)
+  // reset and sweep see no hidden row: the quarantined one stays, the idle one is not stopped
+  assert.equal(pool.reset(), 0)
+  h.advance(8 * 86400_000)
+  const rep = await pool.sweep()
+  await h.d.idle()
+  assert.deepEqual(rep, { stopped: [], deleted: [], kept: [] })
+  // reconcile: a hidden row is known (not adopted as a new box), and not changed
+  const r = await pool.reconcile()
+  assert.deepEqual(r, { adopted: [], dropped: [], renamed: [] })
+  assert.deepEqual(h.d.c.db.boxes(), before)
+  // without the hook (ci-broker): every row, as before
+  pool.d.hidden = undefined
+  assert.deepEqual(pool.boxes().map((x) => x.name).sort(), [a, b].sort())
+})

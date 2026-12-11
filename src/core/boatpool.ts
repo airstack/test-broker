@@ -119,6 +119,9 @@ export type PoolDeps = {
   /** boxes kept as they are (test-broker's paused boxes): still counted toward maxBoxes, never deleted to make room,
    *  for their time stopped or quarantined, or by evict(); stopped when idle as any box */
   keep?: (name: string) => boolean
+  /** rows the pool neither lists nor touches (test-broker with Boat off: its Boat rows, kept for a later start with
+   *  Boat on). boxes() leaves them out; reconcile still knows them (it never adopts one as new) */
+  hidden?: (b: BoxRow) => boolean
 }
 
 export class BoatPool {
@@ -178,8 +181,11 @@ export class BoatPool {
     } catch {}
   }
 
+  /** every row but the hidden ones (PoolDeps.hidden) */
   boxes(): BoxRow[] {
-    return this.d.db.boxes()
+    const all = this.d.db.boxes()
+    const hidden = this.d.hidden
+    return hidden ? all.filter((b) => !hidden(b)) : all
   }
   /** a box that is not Boat's (PoolDeps.fixed) */
   isFixed(b: BoxRow): boolean {
@@ -691,7 +697,8 @@ export class BoatPool {
         this.setState(row.name, 'idle', { lastUsed: now, holdUntil: null, holdCharges: 0, ...(held ? { reason: null } : {}) })
       }
     }
-    const known = new Set([...this.boxes().map((r) => r.name), ...before.keys()])
+    // every row, hidden ones too: a hidden row is never an unknown box to adopt
+    const known = new Set([...this.d.db.boxes().map((r) => r.name), ...before.keys()])
     for (const b of list) {
       if (known.has(b.name) || b.state === 'deleted') continue
       const host = this.poolHost

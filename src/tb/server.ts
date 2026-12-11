@@ -4,6 +4,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, rmSync, s
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { dirname } from 'node:path'
 import type { Broker } from './broker.ts'
+import type { RemoteProviders } from './providers.ts'
 import { brokerVersion, serverTree } from './version.ts'
 
 /** Boat runs as the server sees them (Release 2 fills this in). */
@@ -33,6 +34,11 @@ export interface Runs {
   /** #78: `box reset <box> --drain`: resetBox, and the box's automatic drain (retire, hang, install) */
   resetDrain?(box: string): object | { error: string }
   boxDetail?(box: string): object | { error: string }
+  /** #72: a provider to place on (Boat, or ssh hosts). false: the ops answer as on a machine with no Boat side (absent:
+   *  true) */
+  hasProviders?(): boolean
+  /** #72: Boat and the ssh hosts (the `status` reply's top-level `providers`) */
+  providers?(): RemoteProviders
 }
 /** what the server says about itself and does to itself (main.ts): `hello` and `reload` (new ops, spec §7.3) */
 export interface ServerCtl {
@@ -67,6 +73,8 @@ export type Req =
   | { op: 'reload' }
 
 const MAX_LINE = 1 << 20
+/** the answer of every remote op on a machine with no provider (no Boat side, or Boat off and no ssh host) */
+const NOT_SET_UP = 'Boat is not set up on this machine'
 
 export class BrokerServer {
   private server: Server | null = null
@@ -142,6 +150,11 @@ export class BrokerServer {
     c.on('error', gone)
   }
 
+  /** the remote side, when it has a provider to place on (#72); null: the ops answer NOT_SET_UP */
+  private remote(): Runs | null {
+    return this.runs && this.runs.hasProviders?.() !== false ? this.runs : null
+  }
+
   private async handle(line: string, owner: string, send: (o: unknown) => void, unsubs: (() => void)[], c: Socket) {
     let r: Req
     try {
@@ -169,10 +182,14 @@ export class BrokerServer {
       case 'done':
         this.broker.done(String(r.lease), Number(r.code))
         return send({ t: 'ok' })
-      case 'status':
-        return send({ t: 'status', box: this.broker.boxView(), leases: this.broker.leaseViews(), boat: this.runs?.status() ?? null, server: { version: brokerVersion(), serverTree: serverTree(), pid: process.pid, startedAt: this.startedAt } })
+      case 'status': {
+        // boat: null with no provider, as with no Boat side; providers (#72): at the top level, also then
+        const providers = this.runs?.providers?.()
+        return send({ t: 'status', box: this.broker.boxView(), leases: this.broker.leaseViews(), boat: this.remote()?.status() ?? null, server: { version: brokerVersion(), serverTree: serverTree(), pid: process.pid, startedAt: this.startedAt }, ...(providers ? { providers } : {}) })
+      }
       case 'logs': {
-        if (!this.runs) return send({ t: 'error', error: 'Boat is not set up on this machine' })
+        // with no provider, a run that started before a reload took the last host away still answers (#72)
+        if (!this.runs) return send({ t: 'error', error: NOT_SET_UP })
         // follow() replays what the run printed so far synchronously, then live events
         let ended = false
         const u = this.runs.follow(String(r.run), (e) => {
@@ -183,7 +200,7 @@ export class BrokerServer {
         if (!u) {
           // gone from memory (done runs are kept 2 h): its log file, compressed or not
           const text = this.runs.readLog?.(String(r.run)) ?? null
-          if (text == null) return send({ t: 'error', error: `no run ${r.run}` })
+          if (text == null) return send({ t: 'error', error: this.remote() ? `no run ${r.run}` : NOT_SET_UP })
           for (let i = 0; i < text.length; i += 65536) send({ t: 'run', run: r.run, event: { t: 'log', shard: '', data: text.slice(i, i + 65536) } })
           return send({ t: 'end' })
         }
@@ -193,8 +210,8 @@ export class BrokerServer {
         return
       }
       case 'cancel':
-        if (!this.runs) return send({ t: 'error', error: 'Boat is not set up on this machine' })
-        return send(this.runs.cancel(String(r.run), 'cancelled') ? { t: 'ok' } : { t: 'error', error: `no running run ${r.run}` })
+        if (!this.runs) return send({ t: 'error', error: NOT_SET_UP })
+        return send(this.runs.cancel(String(r.run), 'cancelled') ? { t: 'ok' } : { t: 'error', error: this.remote() ? `no running run ${r.run}` : NOT_SET_UP })
       case 'hint': {
         if (typeof r.root !== 'string' || !r.root.startsWith('/')) return send({ t: 'error', error: 'hint needs an absolute root' })
         const ttl = Number(r.ttlMin)
@@ -202,23 +219,29 @@ export class BrokerServer {
         void this.broker.hint(r.root, { gone: !!r.gone, ...(ttl > 0 ? { ttlMs: Math.min(ttl, 1440) * 60_000 } : {}) }).catch(() => {})
         return send({ t: 'ok' })
       }
-      case 'reset':
-        if (!this.runs) return send({ t: 'error', error: 'Boat is not set up on this machine' })
-        return send({ t: 'reset', boxes: this.runs.resetQuarantine() })
-      case 'boxes':
-        if (!this.runs?.boxesView) return send({ t: 'error', error: 'Boat is not set up on this machine' })
-        return send({ t: 'boxes', ...(this.runs.boxesView() as object) })
+      case 'reset': {
+        const rs = this.remote()
+        if (!rs) return send({ t: 'error', error: NOT_SET_UP })
+        return send({ t: 'reset', boxes: rs.resetQuarantine() })
+      }
+      case 'boxes': {
+        const rs = this.remote()
+        if (!rs?.boxesView) return send({ t: 'error', error: NOT_SET_UP })
+        return send({ t: 'boxes', ...(rs.boxesView() as object) })
+      }
       case 'drain':
       case 'undrain': {
-        if (!this.runs?.drainBox || !this.runs.undrainBox) return send({ t: 'error', error: 'Boat is not set up on this machine' })
+        const rs = this.remote()
+        if (!rs?.drainBox || !rs.undrainBox) return send({ t: 'error', error: NOT_SET_UP })
         if (typeof r.box !== 'string' || !r.box) return send({ t: 'error', error: `${r.op} needs a box` })
-        const x = r.op === 'drain' ? this.runs.drainBox(r.box, typeof r.reason === 'string' ? r.reason : null) : this.runs.undrainBox(r.box)
+        const x = r.op === 'drain' ? rs.drainBox(r.box, typeof r.reason === 'string' ? r.reason : null) : rs.undrainBox(r.box)
         return send('error' in x ? { t: 'error', error: x.error } : { t: r.op, ...x })
       }
       case 'probe': {
-        if (!this.runs?.probeBox) return send({ t: 'error', error: 'Boat is not set up on this machine' })
+        const rs = this.remote()
+        if (!rs?.probeBox) return send({ t: 'error', error: NOT_SET_UP })
         if (typeof r.box !== 'string' || !r.box) return send({ t: 'error', error: 'probe needs a box' })
-        const x = await this.runs.probeBox(r.box)
+        const x = await rs.probeBox(r.box)
         return send('error' in x ? { t: 'error', error: x.error } : { t: 'probe', ...x })
       }
       case 'pause':
@@ -226,9 +249,9 @@ export class BrokerServer {
       case 'resetBox':
       case 'resetDrain':
       case 'box': {
-        const rs = this.runs
+        const rs = this.remote()
         const one = r.op === 'resume' ? rs?.resumeBox : r.op === 'resetBox' ? rs?.resetBox : r.op === 'resetDrain' ? rs?.resetDrain : r.op === 'box' ? rs?.boxDetail : undefined
-        if (!rs || (r.op === 'pause' ? !rs.pauseBox : !one)) return send({ t: 'error', error: 'Boat is not set up on this machine' })
+        if (!rs || (r.op === 'pause' ? !rs.pauseBox : !one)) return send({ t: 'error', error: NOT_SET_UP })
         if (typeof r.box !== 'string' || !r.box) return send({ t: 'error', error: `${r.op} needs a box` })
         let x: object | { error: string }
         if (r.op === 'pause') {

@@ -11,7 +11,8 @@ export const CPUS_PER_PLAN_HOUR = 4
 /** plan hours an hour a box of each size costs while it is up */
 export const SIZE_RATE: Record<string, number> = { small: 0.5, default: 1, large: 2, xlarge: 4 }
 const DAY = 86_400_000
-/** box states Boat bills (the box is up) */
+/** box states Boat bills (the box is up). Not `untracked` (a box event of a start with Boat off, #72): it ends the up
+ *  stretch before it, with no up-hours and no start, until the box's next event (a start with Boat on records it) */
 const UP = new Set(['creating', 'resuming', 'idle', 'busy'])
 
 /** a shard's plan hours: its CPUs (2 a unit) for its seconds */
