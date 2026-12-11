@@ -4,7 +4,7 @@
 // repo's config) it runs the command directly with a one-line warning.
 import { runCli, type App, type Command } from '../core/clikit.ts'
 import { cliVersion } from './version.ts'
-import { cmdBoxAddSsh, cmdBoxes, cmdBoxList, cmdBoxPause, cmdBoxProbe, cmdBoxRemove, cmdBoxReset, cmdBoxResume, cmdBoxShow, cmdDrainAlias, cmdReset, cmdUndrainAlias } from './cmd/box.ts'
+import { cmdBoxAddSsh, cmdBoxList, cmdBoxPause, cmdBoxProbe, cmdBoxRemove, cmdBoxReset, cmdBoxResume, cmdBoxShow } from './cmd/box.ts'
 import { cmdConfigCheck, cmdConfigPath, cmdConfigShow, cmdDoctor, MIN_NODE, SSH_CONNECT_SEC } from './cmd/setup.ts'
 import { GROUPS } from './cmd/common.ts'
 import { cmdAsk, cmdHint, cmdRun, EXIT_ADVISED, EXIT_BUSY } from './cmd/run.ts'
@@ -16,7 +16,6 @@ import { cmdComplete, cmdCompletion } from './cmd/complete.ts'
 // what other modules and the tests import from here (spec §3.2)
 export { askExit, EXIT_ADVISED, EXIT_BUSY, fallbackCpus, parseTtl, peekText } from './cmd/run.ts'
 export { Conn, describeReason, type Msg } from './cmd/common.ts'
-export { boxesText } from './cmd/box.ts'
 
 const json = { name: 'json', type: 'boolean', summary: 'print JSON (one object on stdout)' } as const
 const cpus = { name: 'cpus', type: 'string', value: 'n', summary: 'ask for N CPUs here (default: the suite\'s cpus)' } as const
@@ -166,7 +165,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['box', 'resume'], group: 'Boxes', usage: 'box resume <box>',
     summary: 'put it back in rotation',
-    description: 'Ends a pause (also a drain made with the old `box drain`). The box takes shards again. An automatic drain (retire, hang, install) and a quarantine stay: see box reset.',
+    description: 'Ends a pause (also an operator drain: one made with box drain, a command removed in v0.12.0). The box takes shards again. An automatic drain (retire, hang, install) and a quarantine stay: see box reset.',
     args: [{ name: 'box', required: true, complete: 'box' }],
     flags: [{ ...json, summary: 'the reply as JSON: box, was (the pause, or null)' }],
     examples: [{ cmd: 'test-broker box resume devops2', what: 'put ssh-devops2 back' }],
@@ -176,7 +175,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['box', 'reset'], group: 'Boxes', usage: 'box reset <box> | --all', synopsis: 'box reset <box> [--drain] | --all [--json]',
     summary: 'clear a quarantine and fail counts (--drain: an automatic drain)',
-    description: 'One box: its quarantine, its fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start again). With --drain, also its automatic drain (retire, hang, install), with no probe: its slow mark and its timeout, steal, hang and install-fault counts go, and its speed counts only shards and probes from now on; an ssh host is cleaned before its next shard (its slots killed; after an install drain, the installs of its repo reset); a Boat box is kept only if it still has work (a drained Boat box is deleted once free). --all: every quarantined box (a Boat box as stopped, an ssh host as idle), and every box\'s fail counts and recheck counts. It does not end a pause (box resume ends it, and a drain made with the old box drain). Without --drain an automatic drain stays (an ssh host\'s comes back by a recheck).',
+    description: 'One box: its quarantine, its fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start again). With --drain, also its automatic drain (retire, hang, install), with no probe: its slow mark and its timeout, steal, hang and install-fault counts go, and its speed counts only shards and probes from now on; an ssh host is cleaned before its next shard (its slots killed; after an install drain, the installs of its repo reset); a Boat box is kept only if it still has work (a drained Boat box is deleted once free). --all: every quarantined box (a Boat box as stopped, an ssh host as idle), and every box\'s fail counts and recheck counts. It does not end a pause (box resume ends it, and an operator drain). Without --drain an automatic drain stays (an ssh host\'s comes back by a recheck).',
     args: [{ name: 'box', complete: 'box' }],
     flags: [{ name: 'drain', type: 'boolean', summary: 'also remove its automatic drain (retire, hang, install)' }, { name: 'all', type: 'boolean', summary: 'every quarantined box' }, json],
     examples: [
@@ -368,15 +367,13 @@ export const COMMANDS: Command[] = [
     exits: [{ code: 0, what: 'removed (or nothing to remove)' }, { code: 1, what: 'it failed, or runs are active and there is no --yes' }],
     handler: cmdServerUninstall,
   },
-  // the old names (spec §4.6): hidden, the old output exactly, one note on stderr first
-  { path: ['boxes'], group: 'Boxes', hidden: true, aliasOf: 'box list', parse: 'raw', summary: 'the old name of box list', synopsis: 'boxes [--json]', handler: cmdBoxes },
-  { path: ['reset'], group: 'Boxes', hidden: true, aliasOf: 'box reset --all', parse: 'raw', summary: 'the old name of box reset --all', synopsis: 'reset', handler: cmdReset },
-  { path: ['box', 'drain'], group: 'Boxes', hidden: true, aliasOf: 'box pause', parse: 'raw', summary: 'the old box drain: no new shards; a Boat box is deleted once free, an ssh host is kept', synopsis: 'box drain <box> [--reason "<why>"]', handler: cmdDrainAlias },
-  { path: ['box', 'undrain'], group: 'Boxes', hidden: true, aliasOf: 'box resume', parse: 'raw', summary: 'the old box undrain: removes any drain', synopsis: 'box undrain <box>', handler: cmdUndrainAlias },
 ]
 
+/** the names Release B removed (#69, spec §4.6): each is an unknown command (exit 2) whose suggestion is its new name */
+export const RENAMED: Record<string, string> = { boxes: 'box list', reset: 'box reset --all', 'box drain': 'box pause', 'box undrain': 'box resume' }
+
 export function app(): App {
-  return { name: 'test-broker', version: cliVersion(), description: 'manage distributed test runs, here and on remote boxes', groups: GROUPS, commands: COMMANDS }
+  return { name: 'test-broker', version: cliVersion(), description: 'manage distributed test runs, here and on remote boxes', groups: GROUPS, commands: COMMANDS, renamed: RENAMED }
 }
 
 export function main(argv: string[]): Promise<number> {

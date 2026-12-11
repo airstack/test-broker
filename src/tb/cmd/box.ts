@@ -1,18 +1,12 @@
-// The "Boxes" group: box list, box show, box pause, box resume, box reset, box probe, box add ssh, box remove; and the
-// old names (boxes, reset, box drain, box undrain) as hidden aliases with their old output, exactly, after one note on
-// stderr (spec §4.6).
+// The "Boxes" group: box list, box show, box pause, box resume, box reset, box probe, box add ssh, box remove. The old
+// names (boxes, reset, box drain, box undrain) are gone since Release B (#69): the kit answers them as unknown commands
+// that name the new one (RENAMED in cli.ts).
 import { paint, parseDuration, type Ctx } from '../../core/clikit.ts'
 import { boxView, type BoxView } from '../boxstate.ts'
 import { ago, CliError, Conn, oldNotRunning, request, UsageError, warn, within } from './common.ts'
 import { parseMachineConfig, type MachineConfig, type SshHostConfig } from '../machine-config.ts'
 import { login } from '../ssh-hosts.ts'
 import { applyConfigChange, machineConfigPath, readConfigFile, sshHostCheck, type ConfigFile } from './setup.ts'
-
-/** the one stderr line an old name prints first */
-export function noteText(old: string, now: string, more = ''): string {
-  return `test-broker: note: '${old}' is now '${now}'${more}; the old name goes in a later release.\n`
-}
-const note = (old: string, now: string, more = '') => process.stderr.write(noteText(old, now, more))
 
 /** a box state's color: idle green, busy blue, paused yellow, down and quarantined red, retired magenta, the rest dim */
 export function stateColor(s: string): 'green' | 'blue' | 'yellow' | 'red' | 'magenta' | 'dim' {
@@ -33,22 +27,6 @@ export function viewOf(b: WireBox, now: number): BoxView {
   })
 }
 
-/** the old `reset` (an alias of `box reset --all`): the old text */
-export async function cmdReset(ctx: Ctx): Promise<number> {
-  const argv = ctx.argv
-  note('reset', 'box reset --all')
-  if (argv.length) throw new UsageError('usage: test-broker reset')
-  const c = await Conn.open()
-  if (!c) return oldNotRunning()
-  c.send({ op: 'reset' })
-  const m = await c.next()
-  c.close()
-  if (m?.t === 'error') warn(m.error)
-  if (m?.t !== 'reset') return 1
-  process.stdout.write(`${m.boxes} quarantined box(es) back as stopped\n`)
-  return 0
-}
-
 export type BoxesView = {
   /** Boat rows the server does not show while Boat is off (#72); absent from an older server */
   hiddenBoatRows?: number
@@ -57,86 +35,27 @@ export type BoxesView = {
   boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null; kind?: 'ssh'; host?: string; unitsUsed?: number; units?: number; down?: { min: number; why: string } | null; recheck?: { inMin: number } | { stopped: true } | null }[]
 }
 
-export function boxesText(v: BoxesView): string {
-  const s = v.speed
-  const L = [`speed: mode ${s.mode}, slow at ${s.slowAt}x (${s.minSamples}+ shards), normal again below ${s.clearAt}x${s.mode === 'retire' ? `, retired after ${s.retireAfterMin} min slow if it ran again (${v.retiredToday} of ${s.maxRetirePerDay} in the last 24 h)` : ''}${s.stealSlowPct != null ? `; CPU steal at or above ${s.stealSlowPct}% is slow` : ''}`]
-  const w = Math.max(4, ...v.boxes.map((b) => b.name.length))
-  L.push(`${'box'.padEnd(w)}  ${'state'.padEnd(11)}  score  shards  probe  disk  probed  steal  note`)
-  for (const b of v.boxes) {
-    const note = [
-      b.kind === 'ssh' ? `ssh host ${b.host} (${b.unitsUsed ?? 0}/${b.units ?? 0} units in use)` : '',
-      b.slow ? `slow${b.slowMin != null ? ` for ${b.slowMin} min` : ''}` : '',
-      b.drain ? `drained (${b.drain.by}: ${b.drain.reason})` : '',
-      b.infraFails ? `${b.infraFails} infra fail(s)` : '',
-      b.down ? `down for ${b.down.min} min (no answer over ssh; checked every minute)` : '',
-      b.recheck ? ('stopped' in b.recheck ? 'no more automatic rechecks (test-broker reset)' : b.recheck.inMin ? `recheck in ${b.recheck.inMin} min` : 'recheck due') : '',
-      b.probing ? 'probing now' : '',
-    ].filter(Boolean).join('; ')
-    const p = b.probe
-    const ago = b.probedMin != null ? `${b.probedMin}m ago` : '-'
-    const steal = b.steal ? `${Math.round(b.steal.pct)}%` : '-'
-    L.push(`${b.name.padEnd(w)}  ${b.state.padEnd(11)}  ${(b.score != null ? b.score.toFixed(2) : '-').padStart(5)}  ${String(b.samples).padStart(6)}  ${(p ? p.score.toFixed(2) : '-').padStart(5)}  ${(p ? p.disk.toFixed(2) : '-').padStart(4)}  ${ago.padStart(6)}  ${steal.padStart(5)}  ${note}`)
-  }
-  return `${L.join('\n')}\n`
-}
-
-/** the old `boxes` (an alias of `box list`): the old text and JSON, exactly */
-export async function cmdBoxes(ctx: Ctx): Promise<number> {
-  const argv = ctx.argv
-  note('boxes', 'box list')
-  const json = argv.includes('--json')
-  if (argv.some((a) => a !== '--json')) throw new UsageError('usage: test-broker boxes [--json]')
+/** `box probe <box>` without --json: the probe's text (an old command: the server down is exit 2, as before v1) */
+async function probeText(box: string): Promise<number> {
   const c = await Conn.open()
   if (!c) return oldNotRunning()
-  c.send({ op: 'boxes' })
-  const m = await c.next()
-  c.close()
-  if (m?.t === 'error') warn(m.error)
-  if (m?.t !== 'boxes') return 1
-  // the old JSON: without the view a newer server adds to each box, and without its hiddenBoatRows (#72)
-  const { t: _t, hiddenBoatRows: _h, ...v } = m
-  if (Array.isArray(v.boxes)) v.boxes = v.boxes.map(({ view: _v, ...b }: Record<string, unknown>) => b)
-  process.stdout.write(json ? `${JSON.stringify(v)}\n` : boxesText(v as unknown as BoxesView))
-  return 0
-}
-
-/** the old `box drain` and `box undrain` (aliases of box pause and box resume), and the old `box probe` path */
-export async function cmdBox(argv: string[]): Promise<number> {
-  const [verb, ...rest] = argv
-  const usage = 'usage: test-broker box drain <box> [--reason "<why>"] | test-broker box undrain <box> | test-broker box probe <box>'
-  if (verb !== 'drain' && verb !== 'undrain' && verb !== 'probe') throw new UsageError(usage)
-  let box: string | null = null
-  let reason: string | null = null
-  for (let i = 0; i < rest.length; i++) {
-    if (rest[i] === '--reason' && verb === 'drain') reason = rest[++i] ?? null
-    else if (!box && !rest[i].startsWith('-')) box = rest[i]
-    else throw new UsageError(usage)
-  }
-  if (!box) throw new UsageError(usage)
-  const c = await Conn.open()
-  if (!c) return oldNotRunning()
-  c.send({ op: verb, box, ...(reason ? { reason } : {}) })
+  c.send({ op: 'probe', box })
   const m = await c.next()
   c.close()
   if (m?.t === 'error') {
     warn(m.error)
     return 1
   }
-  if (m?.t === 'probe') {
-    const x = m as unknown as { box: string; aborted: boolean; faults: string[]; secs: number; result: Record<string, unknown> | null; score: { score: number; cpu: number; disk: number; probes: number } | null }
-    if (x.aborted) process.stdout.write(`${x.box}: probe stopped: a shard took the box\n`)
-    else {
-      const r = x.result ?? {}
-      process.stdout.write(`${x.box}: ${x.faults.length ? `FAULT: ${x.faults.join('; ')}` : 'healthy'} (${x.secs}s)\n`)
-      process.stdout.write(`  cpu ${r.cpu1}s one core, ${r.cpuN}s all ${r.nproc}; disk write ${r.write}s, read ${r.read}s; repo ${r.repoMb ?? '-'} MB in ${r.repoSecs ?? '-'}s; ${r.freeGb} GB free, ${r.memMb} MB RAM free, IO pressure ${r.ioSome ?? '-'}\n`)
-      process.stdout.write(x.score ? `  probe score ${x.score.score}x the other boxes (disk ${x.score.disk}x) over ${x.score.probes} probe(s)\n` : '  no probe score yet (needs probes of 2 other boxes of its size)\n')
-    }
-    return x.faults.length ? 1 : 0
+  if (m?.t !== 'probe') return 1
+  const x = m as unknown as { box: string; aborted: boolean; faults: string[]; secs: number; result: Record<string, unknown> | null; score: { score: number; cpu: number; disk: number; probes: number } | null }
+  if (x.aborted) process.stdout.write(`${x.box}: probe stopped: a shard took the box\n`)
+  else {
+    const r = x.result ?? {}
+    process.stdout.write(`${x.box}: ${x.faults.length ? `FAULT: ${x.faults.join('; ')}` : 'healthy'} (${x.secs}s)\n`)
+    process.stdout.write(`  cpu ${r.cpu1}s one core, ${r.cpuN}s all ${r.nproc}; disk write ${r.write}s, read ${r.read}s; repo ${r.repoMb ?? '-'} MB in ${r.repoSecs ?? '-'}s; ${r.freeGb} GB free, ${r.memMb} MB RAM free, IO pressure ${r.ioSome ?? '-'}\n`)
+    process.stdout.write(x.score ? `  probe score ${x.score.score}x the other boxes (disk ${x.score.disk}x) over ${x.score.probes} probe(s)\n` : '  no probe score yet (needs probes of 2 other boxes of its size)\n')
   }
-  if (m?.t === 'drain') process.stdout.write(`${m.box}: drained; ${m.kept ? 'an ssh host: no new shards until `test-broker box undrain`' : m.deleted ? 'it was free: deleted now' : `it is ${m.state}: deleted once free`}\n`)
-  else if (m?.t === 'undrain') process.stdout.write(`${m.box}: undrained (was drained by ${m.was.by}: ${m.was.reason})\n`)
-  else return 1
-  return 0
+  return x.faults.length ? 1 : 0
 }
 
 /** what an out reason says in `box list`'s note: `paused 1h 40m left: OS updates` */
@@ -205,7 +124,7 @@ export async function cmdBoxReset(ctx: Ctx): Promise<number> {
 
 /** `box probe <box> [--json]`: today's probe (an old command: the old answers when the server is down) */
 export async function cmdBoxProbe(ctx: Ctx): Promise<number> {
-  if (!ctx.json) return cmdBox(['probe', ctx.args[0]])
+  if (!ctx.json) return probeText(ctx.args[0])
   const c = await Conn.open()
   if (!c) return oldNotRunning()
   c.send({ op: 'probe', box: ctx.args[0] })
@@ -216,18 +135,6 @@ export async function cmdBoxProbe(ctx: Ctx): Promise<number> {
   const { t: _t, ...x } = m as { t: string; faults?: string[] }
   ctx.out(`${JSON.stringify(x)}\n`)
   return x.faults?.length ? 1 : 0
-}
-
-/** `box drain` (old): note, then the old behavior exactly */
-export function cmdDrainAlias(ctx: Ctx): Promise<number> {
-  note('box drain', 'box pause', ' (a pause by itself never deletes a box)')
-  return cmdBox(['drain', ...ctx.argv])
-}
-
-/** `box undrain` (old): note, then the old behavior exactly */
-export function cmdUndrainAlias(ctx: Ctx): Promise<number> {
-  note('box undrain', 'box resume')
-  return cmdBox(['undrain', ...ctx.argv])
 }
 
 /** a time as `2026-12-10 14:30 UTC` */
@@ -265,7 +172,7 @@ export async function cmdBoxResume(ctx: Ctx): Promise<number> {
   if (ctx.json) return (ctx.out(`${JSON.stringify(x)}\n`), 0)
   const was = x.was as { at: number; reason: string | null; drain?: boolean } | null
   if (!was) ctx.out(`${ctx.style('out', 'yellow', 'note:')} ${x.box} was not paused\n`)
-  else ctx.out(`${x.box}: resumed (paused for ${ago(Date.now() - was.at)}${was.drain ? ' by box drain' : ''}${was.reason ? `: ${was.reason}` : ''})\n`)
+  else ctx.out(`${x.box}: resumed (paused for ${ago(Date.now() - was.at)}${was.drain ? ' by an operator drain' : ''}${was.reason ? `: ${was.reason}` : ''})\n`)
   return 0
 }
 
@@ -315,7 +222,7 @@ export function boxShowText(d: BoxDetail, now: number, color: boolean): string {
   kv('steal', d.steal ? `${Math.round(d.steal.pct)}% (${d.steal.src}, ${d.steal.min} min ago)` : '-')
   kv('fails', `${d.infraFails} infra fail(s) in a row${d.reason ? `; last: ${d.reason}` : ''}${r.holdUntil != null && r.holdUntil > now ? `; no resume for ${ago(r.holdUntil - now)}` : ''}`)
   if (d.pause) kv('pause', `since ${utc(d.pause.at)}, ${d.pause.until != null ? `until ${utc(d.pause.until)} (${ago(d.pause.until - now)} left)` : 'until resumed'}${d.pause.reason ? `: ${d.pause.reason}` : ''}`)
-  if (d.drain) kv('drain', `${d.drain.by === 'operator' ? 'by you (box drain)' : `${d.drain.by} (automatic)`} since ${utc(d.drain.at)}: ${d.drain.reason}${d.drain.repo ? ` [${d.drain.repo}]` : ''}`)
+  if (d.drain) kv('drain', `${d.drain.by === 'operator' ? 'by you (an operator drain)' : `${d.drain.by} (automatic)`} since ${utc(d.drain.at)}: ${d.drain.reason}${d.drain.repo ? ` [${d.drain.repo}]` : ''}`)
   if (d.down) kv('down', `for ${d.down.min} min: ${d.down.why}`)
   if (d.recheck) kv('recheck', 'stopped' in d.recheck ? 'no more automatic rechecks (test-broker box reset <box>)' : `${d.recheck.inMin ? `in ${d.recheck.inMin} min` : 'due'} (the wait doubles after each one that fails)`)
   L.push(paint(color, 'bold', `events (${d.events.length}, newest first):`))
