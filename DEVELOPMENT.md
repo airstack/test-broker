@@ -142,7 +142,7 @@ test-broker (`src/tb/`):
 | `boat-side.ts` | the remote side (Boat and the ssh hosts; PR 4 renames it `remote-side.ts`): reserve boxes, run shards, the queue, faults and re-runs. It starts in every case; Boat is a switch inside it (`boatOff`), fixed for the life of the process, and each Boat-only path checks it first (#72) |
 | `repo-config.ts` | `.test-broker.json` |
 | `machine-config.ts` | `~/.config/test-broker/config.json` over defaults (`boat.enabled`: `"auto"`, true or false); state and socket paths |
-| `providers.ts` | the remote providers as the server reports them (`BoatState`, `RemoteProviders`, `boatSetting`, `boatFail`, #72): types and pure helpers only, so the client imports it with no server code |
+| `providers.ts` | the remote providers as the server reports them (`BoatState`, `RemoteProviders`, `boatSetting`, `boatFail`, #72), and `NOT_SET_UP`, the one text for no provider (the ops, the broker, `status`, `usage`): types and pure helpers only, so the client imports it with no server code |
 | `runs-db.ts` | `runs.db`: every run, box state changes, `boat limits` snapshots, probes |
 | `usage.ts` | the `usage` report |
 | `steer.ts` | steering heavy runs (sameTree, sameCode, perWorktree (log only), budget) |
