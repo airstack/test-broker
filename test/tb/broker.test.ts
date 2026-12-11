@@ -12,6 +12,7 @@ import { BrokerServer } from '../../src/tb/server.ts'
 import { askExit, EXIT_BUSY, parseTtl } from '../../src/tb/cli.ts'
 import type { Answer } from '../../src/tb/broker.ts'
 import { MACHINE_DEFAULTS } from '../../src/tb/machine-config.ts'
+import { NOT_SET_UP } from '../../src/tb/providers.ts'
 import { RunsDb } from '../../src/tb/runs-db.ts'
 import { makeOrigin, tmp, until } from '../harness.ts'
 
@@ -415,7 +416,7 @@ test('status and the remote ops: providers at the top level (also with boat null
     assert.deepEqual(Object.keys(st), ['t', 'box', 'leases', 'boat', 'server', 'providers'])
     // the old error for every box op, and for a run there is not
     for (const req of [{ op: 'boxes' }, { op: 'reset' }, { op: 'drain', box: 'x' }, { op: 'undrain', box: 'x' }, { op: 'probe', box: 'x' }, { op: 'pause', box: 'x' }, { op: 'resume', box: 'x' }, { op: 'resetBox', box: 'x' }, { op: 'box', box: 'x' }, { op: 'logs', run: 'nope' }, { op: 'cancel', run: 'nope' }])
-      assert.deepEqual(await ask1(t.sock, req), [{ t: 'error', error: 'Boat is not set up on this machine' }], JSON.stringify(req))
+      assert.deepEqual(await ask1(t.sock, req), [{ t: 'error', error: NOT_SET_UP }], JSON.stringify(req))
     // a run that started before a reload took the last host away: its logs, its cancel
     const lg = await ask1(t.sock, { op: 'logs', run: 'tb-run-1' }, (m) => m.t === 'end')
     assert.deepEqual(lg.map((m) => m.t), ['run', 'end'])

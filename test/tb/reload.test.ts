@@ -13,7 +13,7 @@ import { Broker } from '../../src/tb/broker.ts'
 import { MACHINE_DEFAULTS, MachineConfigError, type MachineConfig, type SshHostConfig } from '../../src/tb/machine-config.ts'
 import { parseRepoConfig, type RepoConfig } from '../../src/tb/repo-config.ts'
 import { planReload, reload } from '../../src/tb/reload.ts'
-import type { BoatState } from '../../src/tb/providers.ts'
+import { NOT_SET_UP, type BoatState } from '../../src/tb/providers.ts'
 import type { RunEvent } from '../../src/tb/server.ts'
 import { FakeBoat } from '../fake-boat.ts'
 import { failBoat } from '../fail-boat.ts'
@@ -417,7 +417,7 @@ test('Boat off (#72): no provider at the start; a reload adds a host (live, no r
   const t = await setup({ boatOff: true, mode: 'off', cfg: (c) => (c.boat.enabled = false) })
   assert.equal(t.runs.hasProviders(), false)
   const cfg = parseRepoConfig({ boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', units: 1, args: ['ok'] }] } } } }, t.root)
-  assert.deepEqual(await t.runs.tryRun({ repo: 'me/app', cfg, suite: cfg.suites.all, args: [], owner: 'c1' }), { why: 'Boat is not set up on this machine' })
+  assert.deepEqual(await t.runs.tryRun({ repo: 'me/app', cfg, suite: cfg.suites.all, args: [], owner: 'c1' }), { why: NOT_SET_UP })
   // ssh on with a host, and a Boat-only key: both in one reload
   let r = await t.reloadWith((c) => {
     c.ssh.mode = 'on'

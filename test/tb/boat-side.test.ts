@@ -385,6 +385,8 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     assert.match(r.out, /\[a\] remote sha=\w+ mode=fail/)
     assert.match(r.out, /RESULT: FAIL/)
     assert.doesNotMatch(r.out, /LOCAL/)
+    // the server says where the shards started (sshShards, #69): all on Boat
+    assert.match(r.err, /^test-broker: running on Boat: tb-\S+ \(1 shard\(s\)\); Ctrl-C cancels it$/m)
     await t.runs.idle()
     // the box now waits on a gated resume: the deadline passes, the client asks again without Boat. The short deadline
     // only from here: under load, the first run's shard was not running within 0.5 s and ran here.
@@ -394,20 +396,20 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     t.boat.gate.resume = new Promise(() => {})
     const r2 = await cli(['run', 'all', '--', 'sh', '-c', 'echo LOCAL cpus=$TEST_BROKER_CPUS'])
     assert.equal(r2.code, 0, r2.err)
-    assert.match(r2.err, /Boat did not start in time; asking again without Boat/)
+    assert.match(r2.err, /the remote run did not start in time; asking again to run here/)
     assert.match(r2.out, /LOCAL cpus=2/)
     // #3: the Boat run's not-started receipt gives no RESULT line; the run here gives it, and names the Boat run
-    assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: LOCAL-PASS \(local fallback; Boat run (tb-\S+) not started\)$/m)![0]])
-    assert.match(r2.out, /^Boat run tb-\S+ not started: asking again without Boat$/m)
+    assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: LOCAL-PASS \(local fallback; remote run (tb-\S+) not started\)$/m)![0]])
+    assert.match(r2.out, /^remote run tb-\S+ not started: asking again to run here$/m)
     // the local run is recorded as the Boat run's fallback, not as the caller's --no-boat
     const fb = usage.runsSince(0).filter((x) => x.whereRan === 'local')
-    assert.deepEqual(fb.map((x) => x.boatWhy), [`Boat run ${r2.out.match(/Boat run (tb-\S+) not started\)/)![1]} not started`])
+    assert.deepEqual(fb.map((x) => x.boatWhy), [`remote run ${r2.out.match(/remote run (tb-\S+) not started\)/)![1]} not started`])
     // a local run that fails after the fallback still says FAIL
     t.boat.gate.resume = new Promise(() => {})
     for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
     const r3 = await cli(['run', 'all', '--', 'sh', '-c', 'exit 4'])
     assert.equal(r3.code, 4, r3.err)
-    assert.match(r3.out, /^RESULT: LOCAL-FAIL \(local fallback; Boat run tb-\S+ not started\)$/m)
+    assert.match(r3.out, /^RESULT: LOCAL-FAIL \(local fallback; remote run tb-\S+ not started\)$/m)
     assert.doesNotMatch(r3.out, /^RESULT: PASS/m)
     // #31: a heavy suite does not fall back to this machine: busy (75), no RESULT line, no local run
     const doc = JSON.parse(readFileSync(join(t.work, '.test-broker.json'), 'utf8'))
@@ -419,14 +421,14 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     assert.equal(r4.code, 75, r4.err)
     assert.doesNotMatch(r4.out, /LOCAL/)
     assert.doesNotMatch(r4.out, /^RESULT:/m)
-    assert.match(r4.err, /Boat run tb-\S+ gave no test result \(not started, or box faults only\), and this heavy suite does not run here instead: not run/)
+    assert.match(r4.err, /remote run tb-\S+ gave no test result \(not started, or box faults only\), and this heavy suite does not run here instead: not run/)
     assert.match(r4.err, /heavy suite: it does not fall back to this machine/)
     // the caller may allow it
     t.boat.gate.resume = new Promise(() => {})
     for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
     const r5 = await cli(['run', 'all', '--', 'sh', '-c', 'echo LOCAL'], { TEST_BROKER_LOCAL_FALLBACK: '1' })
     assert.equal(r5.code, 0, r5.err)
-    assert.match(r5.out, /^RESULT: LOCAL-PASS \(local fallback; Boat run tb-\S+ not started\)$/m)
+    assert.match(r5.out, /^RESULT: LOCAL-PASS \(local fallback; remote run tb-\S+ not started\)$/m)
   } finally {
     await server.close()
   }

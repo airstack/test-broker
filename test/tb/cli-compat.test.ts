@@ -12,7 +12,8 @@ import { join } from 'node:path'
 import { makeOrigin, tmp } from '../harness.ts'
 import * as cli from '../../src/tb/cli.ts'
 import { parseFlags } from '../../src/tb/cmd/common.ts'
-import { askArgv, runPrescan } from '../../src/tb/cmd/run.ts'
+import { askArgv, runningLine, runPrescan } from '../../src/tb/cmd/run.ts'
+import { NOT_SET_UP } from '../../src/tb/providers.ts'
 import { adviceText } from '../../src/tb/steer.ts'
 import { BrokerServer, type Runs } from '../../src/tb/server.ts'
 import { Broker } from '../../src/tb/broker.ts'
@@ -106,7 +107,7 @@ test('run frozen lines: busy (75), with --json the answer first on stdout; never
     assert.equal(r.err, [
       'test-broker: busy — not started. Retry in about 30s, ask with fewer --cpus, or run the direct command.',
       'test-broker:   load: 1 CPU(s) free, the suite needs at least 2',
-      'test-broker:   boat: no box',
+      'test-broker:   remote: no box',
       'test-broker:   box: 8 CPUs, load 7, 0 leased, 1 free, 10 GB mem available',
       '',
     ].join('\n'))
@@ -128,8 +129,9 @@ test('run frozen lines: advised (76) prints the advice text as is on stderr', as
   }
 })
 
-const runEvents = (run: string, send: (o: unknown) => void, done: { code: number; receipt: string; notStarted?: boolean }) => {
-  send({ t: 'answer', answer: { decision: 'boat', boat: { run, shards: 2, follow: `test-broker logs ${run} -f` }, box } })
+/** a remote run's answer and events; `where`: fields of the answer's boat part (sshShards, boatOff) */
+const runEvents = (run: string, send: (o: unknown) => void, done: { code: number; receipt: string; notStarted?: boolean }, where: object = {}) => {
+  send({ t: 'answer', answer: { decision: 'boat', boat: { run, shards: 2, ...where, follow: `test-broker logs ${run} -f` }, box } })
   send({ t: 'run', run, event: { t: 'state', shard: 'a', state: 'running' } })
   send({ t: 'run', run, event: { t: 'log', shard: 'a', data: 'one\n\x1b[32mgreen\x1b[0m\ntwo' } })
   send({ t: 'run', run, event: { t: 'log', shard: 'b', data: 'b1\n' } })
@@ -139,15 +141,24 @@ const runEvents = (run: string, send: (o: unknown) => void, done: { code: number
 
 test('run frozen lines: remote output prefixed [<shard>], unchanged; the receipt; the run\'s exit code', async () => {
   const receipt = 'PASS a default 12s ssh-devops2\nFAIL b default 3s tbx-1\nRESULT: FAIL'
-  const s = await fakeServer((r, send) => r.op === 'ask' && runEvents('tb-1-abc', send, { code: 1, receipt }))
+  const s = await fakeServer((r, send) => r.op === 'ask' && runEvents('tb-1-abc', send, { code: 1, receipt }, { sshShards: 1 }))
   try {
     const r = await cliRun(['run', 'all', '--', 'true'], { sock: s.sock })
     assert.equal(r.code, 1)
     assert.equal(r.out, `[a] one\n[a] \x1b[32mgreen\x1b[0m\n[b] b1\n[a] two parts\n[a] last-no-newline\n\n${receipt}\n`)
-    assert.equal(r.err, 'test-broker: running on Boat: tb-1-abc (2 shard(s)); Ctrl-C cancels it\ntest-broker: [a] running\n')
+    assert.equal(r.err, 'test-broker: running on ssh hosts and Boat: tb-1-abc (2 shard(s): 1 on ssh hosts, 1 on Boat); Ctrl-C cancels it\ntest-broker: [a] running\n')
   } finally {
     await s.close()
   }
+})
+
+test('run: the running line names where the shards run (v0.12.0, #69): Boat, ssh hosts, both, or remote boxes (an older server)', () => {
+  const line = (o: object) => runningLine({ run: 'tb-1', shards: 3, ...o })
+  assert.equal(line({ sshShards: 0 }), 'running on Boat: tb-1 (3 shard(s)); Ctrl-C cancels it')
+  assert.equal(line({ sshShards: 3 }), 'running on ssh hosts: tb-1 (3 shard(s)); Ctrl-C cancels it')
+  assert.equal(line({ sshShards: 2 }), 'running on ssh hosts and Boat: tb-1 (3 shard(s): 2 on ssh hosts, 1 on Boat); Ctrl-C cancels it')
+  assert.equal(line({ boatOff: true }), 'running on ssh hosts: tb-1 (3 shard(s)); Ctrl-C cancels it')
+  assert.equal(line({}), 'running on remote boxes: tb-1 (3 shard(s)); Ctrl-C cancels it')
 })
 
 test('run frozen lines: a remote run not started runs here: the receipt\'s RESULT replaced, then RESULT: LOCAL-PASS / LOCAL-FAIL', async () => {
@@ -160,8 +171,8 @@ test('run frozen lines: a remote run not started runs here: the receipt\'s RESUL
     try {
       const r = await cliRun(['run', 'all', '--', 'sh', '-c', `echo here cpus=$TEST_BROKER_CPUS lease=$TEST_BROKER_LEASE; exit ${code}`], { sock: s.sock })
       assert.equal(r.code, code)
-      assert.equal(r.out, `[a] one\n[a] \x1b[32mgreen\x1b[0m\n[b] b1\n[a] two parts\n[a] last-no-newline\n\nFAIL a default 0s -\nBoat run tb-2-xyz not started: asking again without Boat\nhere cpus=2 lease=L-1\n\nRESULT: LOCAL-${word} (local fallback; Boat run tb-2-xyz not started)\n`)
-      assert.equal(r.err, 'test-broker: running on Boat: tb-2-xyz (2 shard(s)); Ctrl-C cancels it\ntest-broker: [a] running\ntest-broker: Boat did not start in time; asking again without Boat\ntest-broker: running here with 2 CPU(s) (lease L-1)\n')
+      assert.equal(r.out, `[a] one\n[a] \x1b[32mgreen\x1b[0m\n[b] b1\n[a] two parts\n[a] last-no-newline\n\nFAIL a default 0s -\nremote run tb-2-xyz not started: asking again to run here\nhere cpus=2 lease=L-1\n\nRESULT: LOCAL-${word} (local fallback; remote run tb-2-xyz not started)\n`)
+      assert.equal(r.err, 'test-broker: running on remote boxes: tb-2-xyz (2 shard(s)); Ctrl-C cancels it\ntest-broker: [a] running\ntest-broker: the remote run did not start in time; asking again to run here\ntest-broker: running here with 2 CPU(s) (lease L-1)\n')
       assert.deepEqual(s.reqs[1].flags, { noBoat: true, fallbackOf: 'tb-2-xyz' })
       assert.deepEqual(s.reqs[2], { op: 'done', lease: 'L-1', code })
     } finally {
@@ -179,7 +190,7 @@ test('run frozen lines: a heavy suite with no result: the no-result line, exit 7
     const r = await cliRun(['run', 'all', '--', 'echo', 'LOCAL'], { sock: s.sock })
     assert.equal(r.code, 75)
     assert.doesNotMatch(r.out, /LOCAL|^RESULT/m)
-    assert.ok(r.err.includes('\ntest-broker: Boat run tb-3-q gave no test result (not started, or box faults only), and this heavy suite does not run here instead: not run. Ask again in about 60s.\n'), r.err)
+    assert.ok(r.err.includes('\ntest-broker: remote run tb-3-q gave no test result (not started, or box faults only), and this heavy suite does not run here instead: not run. Ask again in about 60s.\n'), r.err)
   } finally {
     await s.close()
   }
@@ -208,7 +219,7 @@ test('ask --json: the answer object, unchanged, as the first stdout line; ask an
     const t = await cliRun(['status'], { sock: s.sock, env: { FORCE_COLOR: '', NO_COLOR: '1' } })
     assert.equal(t.code, 0)
     assert.match(t.out, /^server: up \(an older server: no version\)\nhere: 8 CPUs, load 7/)
-    assert.match(t.out, /runs and boxes: Boat is not set up on this machine\n$/)
+    assert.match(t.out, /runs and boxes: no remote boxes are set up on this machine \(Boat is off, no ssh hosts\)\n$/)
     const bad = await cliRun(['ask', '--bogus', 'unit'], { sock: s.sock })
     assert.deepEqual([bad.code, bad.err], [2, 'test-broker: unknown option --bogus\n'])
   } finally {
@@ -514,7 +525,7 @@ test('the new ops on the server: pause, resume, resetBox, box reach the Boat sid
   }
   const none = await mk(null)
   try {
-    for (const op of ['pause', 'resume', 'resetBox', 'resetDrain', 'box']) assert.deepEqual(await none.ask({ op, box: 'x' }), { t: 'error', error: 'Boat is not set up on this machine' })
+    for (const op of ['pause', 'resume', 'resetBox', 'resetDrain', 'box']) assert.deepEqual(await none.ask({ op, box: 'x' }), { t: 'error', error: NOT_SET_UP })
   } finally {
     await none.server.close()
   }

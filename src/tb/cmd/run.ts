@@ -159,11 +159,27 @@ async function followRun(c: Conn, run: string, fallback = false, stopped = () =>
     else if (e.t === 'done') {
       for (const [shard, rest] of partial) if (rest) process.stdout.write(`[${shard}] ${rest}\n`)
       const notStarted = !!(e as { notStarted?: boolean }).notStarted
-      const receipt = notStarted && fallback ? e.receipt?.replace(/^RESULT: .*$/m, `Boat run ${run} not started: asking again without Boat`) : e.receipt
+      const receipt = notStarted && fallback ? e.receipt?.replace(/^RESULT: .*$/m, `remote run ${run} not started: asking again to run here`) : e.receipt
       if (receipt) process.stdout.write(`\n${receipt}\n`)
       return { code: e.code, notStarted, receipt: e.receipt ?? '' }
     }
   }
+}
+
+/**
+ * The line a remote run starts with: where its shards run (v0.12.0, #69). `sshShards` says how many started on ssh
+ * hosts (the rest on Boat); a server with Boat off sends `boatOff` (#72), and an older server neither: then the line
+ * says only `remote boxes`.
+ */
+export function runningLine(b: { run: string; shards: number; sshShards?: number; boatOff?: true }): string {
+  const ssh = b.boatOff ? b.shards : b.sshShards
+  const where =
+    ssh == null ? 'remote boxes'
+    : ssh >= b.shards ? 'ssh hosts'
+    : ssh <= 0 ? 'Boat'
+    : 'ssh hosts and Boat'
+  const split = ssh != null && ssh > 0 && ssh < b.shards ? `: ${ssh} on ssh hosts, ${b.shards - ssh} on Boat` : ''
+  return `running on ${where}: ${b.run} (${b.shards} shard(s)${split}); Ctrl-C cancels it`
 }
 
 /** the first advise check's message, from the advice text (its `  - <message>` lines), else the check's name */
@@ -266,7 +282,7 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
   if (!c) return direct(`test-brokerd is not running (no answer on ${socketPath()})`)
   st.conn = c
   let noBoat = !!flags.noBoat
-  // the caller's values of the repo's boat.passEnv names go to a Boat run (#8); an unreadable config passes none (the
+  // the caller's values of the repo's remote.passEnv names go to a remote run (#8); an unreadable config passes none (the
   // daemon reads it too, and says why)
   let env: Record<string, string> = {}
   try {
@@ -274,7 +290,7 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
   } catch {}
   const result = (code: number) => {
     // LOCAL-PASS / LOCAL-FAIL: a script that reads `RESULT: PASS|FAIL` as a gate result does not take this one (#31)
-    if (notStartedRun) process.stdout.write(`\nRESULT: LOCAL-${code === 0 ? 'PASS' : 'FAIL'} (local fallback; Boat run ${notStartedRun} not started)\n`)
+    if (notStartedRun) process.stdout.write(`\nRESULT: LOCAL-${code === 0 ? 'PASS' : 'FAIL'} (local fallback; remote run ${notStartedRun} not started)\n`)
     return code
   }
   for (;;) {
@@ -307,18 +323,18 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
     }
     if (a.decision === 'busy') {
       c.close()
-      if (a.busy.noFallback) warn(`Boat run ${notStartedRun} gave no test result (not started, or box faults only), and this heavy suite does not run here instead: not run. Ask again in about ${a.busy.retryAfterSec}s.`)
+      if (a.busy.noFallback) warn(`remote run ${notStartedRun} gave no test result (not started, or box faults only), and this heavy suite does not run here instead: not run. Ask again in about ${a.busy.retryAfterSec}s.`)
       else warn(`busy — not started. Retry in about ${a.busy.retryAfterSec}s, ask with fewer --cpus, or run the direct command.`)
       for (const r of a.busy.reasons) warn(`  ${describeReason(r)}`)
-      if (a.busy.boatWhy) warn(`  boat: ${a.busy.boatWhy}`)
+      if (a.busy.boatWhy) warn(`  remote: ${a.busy.boatWhy}`)
       warn(`  ${boxLine(a)}`)
-      if (a.busy.noFallback) set({ outcome: 'no-result', where: 'remote', run: notStartedRun, retrySec: a.busy.retryAfterSec, reason: a.busy.boatWhy ?? `Boat run ${notStartedRun} gave no test result, and this heavy suite does not run here instead` })
+      if (a.busy.noFallback) set({ outcome: 'no-result', where: 'remote', run: notStartedRun, retrySec: a.busy.retryAfterSec, reason: a.busy.boatWhy ?? `remote run ${notStartedRun} gave no test result, and this heavy suite does not run here instead` })
       else set({ outcome: 'busy', where: null, remoteRun: notStartedRun, retrySec: a.busy.retryAfterSec })
       return EXIT_BUSY
     }
     if (a.decision === 'local') {
       st.here = true
-      warn(`running here with ${a.local.cpus} CPU(s) (lease ${a.local.lease}${a.local.locks.length ? `, locks ${a.local.locks.join(', ')}` : ''})${a.boatWhy ? `; boat: ${a.boatWhy}` : ''}`)
+      warn(`running here with ${a.local.cpus} CPU(s) (lease ${a.local.lease}${a.local.locks.length ? `, locks ${a.local.locks.join(', ')}` : ''})${a.boatWhy ? `; remote: ${a.boatWhy}` : ''}`)
       let lost = false
       c.s.once('close', () => (lost = true))
       const code = await runHere(cmd, { ...baseEnv, TEST_BROKER_CPUS: String(a.local.cpus), TEST_BROKER_LEASE: a.local.lease })
@@ -330,13 +346,11 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
       c.close()
       return here(result(code), { run: a.local.runId ?? null, leaseLost: lost })
     }
-    // a server with Boat off says so (#72): the run is on its ssh hosts. Without the field: today's lines
-    const sshOnly = (a.boat as { boatOff?: boolean }).boatOff === true
-    warn(sshOnly ? `running on ssh hosts: ${a.boat.run} (${a.boat.shards} shard(s)); Ctrl-C cancels it` : `running on Boat: ${a.boat.run} (${a.boat.shards} shard(s)); Ctrl-C cancels it`)
+    warn(runningLine(a.boat))
     const f = await followRun(c, a.boat.run, !noBoat, () => st.sig != null)
     if (st.sig != null) return interrupted('remote', a.boat.run)
     if (f.notStarted && !noBoat) {
-      warn(sshOnly ? 'the remote run did not start in time; asking again to run here' : 'Boat did not start in time; asking again without Boat')
+      warn('the remote run did not start in time; asking again to run here')
       noBoat = true
       notStartedRun = a.boat.run
       continue
@@ -383,9 +397,9 @@ export async function cmdAsk(ctx: Ctx): Promise<number> {
     process.stdout.write(`busy (retry in about ${a.busy.retryAfterSec}s)\n`)
     for (const r of a.busy.reasons) process.stdout.write(`  ${describeReason(r)}\n`)
     process.stdout.write(`  ${boxLine(a)}\n`)
-  } else if (a.decision === 'local') process.stdout.write(`local: ${a.local.cpus} CPU(s)${a.boatWhy ? ` (boat: ${a.boatWhy})` : ''}\n  ${boxLine(a)}\n`)
+  } else if (a.decision === 'local') process.stdout.write(`local: ${a.local.cpus} CPU(s)${a.boatWhy ? ` (remote: ${a.boatWhy})` : ''}\n  ${boxLine(a)}\n`)
   const off = a.decision === 'local' || a.decision === 'busy' ? peekBoatOff(a.peek) : null
-  if (!flags.json && a.decision === 'busy' && askExit(a) === 0) process.stdout.write(off != null ? '  (busy here, but the ssh hosts would run it now: a run goes to them)\n' : '  (busy here, but Boat would run it now: a run goes to Boat)\n')
+  if (!flags.json && a.decision === 'busy' && askExit(a) === 0) process.stdout.write(off != null ? '  (busy here, but the ssh hosts would run it now: a run goes to them)\n' : '  (busy here, but the remote boxes would run it now: a run goes to them)\n')
   if (!flags.json && (a.decision === 'local' || a.decision === 'busy') && a.peek) process.stdout.write(peekText(a.peek, off != null ? { trial: sshTrial(a.peek) } : {}))
   return askExit(a)
 }
@@ -468,13 +482,13 @@ export function peekText(p: PeekInfo, o: { trial?: boolean } = {}): string {
       : s.how === 'resume' ? `resumes ${s.box} (about ${s.startSec}s)`
       : s.how === 'create' ? `creates a box (about ${s.startSec}s)`
       : 'no box now (it would run here)'
-    L.push(`boat: ${b.shards.length} shard(s)`)
+    L.push(`remote: ${b.shards.length} shard(s)`)
     for (const s of b.shards) L.push(`  ${s.name}: ${what(s)}${s.runSec != null ? `, then about ${s.runSec}s` : ''}`)
     const q = b.pool
-    L.push(`  pool: ${q.busy} busy, ${q.idle} idle, ${q.starting} starting, ${q.stopped} stopped${q.quarantined ? `, ${q.quarantined} quarantined` : ''}; ${q.waiting} shard(s) waiting`)
+    L.push(`  Boat pool: ${q.busy} busy, ${q.idle} idle, ${q.starting} starting, ${q.stopped} stopped${q.quarantined ? `, ${q.quarantined} quarantined` : ''}; ${q.waiting} shard(s) waiting`)
     if (b.budget) {
       const g = b.budget
-      L.push(`  budget: ${g.todayHours} of ${g.targetHours} plan hours today (pressure ${Number.isFinite(g.pressure) ? g.pressure : 'over'})${g.walletHours != null ? `; wallet ${Math.round(g.walletHours)} h` : ''}`)
+      L.push(`  Boat budget: ${g.todayHours} of ${g.targetHours} plan hours today (pressure ${Number.isFinite(g.pressure) ? g.pressure : 'over'})${g.walletHours != null ? `; wallet ${Math.round(g.walletHours)} h` : ''}`)
     }
   }
   for (const r of p.steer) L.push(`steer ${r.check} (${r.mode}): ${r.message}`)

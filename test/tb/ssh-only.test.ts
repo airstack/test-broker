@@ -12,7 +12,7 @@ import { BoxesDb, type BoxRow } from '../../src/core/boxes-db.ts'
 import { BoatRuns, startBoat } from '../../src/tb/boat-side.ts'
 import { RunsDb } from '../../src/tb/runs-db.ts'
 import { MACHINE_DEFAULTS, MachineConfigError, parseMachineConfig, type MachineConfig, type SshHostConfig } from '../../src/tb/machine-config.ts'
-import { boatSetting } from '../../src/tb/providers.ts'
+import { boatSetting, NOT_SET_UP } from '../../src/tb/providers.ts'
 import { parseRepoConfig } from '../../src/tb/repo-config.ts'
 import type { RunEvent } from '../../src/tb/server.ts'
 import { boxHours } from '../../src/tb/usage.ts'
@@ -340,8 +340,8 @@ test('Boat off: trial mode runs only the picked share on the hosts, the rest her
   noBoat(t)
   // Boat off and no ssh host: the broker's answer for no Boat side
   t = await setup({ mode: 'off', hosts: [] })
-  assert.deepEqual(await t.ask('one'), { why: 'Boat is not set up on this machine' })
-  assert.deepEqual(await t.peek('one'), { why: 'Boat is not set up on this machine' })
+  assert.deepEqual(await t.ask('one'), { why: NOT_SET_UP })
+  assert.deepEqual(await t.peek('one'), { why: NOT_SET_UP })
   await t.end()
   noBoat(t)
 })

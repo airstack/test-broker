@@ -80,7 +80,7 @@ async function setup(o: { start?: boolean; shards?: Shard[]; hosts?: SshHostConf
     await runs.idle()
     const done = ev.find((e) => e.t === 'done')!
     const out = ev.filter((e) => e.t === 'log').map((e) => (e.t === 'log' ? e.data : '')).join('')
-    return { id: a.run, code: done.t === 'done' ? done.code : -1, receipt: done.t === 'done' ? done.receipt : '', out, ev }
+    return { id: a.run, code: done.t === 'done' ? done.code : -1, receipt: done.t === 'done' ? done.receipt : '', out, ev, placed: a }
   }
   if (o.start !== false) await runs.startSsh()
   return { root, work, cfg, ssh, boat, runs, ask, run, logs, mc }
@@ -177,10 +177,13 @@ test('placement: ssh slots first by units, RAM and slots; what does not fit goes
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.equal((r.out.match(/on=h1/g) ?? []).length, 1)
   assert.equal((r.out.match(/on=boat/g) ?? []).length, 1)
+  // the ask's answer says how many started on ssh hosts (#69: the client's running line names where)
+  assert.deepEqual(r.placed, { run: r.id, shards: 2, sshShards: 1 })
   // two slots: both on the host
   t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }], shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
   r = await t.run()
   assert.equal((r.out.match(/on=h1/g) ?? []).length, 2, r.out)
+  assert.deepEqual(r.placed, { run: r.id, shards: 2, sshShards: 2 })
   // two slots, but RAM for one shard of 5 GB only
   t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }], shards: [{ name: 'a', units: 1, memGb: 5, args: ['ok'] }, { name: 'b', units: 1, memGb: 5, args: ['ok'] }] })
   r = await t.run()
@@ -194,6 +197,7 @@ test('placement: ssh slots first by units, RAM and slots; what does not fit goes
   t = await setup({ shards: [{ name: 'a', units: 4, args: ['ok'] }] })
   r = await t.run()
   assert.match(r.out, /on=boat/)
+  assert.deepEqual(r.placed, { run: r.id, shards: 1, sshShards: 0 })
 })
 
 test('trial: only a share of the runs uses the hosts; the rest run on Boat', async () => {

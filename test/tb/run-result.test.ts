@@ -197,7 +197,7 @@ test('local-pass and local-fail: a remote run that did not start, then the run h
       const f = resultPath()
       const r = await cliRun(['run', 'unit', '--', 'sh', '-c', `exit ${code}`], { sock: s.sock, env: { TEST_BROKER_RESULT_FILE: f } })
       assert.equal(r.code, code)
-      assert.match(r.out, /RESULT: LOCAL-(PASS|FAIL) \(local fallback; Boat run tb-2-x not started\)\n$/)
+      assert.match(r.out, /RESULT: LOCAL-(PASS|FAIL) \(local fallback; remote run tb-2-x not started\)\n$/)
       assert.deepEqual(pick(read(f)), { ...base, outcome: code ? 'local-fail' : 'local-pass', exitCode: code, run: 'L-1-def', remoteRun: 'tb-2-x', where: 'here' })
     } finally {
       await s.close()
@@ -225,7 +225,7 @@ test('the second ask fails, closes or times out: the command runs directly, RESU
         const r = await cliRun(['run', 'unit', '--', 'sh', '-c', `exit ${code}`], { sock: s.sock, env: { TEST_BROKER_RESULT_FILE: f, ...env } })
         assert.equal(r.code, code, `${what}: ${r.err}`)
         assert.match(r.err, /running the command directly with TEST_BROKER_CPUS=/, what)
-        assert.match(r.out, /RESULT: LOCAL-(PASS|FAIL) \(local fallback; Boat run tb-4-y not started\)\n$/, what)
+        assert.match(r.out, /RESULT: LOCAL-(PASS|FAIL) \(local fallback; remote run tb-4-y not started\)\n$/, what)
         assert.deepEqual(pick(read(f)), { ...base, outcome: code ? 'local-fail' : 'local-pass', exitCode: code, remoteRun: 'tb-4-y', where: 'here' }, what)
       } finally {
         await s.close()
@@ -262,7 +262,7 @@ test('busy (75): retrySec; after a remote run that did not start, remoteRun name
 })
 
 test('no-result (75): a heavy suite whose remote run did not start; where remote, retrySec, reason', async () => {
-  const boatWhy = 'Boat run tb-3-q not started, and `unit` is a heavy suite: it does not fall back to this machine'
+  const boatWhy = 'remote run tb-3-q not started, and `unit` is a heavy suite: it does not fall back to this machine'
   const s = await fakeServer((_r, send, n) => {
     if (n === 0) {
       send(boat('tb-3-q'))

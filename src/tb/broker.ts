@@ -14,14 +14,15 @@ import { NOT_SET_UP } from './providers.ts'
 import { loadRepoConfig, pickPassEnv, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
 import type { BoatPeek } from './boat-side.ts'
 
-/** env: the caller's values of the repo's boat.passEnv names (the client sends only those; others are dropped) */
+/** env: the caller's values of the repo's remote.passEnv names (the client sends only those; others are dropped) */
 export type AskReq = { root: string; suite: string; flags: AskFlags; pid: number | null; args?: string[]; env?: Record<string, string> }
 
 export type BoxView = { nproc: number; load1: number; leasedCpus: number; freeCpus: number; memAvailGb: number }
 
 export type Answer =
-  /** boatOff: only from a server with Boat off (#72): the run is on its ssh hosts */
-  | { decision: 'boat'; boat: { run: string; shards: number; follow: string; boatOff?: true }; box: BoxView }
+  /** boatOff: only from a server with Boat off (#72): the run is on its ssh hosts. sshShards (v0.12.0, #69): how many
+   *  of its shards started on ssh hosts (the rest on Boat); absent from an older server */
+  | { decision: 'boat'; boat: { run: string; shards: number; sshShards?: number; follow: string; boatOff?: true }; box: BoxView }
   /** runId: the run's runs.db row (none when nothing was recorded) */
   | { decision: 'local'; local: { lease: string; cpus: number; locks: string[]; runId?: string }; box: BoxView; boatWhy?: string; peek?: PeekInfo }
   | { decision: 'busy'; busy: { reasons: BusyReason[]; retryAfterSec: number; boatWhy?: string; noFallback?: true }; box: BoxView; peek?: PeekInfo }
@@ -34,7 +35,7 @@ export type Answer =
 export type PeekInfo = { boat: BoatPeek | null; steer: { check: string; mode: string; message: string }[] }
 
 /** What the Boat side answers for one ask: a started run, or why not (the ask goes on to the local check). */
-export type BoatTry = { run: string; shards: number } | { why: string }
+export type BoatTry = { run: string; shards: number; sshShards?: number } | { why: string }
 
 export interface BoatSide {
   /** reserve every shard's box now and start the run, or say why not; never waits for a box */
@@ -226,15 +227,15 @@ export class Broker {
         }
       }
       if (heavy) {
-        const boatWhy = `Boat run ${req.flags.fallbackOf} not started, and \`${suite.name}\` is a heavy suite: it does not fall back to this machine (TEST_BROKER_LOCAL_FALLBACK=1 allows it)`
-        this.d.log(`ask ${repo} ${suite.name}: busy (Boat run ${req.flags.fallbackOf} not started; heavy: no local fallback)`)
+        const boatWhy = `remote run ${req.flags.fallbackOf} not started, and \`${suite.name}\` is a heavy suite: it does not fall back to this machine (TEST_BROKER_LOCAL_FALLBACK=1 allows it)`
+        this.d.log(`ask ${repo} ${suite.name}: busy (remote run ${req.flags.fallbackOf} not started; heavy: no local fallback)`)
         return { decision: 'busy', busy: { reasons: [], retryAfterSec: 60, boatWhy, noFallback: true }, box: this.boxView(undefined, mc) }
       }
     }
     let boatWhy: string | undefined
     let boatPeek: BoatPeek | null = null
     if (!suite.boat) boatWhy = 'suite runs local only'
-    else if (req.flags.noBoat) boatWhy = typeof req.flags.fallbackOf === 'string' ? `Boat run ${req.flags.fallbackOf} not started` : '--no-boat'
+    else if (req.flags.noBoat) boatWhy = typeof req.flags.fallbackOf === 'string' ? `remote run ${req.flags.fallbackOf} not started` : '--no-boat'
     else if (!this.d.boat) boatWhy = NOT_SET_UP
     else if (dryRun) {
       boatPeek = null
@@ -244,9 +245,9 @@ export class Broker {
           if ('why' in p) boatWhy = p.why
           else boatPeek = p
         } catch (e) {
-          boatWhy = `Boat error: ${(e as Error).message}`
+          boatWhy = `remote error: ${(e as Error).message}`
         }
-      else boatWhy = 'peek: Boat not tried'
+      else boatWhy = 'peek: remote boxes not tried'
     }
     else {
       try {
@@ -257,11 +258,11 @@ export class Broker {
             const v = verdict
             this.record(() => this.d.usage!.setSteer(t.run, v.heavy, strip(v)))
           }
-          return { decision: 'boat', boat: { run: t.run, shards: t.shards, follow: `test-broker logs ${t.run} -f`, ...(this.boatOff() ? { boatOff: true as const } : {}) }, box: this.boxView(undefined, mc) }
+          return { decision: 'boat', boat: { run: t.run, shards: t.shards, ...(t.sshShards != null ? { sshShards: t.sshShards } : {}), follow: `test-broker logs ${t.run} -f`, ...(this.boatOff() ? { boatOff: true as const } : {}) }, box: this.boxView(undefined, mc) }
         }
         boatWhy = t.why
       } catch (e) {
-        boatWhy = `Boat error: ${(e as Error).message}`
+        boatWhy = `remote error: ${(e as Error).message}`
       }
     }
     const peekInfo = (): PeekInfo => ({ boat: boatPeek, steer: (verdict?.reasons ?? []).map((r) => ({ check: r.check, mode: r.mode, message: r.message })) })
