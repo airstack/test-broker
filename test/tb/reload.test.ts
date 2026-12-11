@@ -13,12 +13,18 @@ import { Broker } from '../../src/tb/broker.ts'
 import { MACHINE_DEFAULTS, MachineConfigError, type MachineConfig, type SshHostConfig } from '../../src/tb/machine-config.ts'
 import { parseRepoConfig, type RepoConfig } from '../../src/tb/repo-config.ts'
 import { planReload, reload } from '../../src/tb/reload.ts'
+import type { BoatState } from '../../src/tb/providers.ts'
 import type { RunEvent } from '../../src/tb/server.ts'
 import { FakeBoat } from '../fake-boat.ts'
+import { failBoat } from '../fail-boat.ts'
 import { makeFakeSsh } from '../fake-ssh.ts'
 import { makeOrigin, tmp, until } from '../harness.ts'
 
 const base = (): MachineConfig => structuredClone(MACHINE_DEFAULTS)
+/** Boat on; Boat off by the config; Boat off with no CLI (auto) */
+const ON: BoatState = { on: true, setting: 'auto', why: null, cause: null, keptRows: 0 }
+const OFF: BoatState = { on: false, setting: 'off', why: 'boat.enabled is false', cause: 'config', keptRows: 0 }
+const MISSING: BoatState = { on: false, setting: 'auto', why: 'no boat CLI on the PATH (boatBin: boat)', cause: 'missing', keptRows: 0 }
 
 // ---- the plan
 
@@ -30,7 +36,7 @@ test('plan: a key that applies is a change line; nothing else is reported', () =
   b.steer.mode = 'advise'
   b.boat.owners = ['me', 'you']
   b.boat.infraExitCodes = { 'me/app': [90, 91] }
-  const p = planReload(a, b, true)
+  const p = planReload(a, b, ON)
   assert.deepEqual(p.restartNeeded, [])
   assert.deepEqual(p.changes.sort(), [
     `boat.maxBoxes ${a.boat.maxBoxes} → ${a.boat.maxBoxes + 4}`,
@@ -40,7 +46,7 @@ test('plan: a key that applies is a change line; nothing else is reported', () =
     `steer.mode ${a.steer.mode} → advise`,
   ].sort())
   assert.equal(p.use.boat.maxBoxes, a.boat.maxBoxes + 4)
-  assert.deepEqual(planReload(a, base(), true), { use: a, changes: [], restartNeeded: [] })
+  assert.deepEqual(planReload(a, base(), ON), { use: a, changes: [], restartNeeded: [] })
 })
 
 test('plan: restart-only keys are reported and kept as they are; the rest still applies', () => {
@@ -54,7 +60,7 @@ test('plan: restart-only keys are reported and kept as they are; the rest still 
   b.ssh.sshBin = '/x/ssh'
   b.ssh.scpBin = '/x/scp'
   b.keepDays = a.keepDays + 1
-  const p = planReload(a, b, true)
+  const p = planReload(a, b, ON)
   assert.deepEqual(p.restartNeeded.sort(), ['boat.hostId', 'boat.maxBoxes', 'boat.packing', 'boatBin', 'ssh.scpBin', 'ssh.sshBin'])
   for (const k of ['boatBin'] as const) assert.equal(p.use[k], a[k])
   assert.deepEqual([p.use.boat.hostId, p.use.boat.packing, p.use.boat.maxBoxes, p.use.ssh.sshBin, p.use.ssh.scpBin], [a.boat.hostId, a.boat.packing, 12, a.ssh.sshBin, a.ssh.scpBin])
@@ -64,29 +70,76 @@ test('plan: restart-only keys are reported and kept as they are; the rest still 
   off.boat.maxBoxes = 0
   const on = base()
   on.boat.maxBoxes = 4
-  assert.deepEqual(planReload(off, on, false).restartNeeded, ['boat.maxBoxes'])
+  assert.deepEqual(planReload(off, on, OFF).restartNeeded, ['boat.maxBoxes'])
   // between two values above 0: applies
   const more = structuredClone(a)
   more.boat.maxBoxes = 16
-  assert.deepEqual(planReload(a, more, true), { use: more, changes: ['boat.maxBoxes 12 → 16'], restartNeeded: [] })
+  assert.deepEqual(planReload(a, more, ON), { use: more, changes: ['boat.maxBoxes 12 → 16'], restartNeeded: [] })
 })
 
-test('plan: the Boat side did not start: every ssh change needs a restart (#72); other keys apply', () => {
+test('plan: Boat off (#72): ssh changes apply; Boat-only keys apply with no effect; shared keys apply', () => {
   const a = base()
-  const b = base()
+  a.boat.enabled = false
+  const b = structuredClone(a)
   b.ssh.mode = 'on'
   b.ssh.hosts = [{ name: 'h1', host: 'h1', cpus: 8, memGb: 14 }]
   b.ssh.minFreeGb = 3
   b.budgetFactor = 0.6
-  const p = planReload(a, b, false)
-  assert.deepEqual(p.restartNeeded.sort(), ['ssh.hosts', 'ssh.minFreeGb', 'ssh.mode'])
-  assert.deepEqual(p.use.ssh, a.ssh)
-  assert.deepEqual(p.changes, [`budgetFactor ${a.budgetFactor} → 0.6`])
-  // with the Boat side: the hosts change
-  const q = planReload(a, b, true)
-  assert.deepEqual(q.restartNeeded, [])
-  assert.ok(q.changes.includes('ssh host h1 added (h1, 8 CPUs, 14 GB, 1 slot(s))'), q.changes.join('\n'))
-  assert.ok(q.changes.includes('ssh.mode off → on'))
+  b.boat.idleStopMin = 20
+  b.boat.sizes = ['small']
+  b.boat.silentSec = 900
+  const p = planReload(a, b, OFF)
+  assert.deepEqual(p.restartNeeded, [])
+  assert.deepEqual(p.use, b, 'every key in the config in use')
+  assert.deepEqual(p.changes.sort(), [
+    `boat.idleStopMin ${a.boat.idleStopMin} → 20 (no effect: Boat is off)`,
+    `boat.silentSec ${a.boat.silentSec} → 900`,
+    `boat.sizes ${JSON.stringify(a.boat.sizes)} → ["small"] (no effect: Boat is off)`,
+    `budgetFactor ${a.budgetFactor} → 0.6`,
+    'ssh host h1 added (h1, 8 CPUs, 14 GB, 1 slot(s))',
+    `ssh.minFreeGb ${a.ssh.minFreeGb} → 3`,
+    'ssh.mode off → on',
+  ].sort())
+  // with Boat on: the same keys, no note
+  const q = planReload(base(), { ...structuredClone(b), boat: { ...b.boat, enabled: 'auto' } }, ON)
+  assert.ok(q.changes.includes(`boat.idleStopMin ${a.boat.idleStopMin} → 20`), q.changes.join('\n'))
+  // Boat off since the start (no CLI, auto): a Boat-only change waits for a restart, and says so
+  const m = planReload(base(), { ...base(), boat: { ...base().boat, owners: ['me'] } }, MISSING)
+  assert.deepEqual(m.restartNeeded, ['boat (off since the start: no boat CLI on the PATH (boatBin: boat))'])
+  assert.deepEqual(m.changes, [`boat.owners ${JSON.stringify(a.boat.owners)} → ["me"] (no effect: Boat is off)`])
+  // a shared key only: nothing waits
+  assert.deepEqual(planReload(base(), { ...base(), boat: { ...base().boat, silentSec: 900 } }, MISSING).restartNeeded, [])
+})
+
+test('plan: Boat on or off is restart-only: boat.enabled (any change), maxBoxes 0 or more; both kept as in use', () => {
+  const on = base()
+  for (const [next, keys] of [
+    [{ enabled: false }, ['boat.enabled']],
+    [{ enabled: true }, ['boat.enabled']],
+    [{ maxBoxes: 0 }, ['boat.maxBoxes']],
+    [{ enabled: false, maxBoxes: 0 }, ['boat.enabled', 'boat.maxBoxes']],
+  ] as const) {
+    const n = base()
+    Object.assign(n.boat, next)
+    const p = planReload(on, n, ON)
+    assert.deepEqual(p.restartNeeded.sort(), [...keys], JSON.stringify(next))
+    assert.deepEqual([p.use.boat.enabled, p.use.boat.maxBoxes], [on.boat.enabled, on.boat.maxBoxes])
+    assert.deepEqual(p.changes, [])
+  }
+  // off → on
+  const off = base()
+  off.boat.enabled = false
+  off.boat.maxBoxes = 0
+  const n = base()
+  n.boat.enabled = true
+  n.boat.maxBoxes = 4
+  const p = planReload(off, n, OFF)
+  assert.deepEqual(p.restartNeeded.sort(), ['boat.enabled', 'boat.maxBoxes'])
+  assert.deepEqual([p.use.boat.enabled, p.use.boat.maxBoxes], [false, 0])
+  // off stays off (enabled false): maxBoxes 0 → 4 applies, with no effect
+  const o2 = structuredClone(off)
+  o2.boat.maxBoxes = 4
+  assert.deepEqual(planReload(off, o2, OFF), { use: o2, changes: ['boat.maxBoxes 0 → 4 (no effect: Boat is off)'], restartNeeded: [] })
 })
 
 test('plan: ssh host lines: added, removed, host or user changed, other fields; mode off removes every host', () => {
@@ -95,7 +148,7 @@ test('plan: ssh host lines: added, removed, host or user changed, other fields; 
   a.ssh.hosts = [{ name: 'h1', host: 'h1', cpus: 8, memGb: 14 }, { name: 'h2', host: 'h2', cpus: 8, memGb: 14 }, { name: 'h3', host: 'h3', cpus: 8, memGb: 14 }]
   const b = structuredClone(a)
   b.ssh.hosts = [{ name: 'h1', host: 'h1', user: 'tb', cpus: 8, memGb: 14 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 14, slots: 2 }, { name: 'h4', host: 'h4', cpus: 2, memGb: 3 }]
-  assert.deepEqual(planReload(a, b, true).changes, [
+  assert.deepEqual(planReload(a, b, ON).changes, [
     'ssh host h1: h1 → tb@h1 (the new host takes shards once the old one is free)',
     'ssh host h2: cpus 8 → 4',
     'ssh host h2: slots unset → 2',
@@ -104,7 +157,7 @@ test('plan: ssh host lines: added, removed, host or user changed, other fields; 
   ])
   const off = structuredClone(a)
   off.ssh.mode = 'off'
-  assert.deepEqual(planReload(a, off, true).changes, ['ssh.mode on → off', ...['h1', 'h2', 'h3'].map((h) => `ssh host ${h} removed (it goes once no shard of ours is on it)`)])
+  assert.deepEqual(planReload(a, off, ON).changes, ['ssh.mode on → off', ...['h1', 'h2', 'h3'].map((h) => `ssh host ${h} removed (it goes once no shard of ours is on it)`)])
 })
 
 // ---- the broker
@@ -205,7 +258,7 @@ exit 0
 
 type Shard = { name: string; units?: number; args: string[] }
 
-async function setup(o: { hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'; cfg?: (c: MachineConfig) => void } = {}) {
+async function setup(o: { hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'; cfg?: (c: MachineConfig) => void; boatOff?: boolean } = {}) {
   const root = tmp('tb-reload-')
   const { work } = makeOrigin(join(root, 'origins'), 'me/app')
   mkdirSync(join(work, '.test-broker'))
@@ -226,7 +279,13 @@ async function setup(o: { hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'
   const boat = new FakeBoat()
   boat.envs['tbx-h1-shared'] = { version: 1, injects: [] }
   const logs: string[] = []
-  const runs = new BoatRuns({ cfg: mc, stateDir: join(root, 'state'), boat, log: (m) => logs.push(m), isPrivate: async () => true })
+  // Boat off (#72): a Boat that fails any call, and a repo gate that fails the test
+  const fail = failBoat()
+  const gateCalls: string[] = []
+  const runs = new BoatRuns({
+    cfg: mc, stateDir: join(root, 'state'), boat: o.boatOff ? fail.boat : boat, log: (m) => logs.push(m),
+    isPrivate: async (r) => (o.boatOff && gateCalls.push(r), true), ...(o.boatOff ? { boatOff: 'boat.enabled is false' } : {}),
+  })
   const b = new Broker({ cfg: mc, stateDir: join(root, 'state'), log: () => {}, boat: runs })
   await runs.startSsh()
   /** start a run; `done` resolves at its end */
@@ -259,7 +318,7 @@ async function setup(o: { hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'
   }
   const shown = (box: string) => runs.boxesView().boxes.find((x) => x.name === box)?.view.shown
   const killAlls = (host: string) => ssh.calls().filter((c) => c[0] === 'ssh' && c.includes(host) && c.at(-1)!.includes('cib/[0-9]*')).length
-  return { root, ssh, boat, runs, broker: b, logs, start, hold, release, reloadWith, shown, killAlls, mc }
+  return { root, ssh, boat, runs, broker: b, logs, start, hold, release, reloadWith, shown, killAlls, mc, fail, gateCalls }
 }
 
 test('the swap waits for the reservation queue, then the broker, the Boat side, the pool and the ssh hosts change together', async () => {
@@ -352,6 +411,38 @@ test('ssh host added: a row (idle) and a connection; cleaned before its first sh
   assert.match((await b.done).out, /on=h2/)
   t.release('h1', 'x')
   await a.done
+})
+
+test('Boat off (#72): no provider at the start; a reload adds a host (live, no restart) and a run uses it; Boat-only keys apply with no effect; Boat on is restart-only; no Boat call, no gate call', async () => {
+  const t = await setup({ boatOff: true, mode: 'off', cfg: (c) => (c.boat.enabled = false) })
+  assert.equal(t.runs.hasProviders(), false)
+  const cfg = parseRepoConfig({ boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', units: 1, args: ['ok'] }] } } } }, t.root)
+  assert.deepEqual(await t.runs.tryRun({ repo: 'me/app', cfg, suite: cfg.suites.all, args: [], owner: 'c1' }), { why: 'Boat is not set up on this machine' })
+  // ssh on with a host, and a Boat-only key: both in one reload
+  let r = await t.reloadWith((c) => {
+    c.ssh.mode = 'on'
+    c.boat.idleStopMin = 33
+  })
+  assert.deepEqual(r.restartNeeded, [])
+  assert.deepEqual(r.changes.sort(), ['boat.idleStopMin 15 → 33 (no effect: Boat is off)', 'ssh host h1 added (h1, 4 CPUs, 8 GB, 1 slot(s))', 'ssh.mode off → on'])
+  assert.equal(t.runs.hasProviders(), true)
+  assert.equal(t.broker.cfg.boat.idleStopMin, 33, 'kept in the config in use')
+  // the new host's slots are cleaned before its first shard
+  await t.runs.idle()
+  const run = await t.start()
+  const d = await run.done
+  assert.equal(d.code, 0, d.out + d.receipt)
+  assert.match(d.out, /on=h1/)
+  // Boat on by a reload: restart-only, the config in use keeps it off
+  r = await t.reloadWith((c) => (c.boat.enabled = true))
+  assert.deepEqual([r.restartNeeded, r.changes], [['boat.enabled'], []])
+  assert.equal(t.broker.cfg.boat.enabled, false)
+  // a host's cpus: applies
+  r = await t.reloadWith((c) => (c.ssh.hosts[0].cpus = 2))
+  assert.deepEqual([r.restartNeeded, r.changes], [[], ['ssh host h1: cpus 4 → 2']])
+  await t.runs.stop()
+  await t.runs.idle()
+  assert.deepEqual([t.fail.calls, t.gateCalls], [[], []])
 })
 
 test('ssh host removed with a shard running and a claim waiting: no new shard, the claim gives up at once, the old connection serves the shard; then it goes', async () => {

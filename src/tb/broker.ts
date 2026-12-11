@@ -19,7 +19,8 @@ export type AskReq = { root: string; suite: string; flags: AskFlags; pid: number
 export type BoxView = { nproc: number; load1: number; leasedCpus: number; freeCpus: number; memAvailGb: number }
 
 export type Answer =
-  | { decision: 'boat'; boat: { run: string; shards: number; follow: string }; box: BoxView }
+  /** boatOff: only from a server with Boat off (#72): the run is on its ssh hosts */
+  | { decision: 'boat'; boat: { run: string; shards: number; follow: string; boatOff?: true }; box: BoxView }
   /** runId: the run's runs.db row (none when nothing was recorded) */
   | { decision: 'local'; local: { lease: string; cpus: number; locks: string[]; runId?: string }; box: BoxView; boatWhy?: string; peek?: PeekInfo }
   | { decision: 'busy'; busy: { reasons: BusyReason[]; retryAfterSec: number; boatWhy?: string; noFallback?: true }; box: BoxView; peek?: PeekInfo }
@@ -41,6 +42,8 @@ export interface BoatSide {
   peek?(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }): Promise<BoatPeek | { why: string }>
   /** an agent's hint for the warm pool: tests are likely soon in `root` (or `gone`: the worktree is gone) */
   hint?(o: { root: string; repo?: string; cfg?: RepoConfig; ttlMs?: number; gone?: boolean }): void
+  /** Boat is on (#72); absent: on (older test doubles). Off: the budget check (Boat's plan data) does not steer */
+  readonly boatOn?: boolean
 }
 
 export type BrokerDeps = {
@@ -114,6 +117,10 @@ export class Broker {
   setBoat(b: BoatSide | null) {
     this.d.boat = b
   }
+  /** a remote side with Boat off (#72): no side at all is not this */
+  private boatOff(): boolean {
+    return this.d.boat?.boatOn === false
+  }
 
   get cfg(): MachineConfig {
     return this.config
@@ -162,6 +169,8 @@ export class Broker {
   private async askInner(req: AskReq, owner: string, dryRun: boolean): Promise<Answer> {
     // the config once, at the start: a reload during the ask does not change it half way
     const mc = this.cfg
+    // Boat off (#72): the budget check reads Boat's data only (plan snapshots, Boat box hours): it does not steer
+    const steer = this.boatOff() ? { ...mc.steer, checks: { ...mc.steer.checks, budget: 'off' as const } } : mc.steer
     let repo: string
     let cfg: RepoConfig
     try {
@@ -183,7 +192,7 @@ export class Broker {
     if (this.d.usage && mc.steer.mode !== 'off') {
       try {
         const head = (await gitInfo(req.root)).head
-        verdict = await judge(this.d.usage, mc.steer, { repo, root: req.root, suite, shape, argsKey: ak, head, now: this.d.now(), confirm: req.flags.confirm ?? null }, tree)
+        verdict = await judge(this.d.usage, steer, { repo, root: req.root, suite, shape, argsKey: ak, head, now: this.d.now(), confirm: req.flags.confirm ?? null }, tree)
       } catch (e) {
         this.d.log(`steer: ${(e as Error).message}`)
       }
@@ -210,7 +219,7 @@ export class Broker {
       let heavy = suite.heavy ?? verdict?.heavy ?? null
       if (heavy == null && this.d.usage) {
         try {
-          heavy = heavyClass(this.d.usage, mc.steer, { repo, suite, shape }).heavy
+          heavy = heavyClass(this.d.usage, steer, { repo, suite, shape }).heavy
         } catch (e) {
           this.d.log(`steer: ${(e as Error).message}`)
         }
@@ -247,7 +256,7 @@ export class Broker {
             const v = verdict
             this.record(() => this.d.usage!.setSteer(t.run, v.heavy, strip(v)))
           }
-          return { decision: 'boat', boat: { run: t.run, shards: t.shards, follow: `test-broker logs ${t.run} -f` }, box: this.boxView(undefined, mc) }
+          return { decision: 'boat', boat: { run: t.run, shards: t.shards, follow: `test-broker logs ${t.run} -f`, ...(this.boatOff() ? { boatOff: true as const } : {}) }, box: this.boxView(undefined, mc) }
         }
         boatWhy = t.why
       } catch (e) {

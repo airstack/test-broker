@@ -61,9 +61,9 @@ Core (`src/core/`):
 
 | file | does |
 |---|---|
-| `boat.ts` | the `Boat` interface and the Boat CLI wrapper (`CliBoat`) |
+| `boat.ts` | the `Boat` interface and the Boat CLI wrapper (`CliBoat`); `offBoat(why)`: a Boat that rejects every call with `BoatOffError` (Boat off, #72) |
 | `frames.ts` | turns `boat exec` JSON frames back into output and an exit code |
-| `boatpool.ts` | a broker's own Boat pool: `setState`, `place`, budget, reconcile, idle stop, quarantine, `resetBox`; reads `PoolCfg`; hooks `fixed` (not Boat's boxes) and `keep` (never deleted) |
+| `boatpool.ts` | a broker's own Boat pool: `setState`, `place`, budget, reconcile, idle stop, quarantine, `resetBox`; reads `PoolCfg`; hooks `fixed` (not Boat's boxes), `keep` (never deleted) and `hidden` (rows the pool neither lists nor touches: the Boat rows while Boat is off, #72) |
 | `boxes-db.ts` | the boxes table: `BoxTable` (on any open SQLite file), `BoxesDb` (a file with just that table), `BoxStore` |
 | `clikit.ts` | the CLI kit: a command table, the pre-scan for the command path, standard parsing (`util.parseArgs`, our own checks, "Did you mean"), raw commands, grouped help for 100 columns, color per stream, `--json` errors |
 | `completion.ts` | shell completion scripts (bash, zsh, fish) made from a kit command table: commands, flags, an arg's `choices`, and an arg's `complete` kind listed at completion time by `<app> __complete <kind>` |
@@ -83,7 +83,7 @@ test-broker (`src/tb/`):
 | `cmd/run.ts` | the Run tests group: `run` (ask, then run here, follow the remote run, or exit 75; signals; the result file `test-broker-result/1`, one outcome per exit path), `ask`, `hint` |
 | `cmd/runs.ts` | the Runs group: `status` (text and `--json`), `logs`, `cancel`, `usage` |
 | `cmd/box.ts` | the Boxes group: `box list`, `box show`, `box pause`, `box resume`, `box reset <box>` (`--drain`: the `resetDrain` op) / `--all`, `box probe`, `box add ssh` and `box remove` (the machine config changed through `cmd/setup.ts`), and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
-| `cmd/setup.ts` | the Setup group: `config path`, `config show`, `config check`, `doctor` (its checks: `boatSide` from the server's `hello` or the `boat` CLI, #72; `sshHostCheck` through `SshHost`). The safe write of the machine config (`readConfigFile`, `writeConfigFile`: the symlink's target, a backup with the newest 5 kept, a temp file and a rename, nothing written when it changed meanwhile) and `applyConfigChange` (parse, `--dry-run`, write, reload when the server reads that file) |
+| `cmd/setup.ts` | the Setup group: `config path`, `config show`, `config check`, `doctor` (its checks: `remoteSide` from the server's `hello`, or the config and the `boat` CLI, then `boatChecks`, #72; `sshHostCheck` through `SshHost`). The safe write of the machine config (`readConfigFile`, `writeConfigFile`: the symlink's target, a backup with the newest 5 kept, a temp file and a rename, nothing written when it changed meanwhile) and `applyConfigChange` (parse, `--dry-run`, write, reload when the server reads that file) |
 | `cmd/server.ts` | the Server group: `server run` (imports `main.ts` only then), `start`/`stop`/`restart` (`systemctl --user`, the no-unit and no-bus answers, `--yes`), `status` (the `hello` op), `reload`, `logs` (the file) |
 | `cmd/install.ts` | `server install` / `server uninstall` (the user units from `scripts/*.service`, the same text as `install.sh`; `installRoot`: the `current` link of a release) and doctor's `serviceCheck` |
 | `cmd/complete.ts` | `completion <shell>` and the hidden `__complete <kind>`, kind `box` or `suite` (box names only from a server that answers within 0.5 s) |
@@ -95,16 +95,17 @@ test-broker (`src/tb/`):
 | `reload.ts` | `server reload` and SIGHUP: `planReload` (the change lines, the restart-only keys kept) and the swap inside the Boat side's queue |
 | `broker.ts` | answers asks, keeps the leases, hands Boat runs to the Boat side |
 | `admit.ts` | the local half of an ask: locks, then load |
-| `boat-side.ts` | the Boat half: reserve boxes, run shards, the queue, faults and re-runs |
+| `boat-side.ts` | the remote side (Boat and the ssh hosts; PR 4 renames it `remote-side.ts`): reserve boxes, run shards, the queue, faults and re-runs. It starts in every case; Boat is a switch inside it (`boatOff`), fixed for the life of the process, and each Boat-only path checks it first (#72) |
 | `repo-config.ts` | `.test-broker.json` |
-| `machine-config.ts` | `~/.config/test-broker/config.json` over defaults; state and socket paths |
+| `machine-config.ts` | `~/.config/test-broker/config.json` over defaults (`boat.enabled`: `"auto"`, true or false); state and socket paths |
+| `providers.ts` | the remote providers as the server reports them (`BoatState`, `RemoteProviders`, `boatSetting`, `boatFail`, #72): types and pure helpers only, so the client imports it with no server code |
 | `runs-db.ts` | `runs.db`: every run, box state changes, `boat limits` snapshots, probes |
 | `usage.ts` | the `usage` report |
 | `steer.ts` | steering heavy runs (sameTree, sameCode, perWorktree (log only), budget) |
 | `eta.ts` | how long a shard takes (the queue's waits, the start cost) |
 | `warm.ts` | the warm pool's target |
 | `boxspeed.ts`, `probe.ts` | box speed scores, idle-box probes, box flags (drains, pauses, `scoreFrom`) |
-| `ssh-hosts.ts` | ssh hosts (#42): their rows in the pool (`ssh-<name>`, never started, stopped or deleted), their room, trial picks, the Boat interface that sends `ssh:` ids over ssh, and a reload's hosts (`reconfigure`: added, removing, replaced once free) |
+| `ssh-hosts.ts` | ssh hosts (#42): their rows in the pool (`ssh-<name>`, never started, stopped or deleted), their room, trial picks, the Boat interface that sends `ssh:` ids over ssh (with Boat off its inner Boat is `offBoat`, #72), and a reload's hosts (`reconfigure`: added, removing, replaced once free) |
 | `outage.ts` | the Boat outage pause |
 | `housekeep.ts` | the state dir's disk use (compress, delete, seeds) |
 | `logsum.ts` | a shard's output in short |
@@ -182,6 +183,10 @@ synchronous step inside `BoatRuns`' `serial()` queue (`exclusive()`), so no plac
 
 A new component that keeps config: give it one field, set it in `BoatRuns.reconfigure` (or `reload()`), and add a
 test in `test/tb/reload.test.ts`. A key that cannot change while the server runs goes in `RESTART_KEYS` there.
+
+Boat on or off (`boat.enabled`, `boat.maxBoxes` 0 or more) is restart-only: the Boat object, its sign-in watch and
+the timers are set at the start and never swapped under a live pool (#72; turning Boat on by reload is #85). With Boat
+off, the Boat-only `boat.*` keys are kept in the config in use with no effect until a start with Boat on.
 
 ## Adding a test-broker command
 
@@ -415,6 +420,9 @@ not reusable.
 - `test/fake-ssh.ts`: real bash `ssh` and `scp` scripts. Each host is a directory used as HOME. A `<host>.down` file
   makes it unreachable (exit 255). Every call's argv is logged, so tests can assert no token is in argv. Both
   brokers' ssh tests use it (`test/ci/ssh.test.ts`, `test/tb/ssh.test.ts`).
+- `test/fail-boat.ts` (#72): `failBoat()`, a `Boat` that fails the test on any call (reads of `plan`, `then` and
+  symbols return undefined), and `writeFailBoatBin(dir)` / `writeFailGhBin(dir)`, `boat` and `gh` scripts that log
+  their argv and exit 1, for a server process's `PATH`. Tests of Boat off use them to prove no Boat or `gh` call.
 - `test/fake-gh.ts`: an in-process `gh` behind the daemon's injected runner: statuses, `repo view`, `workflow run`,
   `run list/view/download/cancel`.
 - `test/fake-github-api.ts`: the trust layer's `gh api -i`, built from the answers recorded from the real API in

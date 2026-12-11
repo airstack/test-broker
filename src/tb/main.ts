@@ -31,24 +31,25 @@ export async function runServer(o: { hangupStops?: boolean } = {}): Promise<void
     serverLog(`usage off: ${(e as Error).message}`)
   }
   const broker = new Broker({ cfg, stateDir: dir, log: serverLog, usage })
-  const boat = await startBoat(cfg, dir, serverLog, usage)
-  broker.setBoat(boat?.side ?? null)
+  // the remote side always starts, also with Boat off (#72): Boat off (by the config, or no CLI), the ssh hosts
+  // still place shards; with neither, it answers as no Boat side did (Runs.hasProviders)
+  const remote = await startBoat(cfg, dir, serverLog, usage)
+  broker.setBoat(remote.side)
   const sock = socketPath()
   const configPath = join(configDir(), 'config.json')
-  const doReload = (via?: string) => reload({ broker, boat: boat?.boatRuns ?? null, load: loadMachineConfig, log: serverLog, ...(via ? { via } : {}) })
+  const doReload = (via?: string) => reload({ broker, boat: remote.boatRuns, load: loadMachineConfig, log: serverLog, ...(via ? { via } : {}) })
   const ctl: ServerCtl = {
     hello: () => {
-      const c = broker.cfg
-      const sshListed = c.ssh.mode !== 'off' && c.ssh.hosts.length > 0
+      const p = remote.providers()
       return {
-        socket: sock, configPath, stateDir: dir, boat: boat ? 'on' : 'off',
-        // the ssh hosts run inside the Boat side (#72): listed with the Boat side off, they wait for it
-        ssh: boat ? (boat.boatRuns.ssh.on ? 'on' : 'off') : sshListed ? 'needs-boat' : 'off',
+        socket: sock, configPath, stateDir: dir, boat: p.boat.on ? 'on' : 'off', ssh: p.ssh.on ? 'on' : 'off',
+        // #72 (spec 2026-12-remote-providers §2.6): why Boat is off, the setting, the cause, Boat boxes that may still be up
+        boatWhy: p.boat.why, boatSetting: p.boat.setting, boatCause: p.boat.cause, boatKeptRows: p.boat.keptRows, sshHosts: p.ssh.hosts,
       }
     },
     reload: () => doReload(),
   }
-  const server = new BrokerServer(broker, boat?.runs ?? null, serverLog, ctl)
+  const server = new BrokerServer(broker, remote.runs, serverLog, ctl)
   await server.listen(sock)
   // runs left open by the last daemon (a restart cut them): closed, so steering does not count them. Only once
   // the socket is ours: a second daemon started by mistake exits at listen() before it touches the live daemon's runs
@@ -60,10 +61,12 @@ export async function runServer(o: { hangupStops?: boolean } = {}): Promise<void
       serverLog(`usage: closing open runs: ${(e as Error).message}`)
     }
   // the ssh hosts only now: a second daemon started by mistake exits at listen() before it touches them (#42)
-  boat?.afterListen()
+  remote.afterListen()
+  const p = remote.providers()
+  if (p.boat.keptRows) serverLog(`boat off: ${p.boat.keptRows} Boat box(es) may still be up (they were up when Boat turned off): they run until their ttl; boat stop them, or start once with Boat on`)
   const stop = async (sig: string) => {
     serverLog(`${sig}: stopping`)
-    await boat?.stop()
+    await remote.stop()
     await server.close()
     process.exit(0)
   }
@@ -78,7 +81,7 @@ export async function runServer(o: { hangupStops?: boolean } = {}): Promise<void
   })
   // the "listening" line last: a caller that waits for it (a test, a script) may signal at once, so every handler is in
   // place before it is said
-  serverLog(`test-brokerd listening on ${sock} (budget ${cfg.budgetFactor} × nproc; boat ${boat ? 'on' : 'off'}${hangupStops ? '; in a terminal: SIGHUP stops it, test-broker server reload reloads' : ''})`)
+  serverLog(`test-brokerd listening on ${sock} (budget ${cfg.budgetFactor} × nproc; boat ${p.boat.on ? 'on' : `off (${p.boat.why})`}, ssh ${p.ssh.on ? 'on' : 'off'} (${p.ssh.hosts} host(s))${hangupStops ? '; in a terminal: SIGHUP stops it, test-broker server reload reloads' : ''})`)
 }
 
 /** this file is the program (bin/test-brokerd runs it), not a module `server run` imports */

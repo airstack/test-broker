@@ -12,6 +12,8 @@ import { join } from 'node:path'
 import { tmp } from '../harness.ts'
 import { tailLines } from '../../src/tb/cmd/server.ts'
 import { versionMatch } from '../../src/tb/version.ts'
+import { writeFailBoatBin, writeFailGhBin } from '../fail-boat.ts'
+import { makeFakeSsh } from '../fake-ssh.ts'
 
 const REPO = join(import.meta.dirname, '..', '..')
 const BIN = join(REPO, 'bin', 'test-broker')
@@ -56,18 +58,28 @@ function stderrUntil(p: ChildProcess, re: RegExp): Promise<string> {
   })
 }
 
-test('server run: the server in the foreground; status, reload (a change, a restart-only ssh change, a bad config), SIGHUP, logs, SIGTERM', async () => {
-  // Boat off (maxBoxes 0), an ssh host listed: the hosts need the Boat side (#72)
-  const m = machine({ budgetFactor: 0.5, boat: { maxBoxes: 0 }, ssh: { mode: 'on', hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }] } })
-  const p = spawn(BIN, ['server', 'run'], { env: { ...process.env, NO_COLOR: '1', ...m.env }, stdio: ['ignore', 'pipe', 'pipe'] })
+test('server run: the server in the foreground; status, reload (a change, ssh hosts live with Boat off, a restart-only key, a bad config), SIGHUP, logs, SIGTERM', async () => {
+  // Boat off by the config, an ssh host (a fake one) listed: the hosts run with Boat off (#72). A boat and a gh that
+  // record any call, first on the PATH
+  const root = tmp('tb-srv-bins-')
+  const boatBin = writeFailBoatBin(join(root, 'bin'))
+  writeFailGhBin(join(root, 'bin'))
+  const ssh = makeFakeSsh(join(root, 'ssh'))
+  const h1 = { name: 'h1', host: 'h1', cpus: 4, memGb: 8 }
+  const cfgOf = (budgetFactor: number, hosts: object[], boat: object = { enabled: false }) => ({ budgetFactor, boatBin, boat, ssh: { mode: 'on', minFreeGb: 0, sshBin: ssh.ssh, scpBin: ssh.scp, hosts } })
+  const m = machine(cfgOf(0.5, [h1]))
+  const p = spawn(BIN, ['server', 'run'], { env: { ...process.env, NO_COLOR: '1', ...m.env, PATH: `${join(root, 'bin')}:${process.env.PATH}` }, stdio: ['ignore', 'pipe', 'pipe'] })
   try {
-    await stderrUntil(p, /test-brokerd listening on .*s\.sock/)
+    const up = await stderrUntil(p, /test-brokerd listening on .*s\.sock.*\n/)
+    assert.match(up, /listening on .*s\.sock \(budget 0\.5 × nproc; boat off \(boat\.enabled is false\), ssh on \(1 host\(s\)\)\)/)
     // status
     let r = await cli(['server', 'status', '--json'], m.env)
     assert.equal(r.code, 0, r.err)
     const s = JSON.parse(r.out)
     assert.equal(s.pid, p.pid, 'the server runs in the CLI\'s own process')
-    assert.deepEqual([s.socket, s.configPath, s.stateDir, s.boat, s.ssh], [m.env.TEST_BROKER_SOCKET, m.cfgFile, m.env.TEST_BROKER_STATE, 'off', 'needs-boat'])
+    assert.deepEqual([s.socket, s.configPath, s.stateDir, s.boat, s.ssh], [m.env.TEST_BROKER_SOCKET, m.cfgFile, m.env.TEST_BROKER_STATE, 'off', 'on'])
+    // the hello fields of #72
+    assert.deepEqual([s.boatWhy, s.boatSetting, s.boatCause, s.boatKeptRows, s.sshHosts], ['boat.enabled is false', 'off', 'config', 0, 1])
     assert.deepEqual([s.leases, s.runs], [0, 0])
     // a checkout has no SERVER_TREE: null, and the versions compare as they are (both unknown here: the same)
     assert.deepEqual([s.serverTree, s.versionMatch], [null, 'same'])
@@ -75,17 +87,26 @@ test('server run: the server in the foreground; status, reload (a change, a rest
     assert.equal(r.code, 0, r.err)
     assert.match(r.out, /^server: test-brokerd \S+, up \d+s, pid \d+/)
     assert.match(r.out, new RegExp(`socket: ${m.env.TEST_BROKER_SOCKET}`))
-    assert.match(r.out, /ssh hosts: listed, but off: they need the Boat side in this release \(#72\)/)
+    assert.match(r.out, /boat: off \(boat\.enabled is false\); ssh hosts: on \(1\)/)
     assert.match(r.out, /leases here: none/)
-    // a reload: budgetFactor applies; any ssh change needs a restart (no Boat side)
-    writeFileSync(m.cfgFile, JSON.stringify({ budgetFactor: 0.25, boat: { maxBoxes: 0 }, ssh: { mode: 'on', hosts: [{ name: 'h2', host: 'h2', cpus: 4, memGb: 8 }] } }))
+    // status: the side answers (boat), providers at the top level
+    r = await cli(['status', '--json'], m.env)
+    assert.equal(r.code, 0, r.err)
+    const st = JSON.parse(r.out)
+    assert.deepEqual(st.providers, { boat: { on: false, setting: 'off', why: 'boat.enabled is false', cause: 'config', keptRows: 0 }, ssh: { on: true, mode: 'on', hosts: 1 } })
+    assert.deepEqual(st.boat.ssh, { mode: 'on', hosts: ['h1'] })
+    // a reload: budgetFactor applies, and the ssh hosts change live with Boat off (#72)
+    const h2 = { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }
+    writeFileSync(m.cfgFile, JSON.stringify(cfgOf(0.25, [h2])))
     r = await cli(['server', 'reload', '--json'], m.env)
     assert.equal(r.code, 0, r.err)
-    assert.deepEqual(JSON.parse(r.out), { ok: true, changes: ['budgetFactor 0.5 → 0.25'], restartNeeded: ['ssh.hosts'], errors: [] })
+    assert.deepEqual(JSON.parse(r.out), { ok: true, changes: ['budgetFactor 0.5 → 0.25', 'ssh host h2 added (h2, 4 CPUs, 8 GB, 1 slot(s))', 'ssh host h1 removed (it goes once no shard of ours is on it)'], restartNeeded: [], errors: [] })
+    // Boat on by a reload: restart-only
+    writeFileSync(m.cfgFile, JSON.stringify(cfgOf(0.25, [h2], { enabled: 'auto' })))
     r = await cli(['server', 'reload'], m.env)
     assert.equal(r.code, 0)
     assert.equal(r.out, 'reloaded: no changes\n')
-    assert.match(r.err, /warning: restart needed for: ssh\.hosts/)
+    assert.match(r.err, /warning: restart needed for: boat\.enabled/)
     // a bad config: nothing changes, exit 1
     writeFileSync(m.cfgFile, '{ not json')
     r = await cli(['server', 'reload'], m.env)
@@ -96,7 +117,7 @@ test('server run: the server in the foreground; status, reload (a change, a rest
     assert.equal(r.code, 1)
     assert.equal(JSON.parse(r.out).ok, false)
     // SIGHUP: the same as a reload, logged
-    writeFileSync(m.cfgFile, JSON.stringify({ budgetFactor: 0.75, boat: { maxBoxes: 0 }, ssh: { mode: 'on', hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }] } }))
+    writeFileSync(m.cfgFile, JSON.stringify(cfgOf(0.75, [h2])))
     const hup = stderrUntil(p, /reload \(SIGHUP\): done \(1 change\(s\)\)/)
     p.kill('SIGHUP')
     const said = await hup
@@ -121,6 +142,10 @@ test('server run: the server in the foreground; status, reload (a change, a rest
     r = await cli(['server', 'logs', '--lines', '1'], m.env)
     assert.equal(r.code, 0)
     assert.match(r.out, /SIGTERM: stopping/)
+    // with Boat off: no boat call and no gh call at all; the ssh hosts were used (their slots cleaned)
+    assert.equal(existsSync(join(root, 'bin', 'boat-calls.log')), false)
+    assert.equal(existsSync(join(root, 'bin', 'gh-calls.log')), false)
+    assert.ok(ssh.calls().some((c) => c[0] === 'ssh' && c.includes('h1')), 'h1 was cleaned at the start')
   } finally {
     p.kill('SIGKILL')
   }

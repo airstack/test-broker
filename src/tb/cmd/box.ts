@@ -6,7 +6,7 @@ import { boxView, type BoxView } from '../boxstate.ts'
 import { ago, CliError, Conn, oldNotRunning, request, UsageError, warn, within } from './common.ts'
 import { parseMachineConfig, type MachineConfig, type SshHostConfig } from '../machine-config.ts'
 import { login } from '../ssh-hosts.ts'
-import { applyConfigChange, boatSide, machineConfigPath, readConfigFile, serverHello, sshHostCheck, type ConfigFile } from './setup.ts'
+import { applyConfigChange, machineConfigPath, readConfigFile, sshHostCheck, type ConfigFile } from './setup.ts'
 
 /** the one stderr line an old name prints first */
 export function noteText(old: string, now: string, more = ''): string {
@@ -50,6 +50,8 @@ export async function cmdReset(ctx: Ctx): Promise<number> {
 }
 
 export type BoxesView = {
+  /** Boat rows the server does not show while Boat is off (#72); absent from an older server */
+  hiddenBoatRows?: number
   speed: { mode: string; slowAt: number; clearAt: number; retireAfterMin: number; maxRetirePerDay: number; minSamples: number; stealSlowPct?: number }
   retiredToday: number
   boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null; kind?: 'ssh'; host?: string; unitsUsed?: number; units?: number; down?: { min: number; why: string } | null; recheck?: { inMin: number } | { stopped: true } | null }[]
@@ -91,8 +93,8 @@ export async function cmdBoxes(ctx: Ctx): Promise<number> {
   c.close()
   if (m?.t === 'error') warn(m.error)
   if (m?.t !== 'boxes') return 1
-  // the old JSON: without the view a newer server adds to each box
-  const { t: _t, ...v } = m
+  // the old JSON: without the view a newer server adds to each box, and without its hiddenBoatRows (#72)
+  const { t: _t, hiddenBoatRows: _h, ...v } = m
   if (Array.isArray(v.boxes)) v.boxes = v.boxes.map(({ view: _v, ...b }: Record<string, unknown>) => b)
   process.stdout.write(json ? `${JSON.stringify(v)}\n` : boxesText(v as unknown as BoxesView))
   return 0
@@ -167,6 +169,7 @@ export function boxListText(v: BoxesView, now: number, color: boolean): string {
     const st = `${paint(color, stateColor(view.shown), view.shown)}${' '.repeat(Math.max(0, 11 - view.shown.length))}`
     L.push(`${st}  ${b.name.padEnd(w)}  ${b.state.padEnd(11)}  ${(b.score != null ? b.score.toFixed(2) : '-').padStart(5)}  ${String(b.samples).padStart(6)}  ${(p ? p.score.toFixed(2) : '-').padStart(5)}  ${(p ? p.disk.toFixed(2) : '-').padStart(4)}  ${ago.padStart(6)}  ${steal.padStart(5)}  ${note}`.trimEnd())
   }
+  if (v.hiddenBoatRows) L.push(`${v.hiddenBoatRows} Boat box row(s) not shown: Boat is off`)
   return `${L.join('\n')}\n`
 }
 
@@ -380,9 +383,7 @@ export async function cmdBoxAddSsh(ctx: Ctx): Promise<number> {
   if (v.provider !== undefined) entry.provider = v.provider
   const cf = readConfigFile(machineConfigPath())
   const cfg = currentConfig(cf, entry)
-  // 1. the Boat side (#72)
-  const side = await boatSide(cfg, await serverHello(5000))
-  if (!side.on) throw new CliError(`ssh hosts need the Boat side in this release (#72), and Boat is off: ${side.why}. Turn Boat on (boat.maxBoxes above 0, the boat CLI on the PATH and signed in), then test-broker server restart.`)
+  // (step 1, the Boat side check, went with #72: ssh hosts run with Boat off)
   // 2. the values, by the config's own rules (the host alone in a config)
   let host: SshHostConfig
   try {

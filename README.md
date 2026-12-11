@@ -9,7 +9,7 @@ under 2 seconds and never queues. The answer is one of:
 
 - **run it here with N CPUs**: the command runs on this machine with `TEST_BROKER_CPUS=N`;
 - **run it on remote boxes**: the suite's shards run on your own ssh hosts or in [Boat](https://boat.dev) cloud
-  sandboxes (both optional), and the output streams back;
+  sandboxes (both optional, each works without the other), and the output streams back;
 - **busy**: nothing ran (exit 75), and the message says why, so the caller can wait or do other work.
 
 It runs as a small server for your user (`test-brokerd`, a systemd user service). No root is needed.
@@ -23,10 +23,9 @@ not installed by default. See [ci/README.md](ci/README.md).
 - Node.js 24 or later on `PATH` (test-broker uses Node's built-in TypeScript support and `node:sqlite`; there is no
   build step and no npm dependency at run time)
 - git, curl and tar
-- Optional, for remote runs: the [Boat CLI](https://boat.dev) and the GitHub CLI `gh` (both logged in), and your own
-  ssh hosts if you have some. In this release ssh hosts run inside the Boat side of the server, so they need the Boat
-  CLI too ([#72](https://github.com/airstack/test-broker/issues/72)). Remote runs are off until you turn them on (see
-  [Boat](#boat-optional)).
+- Optional, for remote runs: your own ssh hosts, or the [Boat CLI](https://boat.dev) and the GitHub CLI `gh` (both
+  logged in), or both. Each works without the other: ssh hosts need no Boat CLI and no `gh`. No repo runs remotely
+  until you set it up (see [Boat](#boat-optional) and [ssh hosts only](#quick-start-ssh-hosts-only-no-boat)).
 
 ## Install
 
@@ -108,7 +107,9 @@ scripts are only checked for syntax where those shells are installed (please rep
    ```
 4. See what ran: `test-broker status`, and `test-broker usage`.
 
-The [getting-started guide](docs/getting-started.md) goes from here to a first remote run on an ssh host.
+The [getting-started guide](docs/getting-started.md) goes from here to a first remote run on an ssh host. The short
+version with no Boat: [Quick start: ssh hosts only](#quick-start-ssh-hosts-only-no-boat). A machine that uses Boat
+should set `boat.enabled: true` (see [Boat](#boat-optional)).
 
 ## Docs
 
@@ -223,14 +224,21 @@ automatic drain (retire, hang, install).
 Boat runs a suite's shards in cloud sandboxes ("boxes"), so a big suite does not load your machine. test-broker
 keeps a small pool of boxes, reuses them across runs and repos, and stops idle ones.
 
-Boat is off by default. To turn it on:
+By default (`boat.enabled` unset: `"auto"`), Boat is on when the `boat` CLI answers at the server's start, and off
+when there is no `boat` CLI or it fails. Even then no repo goes to Boat until you name its owner in `boat.owners`. To
+use Boat:
 
 1. Install the Boat CLI and log in. Log in to `gh` too: test-broker sends only **private** GitHub repos to Boat, and
    it asks GitHub (with your `gh` login) whether a repo is private.
-2. Name the GitHub owners whose private repos may use Boat, in `~/.config/test-broker/config.json`:
+2. Turn Boat on, and name the GitHub owners whose private repos may use Boat, in
+   `~/.config/test-broker/config.json`:
    ```json
-   { "boat": { "owners": ["your-github-name"], "maxBoxes": 4 } }
+   { "boat": { "enabled": true, "owners": ["your-github-name"], "maxBoxes": 4 } }
    ```
+   **A Boat machine should set `boat.enabled: true`.** Then a `boat` CLI that fails at a server start shows as a
+   FAIL in `status`, `server status`, `doctor` and the web view, not as a quiet switch to Boat off. The default,
+   `"auto"`, stays quiet: Boat is on when the `boat` CLI answers at the start, else off. `false` turns Boat off with
+   no `boat` call at all.
 3. In the repo, add a `remote` block to `.test-broker.json` (at the top level, and in each suite that runs on
    boxes) and a remote script that runs one shard on a box. `boat` is the old name of `remote`; it still works. See
    [examples/.test-broker.json](examples/.test-broker.json) and the remote script contract in
@@ -241,21 +249,58 @@ Boat is off by default. To turn it on:
 Code goes to a box as a git bundle of your working tree (a snapshot), never from GitHub. The boxes' Boat environment
 injects no secrets.
 
+**Another program named `boat`.** With `boat.enabled` unset (`"auto"`), the server calls `boat limits --json` once
+at each start to see whether Boat is there (and `doctor` does too while the server is down). When a different program
+named `boat` is on your `PATH`, set `"boat": { "enabled": false }` so it is never called.
+
 ### ssh hosts
 
-An ssh host is an always-on machine (a VPS) that runs shards over ssh, before Boat. Add one with
-`test-broker box add ssh <name> --host <alias> --cpus N --mem-gb N`: it checks the host, writes the machine config
-and reloads the server. `test-broker doctor` checks each host. Setup and details: [docs/test-broker.md](docs/test-broker.md#ssh-hosts-42).
+An ssh host is an always-on machine (a VPS) that runs shards over ssh, before Boat. ssh hosts work with Boat on or
+off. Add one with `test-broker box add ssh <name> --host <alias> --cpus N --mem-gb N`: it checks the host, writes the
+machine config and reloads the server. `test-broker doctor` checks each host. Setup and details:
+[docs/test-broker.md](docs/test-broker.md#ssh-hosts-42).
 
-**Limit in this release (#72):** ssh hosts run inside the Boat side of the server. With Boat off (`boat.maxBoxes` 0,
-or no `boat` CLI), no ssh host is used: `box add ssh` refuses, and `doctor` fails its Boat check while ssh hosts are
-on.
+### Quick start: ssh hosts only (no Boat)
+
+1. On the host: a user with no sudo, Node 24 or later, git, and your dev machine's ssh key in its
+   `authorized_keys` (full steps: [Host setup](docs/test-broker.md#host-setup)).
+2. On this machine, add an alias in `~/.ssh/config`, and connect once by hand to accept the host key:
+   ```bash
+   ssh myhost true
+   ```
+3. Turn Boat off, so test-broker never calls a `boat` program. In `~/.config/test-broker/config.json`:
+   ```json
+   { "boat": { "enabled": false } }
+   ```
+   Then restart the server (Boat on or off needs a restart):
+   ```bash
+   test-broker server restart
+   ```
+4. Add the host. It checks the host, writes the config and reloads the server:
+   ```bash
+   test-broker box add ssh myhost --host myhost --cpus 8 --mem-gb 16
+   ```
+5. Check the setup. The `boat` check says `Boat is off (boat.enabled is false); runs go to ssh hosts, then here`:
+   ```bash
+   test-broker doctor
+   ```
+6. In the repo, add a `remote` block and a remote script to `.test-broker.json` (as for Boat, step 3 above). Then run
+   a suite. Its shards go to the host when they all fit, else the suite runs here:
+   ```bash
+   test-broker run all -- npm test
+   ```
+
+With Boat off, `status` says `remote: ssh hosts only (Boat off: <why>)`, and `ask` shows `ssh hosts: <n> shard(s)`.
+The repo gate (`boat.owners`, private repos only) is Boat's only: it never applies to ssh hosts. Details: "Without
+Boat" in [docs/test-broker.md](docs/test-broker.md#without-boat-72).
 
 ## Web view (read-only)
 
-`scripts/install.sh` (and `test-broker server install --web`) also runs `test-broker-web`, a read-only web page of the daemon: live and recent runs, a run's
-log (it refreshes while the run goes on), the Boat boxes and usage. It is its own service, so a fault in it never
-touches the daemon or its runs. It has no route that changes anything.
+`scripts/install.sh` (and `test-broker server install --web`) also runs `test-broker-web`, a read-only web page of
+the daemon: live and recent runs, a run's log (it refreshes while the run goes on), the boxes (ssh hosts and Boat
+boxes) and usage. Its top line says when Boat is off, when `boat.enabled` is true but Boat is off (a FAIL), and when
+Boat boxes may still be up. It is its own service, so a fault in it never touches the daemon or its runs. It has no
+route that changes anything.
 
 - Open `http://127.0.0.1:18100/ui/` and enter the token from `~/.config/test-broker/web-token` (made at install).
   The browser keeps it.
