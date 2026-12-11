@@ -28,7 +28,7 @@ git -C "$c" cat-file -e "$CIB_SHA^{commit}" || { echo "no commit"; exit 91; }
 git -C "$w" checkout -q --detach "$CIB_SHA" || exit 92
 echo "running $2"
 case "$2" in
-  hold) while [ ! -e "$3" ]; do sleep 0.05; done ;;
+  hold) while [ ! -e "$3" ] && [ -d "\${3%/*}" ]; do sleep 0.05; done ;;
 esac
 exit 0
 `

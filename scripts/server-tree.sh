@@ -22,6 +22,7 @@ client_only=(
   src/tb/cli.ts src/tb/cmd/ src/core/clikit.ts src/core/completion.ts
   src/tb/web.ts src/tb/web/ bin/test-broker bin/test-broker-web
   scripts/install.sh scripts/release.sh scripts/pack.sh scripts/server-tree.sh scripts/test-broker-web.service
+  scripts/test.sh scripts/test-files.sh .test-broker.json .test-broker/
   test/ docs/ examples/ .git/ .git
   VERSION RELEASE SERVER_TREE SHA256SUMS EXECUTABLES VERSION.tmp SERVER_TREE.tmp
 )

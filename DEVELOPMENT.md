@@ -9,13 +9,57 @@ For someone changing the code. What it does and how to use it: [README.md](READM
   runtime dependencies**. `npm install` (or `pnpm install`) only adds `typescript` and `@types/node` for the
   typecheck.
 - Use only erasable TypeScript: no enums, namespaces or parameter properties. Imports use `.ts` extensions.
-- `npm test` runs `node --test` over `test/**/*.test.ts`. `npm run typecheck` runs `tsc --noEmit`.
-- Run one file: `node --test test/tb/broker.test.ts`.
+- Run the tests through test-broker: see [Running tests](#running-tests). `npm test` is the plain run (`node --test`
+  over `test/**/*.test.ts`), for CI. `npm run typecheck` runs `tsc --noEmit`.
 - `npm run test:root` runs ci-broker's root install scripts as root in a throwaway docker container
   (`test/ci/docker-root/`; needs the docker group, not sudo). Not part of `npm test`. Run it after any change under
   `ci/scripts/`, `bin/ci-*` or the units.
 - A few ci-broker tests need Docker (local container runs); they fail on a machine without it or with a different
   user-namespace setup.
+
+## Running tests
+
+This repo runs its own tests through test-broker. The dev box is shared: parallel test runs from agents overload
+it. test-broker admits a run by load, and sends the full suite to remote boxes when one is free.
+
+| command | what |
+|---|---|
+| `npm run test:broker` (`scripts/test.sh test`) | the full suite: on remote boxes, else here with a lease |
+| `npm run test:file -- <file>...` (`scripts/test.sh test-file <file>...`) | one or more test files, here |
+| `npm run typecheck:broker` (`scripts/test.sh typecheck`) | `tsc --noEmit`, here (needs `npm install`) |
+
+- Give file paths from the repo root. `node --test` flags may come before the files, for example
+  `npm run test:file -- --test-name-pattern=reload test/tb/reload.test.ts`.
+- **Exit 75** means busy: nothing ran. Do other work, then try again later (the message says when).
+- **Exit 76** means advised against: nothing ran. Read the advice it prints. It usually names an earlier pass of the
+  same code, or tells you to run only the files you changed.
+- Never pass `--here` (or `--no-boat`) to get past a busy answer. Never use `TEST_BROKER_OFF` for it either.
+- Any other code is the tests' own: 0 passed.
+- Run `npm test` (or `node --test` directly) only in CI, or when the broker is down. `scripts/test.sh` runs the
+  direct command by itself when `test-broker` is not on the `PATH`, or when `CI` or `TEST_BROKER_OFF` is set.
+- `npm run test:root` never goes through the broker (it needs Docker as root; see above).
+
+How it works:
+
+- `.test-broker.json` has three suites. `test` is heavy (steering judges it, and it does not fall back to a run here
+  when its remote run does not start). Its two remote shards: `boat-side` (`test/tb/boat-side.test.ts` alone, 1
+  unit) and `rest` (every other file, 2 units). One file runs its tests one after another, and `boat-side` takes
+  about as long as all the other files together (250 to 500 s), so a split by directory does not make it faster.
+  `test-file` and `typecheck` run here only.
+- `scripts/test.sh <suite> [args]` runs `test-broker run <suite> [args] -- scripts/test.sh --direct <suite> [args]`.
+  The direct command runs `TEST_BROKER_CPUS` files at a time (test-broker sets it for a run here; default 4).
+- `.test-broker/remote.sh` runs one shard on a remote box: the checkout from the run's bundle, no install (there are
+  no runtime dependencies), then `node --test --test-concurrency=$CIB_CPUS` over the shard's files.
+  `scripts/test-files.sh` turns the shard's specs (a dir, a file, `!<path>` to leave out) into the file list. The box
+  needs Node 24 or later and git. Its exit codes: 89 to 92 and 96 are the box's faults (`infraExitCodes`); a test exit
+  of 97, 98, 255 or an infra code becomes 1.
+- A box's clone has no tags, and `test/tb/install-cmd.test.ts` needs `git describe --tags`. So `scripts/test.sh`
+  sends the release tag below HEAD as `TB_RELEASE_TAG` (`remote.passEnv`), and `remote.sh` adds it to the box's clone.
+- A new test file needs no config change: the `rest` shard takes every file but `boat-side`.
+  `test/tb/dogfood.test.ts` checks that the shards cover each test file exactly once.
+- This repo is public, so the repo gate keeps it off Boat (Boat takes only private repos whose owner is in
+  `boat.owners`). Since #72 the gate is Boat's only: the shards go to the ssh hosts. With no ssh host free, a light
+  suite runs here with a lease; a heavy one (`test`) whose remote run does not start exits 75 (busy: try again later).
 
 ## Releases
 
@@ -213,7 +257,8 @@ off, the Boat-only `boat.*` keys are kept in the config in use with no effect un
 tarball install): each regular file and symlink, minus one anchored list of client-only paths, sorted, as path, exec
 bit and sha256 (a symlink: its target). The list: `src/tb/cli.ts`, `src/tb/cmd/`, `src/core/clikit.ts`,
 `src/core/completion.ts`, `bin/test-broker` (exactly; not `bin/test-brokerd`), the web view, the scripts that are not
-the server's, tests, examples, `docs/` and the top level's `*.md` (a `.md` deeper down counts), and the files the
+the server's, this repo's own test setup (`scripts/test.sh`, `scripts/test-files.sh`, `.test-broker.json`,
+`.test-broker/`), tests, examples, `docs/` and the top level's `*.md` (a `.md` deeper down counts), and the files the
 install and the pack write (`VERSION`, `RELEASE`, `SERVER_TREE`, `SHA256SUMS`, `EXECUTABLES`). A `find` that fails
 ends it with no hash. A file the server imports (`boxstate.ts`, `version.ts`, anything else in
 `src/tb/` or `src/core/`) restarts it. Keep the client's modules out of the server's imports, or add them to the list.

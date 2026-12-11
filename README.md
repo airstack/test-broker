@@ -351,13 +351,16 @@ src/core/   shared by both brokers: the Boat CLI wrapper, the box pool, the on-b
 src/tb/     test-broker (the CLI and test-brokerd)
 src/ci/     ci-broker (opt-in; test-broker never imports it)
 ci/         ci-broker's scripts, workflow templates and example profile
-scripts/    the test-broker install, its systemd unit templates, the release and its tarball
+scripts/    the test-broker install, its systemd unit templates, the release and its tarball, this repo's test wrapper
+.test-broker/ this repo's own remote.sh (with .test-broker.json: it runs its own tests through test-broker)
 examples/   an example .test-broker.json and remote.sh
 test/       node:test suites (test/core, test/tb, test/ci)
 ```
 
-Development: `npm test` (or `node --test 'test/**/*.test.ts'`) and `npx tsc --noEmit`. See
-[DEVELOPMENT.md](DEVELOPMENT.md).
+Development: this repo runs its own tests through test-broker. Run `npm run test:broker` (the full suite),
+`npm run test:file -- <file>...` (a few files) and `npm run typecheck:broker`. Exit 75 means busy: try again later.
+Exit 76 means advised against: read the advice. `npm test` is the plain run, for CI. See
+[DEVELOPMENT.md, "Running tests"](DEVELOPMENT.md#running-tests).
 
 ## License
 

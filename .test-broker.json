@@ -1,0 +1,29 @@
+{
+  "advice": "Nothing ran. Do not loop, and never use --here (or its alias --no-boat) to get past this. When the message names an earlier pass of this suite on the same code, cite that pass (its run id and commit) as the result. Else run only the test files your change touches: `scripts/test.sh test-file <files>`. Set TEST_BROKER_CONFIRM only for a real need (a flaky test, a release check). Policy: DEVELOPMENT.md, \"Running tests\".",
+  "remote": {
+    "remoteScript": ".test-broker/remote.sh",
+    "passEnv": ["TB_RELEASE_TAG"],
+    "infraExitCodes": [89, 90, 91, 92, 96]
+  },
+  "suites": {
+    "test": {
+      "heavy": true,
+      "local": { "cpus": 4, "minCpus": 2, "memGb": 4 },
+      "remote": {
+        "shards": [
+          { "name": "boat-side", "units": 1, "args": ["files", "test/tb/boat-side.test.ts"] },
+          { "name": "rest", "units": 2, "args": ["files", "test/core", "test/ci", "test/tb", "!test/tb/boat-side.test.ts"] }
+        ],
+        "maxSec": 1800
+      }
+    },
+    "test-file": {
+      "heavy": false,
+      "local": { "cpus": 2, "minCpus": 1, "memGb": 2 }
+    },
+    "typecheck": {
+      "heavy": false,
+      "local": { "cpus": 2, "minCpus": 1, "memGb": 2 }
+    }
+  }
+}
