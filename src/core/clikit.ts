@@ -51,7 +51,16 @@ export type Command = {
   handler: (ctx: Ctx) => Promise<number> | number
 }
 
-export type App = { name: string; version: string; description: string; groups: string[]; commands: Command[] }
+export type App = {
+  name: string
+  version: string
+  description: string
+  groups: string[]
+  commands: Command[]
+  /** removed names: an old command path (`box drain`) → what to use now (`box pause`). An old name is an unknown
+   *  command whose suggestion is its new name */
+  renamed?: Record<string, string>
+}
 
 export type Io = { env: NodeJS.ProcessEnv; out: (s: string) => void; err: (s: string) => void; outTTY: boolean; errTTY: boolean }
 
@@ -280,7 +289,13 @@ function unknownCommand(app: App, words: string[]): string {
   const gw = groupWords(app)
   const shown = gw.has(words[0]) && words.length > 1 ? words.slice(0, 2).join(' ') : words[0]
   // a group word itself is a candidate only for a word that is not one (`bxo` → `box`; `box lst` → `box list`)
-  const cands = [...app.commands.filter((c) => !c.hidden || c.aliasOf).map((c) => c.path.join(' ')), ...(gw.has(words[0]) ? [] : gw)]
+  const renamed = app.renamed ?? {}
+  // a removed name, exactly: its new name (`boxes` → `box list`, `box drain x` → `box pause`)
+  for (const k of [2, 1]) {
+    const old = words.slice(0, k).join(' ')
+    if (words.length >= k && Object.hasOwn(renamed, old)) return `unknown command '${old}'. Did you mean '${renamed[old]}'?`
+  }
+  const cands = [...app.commands.filter((c) => !c.hidden || c.aliasOf).map((c) => c.path.join(' ')), ...Object.keys(renamed), ...(gw.has(words[0]) ? [] : gw)]
   let best: string | null = null
   let bestD = 3
   for (const c of cands) {
@@ -292,7 +307,7 @@ function unknownCommand(app: App, words: string[]): string {
     }
   }
   // an old name: suggest its new one, when that exists
-  const to = best ? app.commands.find((c) => c.path.join(' ') === best)?.aliasOf : undefined
+  const to = best ? ((Object.hasOwn(renamed, best) ? renamed[best] : undefined) ?? app.commands.find((c) => c.path.join(' ') === best)?.aliasOf) : undefined
   if (to && app.commands.some((c) => !c.aliasOf && (to === c.path.join(' ') || to.startsWith(`${c.path.join(' ')} `)))) best = to
   return `unknown command '${shown}'${best ? `. Did you mean '${best}'?` : ''}`
 }
