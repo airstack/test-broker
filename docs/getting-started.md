@@ -12,7 +12,14 @@ What you need:
 
 ## 1. Install
 
-Install from the release tarball. No git clone is needed. Pick the newest version on the
+First keep your user's services running after you log out. Do this before the install: on a headless VPS (no
+desktop session) the systemd user services need it to start and to stay up:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+Then install from the release tarball. No git clone is needed. Pick the newest version on the
 [releases page](https://github.com/airstack/test-broker/releases) (here v0.12.0):
 
 ```bash
@@ -36,13 +43,8 @@ To upgrade later, do the same with the new version. To install from a git clone 
 
 ## 2. Start the server and check it
 
-The install started the server. Keep it running after you log out:
-
-```bash
-loginctl enable-linger "$USER"
-```
-
-Then check the setup:
+The install started the server (step 1 turned on lingering, so it keeps running after you log out). Check the
+setup:
 
 ```bash
 test-broker doctor
@@ -97,13 +99,19 @@ On the dev machine:
      User tb
    ```
 7. Connect once by hand to accept the host key: `ssh myvps true`. test-broker never accepts a new host key itself.
-8. Add the host. Give the CPUs and the RAM shards may use there (leave some for the system):
+8. Add the host. Give the CPUs and the RAM shards may use there (leave some for the system), and its slots:
    ```bash
-   test-broker box add ssh myvps --host myvps --cpus 8 --mem-gb 14 --dry-run   # see the change first
-   test-broker box add ssh myvps --host myvps --cpus 8 --mem-gb 14
+   test-broker box add ssh myvps --host myvps --cpus 8 --mem-gb 14 --slots 2 --dry-run   # see the change first
+   test-broker box add ssh myvps --host myvps --cpus 8 --mem-gb 14 --slots 2
    ```
    It checks the host as the server will (ssh, then node, git, CPUs, free disk, a writable `~/cib`), writes the
    machine config and reloads the server. No restart is needed.
+
+   A **slot** is room for one shard. `--slots` is the most shards the host runs at once. Without it the host gets 1
+   slot (unless `boat.packing` is on). A run goes to the ssh hosts only when all its shards fit there at once, so a
+   suite with 2 shards (such as `e2e` in the example below) needs 2 slots in all, on one host or on two. Give a host
+   more than 1 slot only when your remote script keeps its slots apart: the example `remote.sh` does (a dir, a
+   `TMPDIR` and a port range per slot). Each shard also needs its CPUs (`units`: 2 CPUs each) and RAM on the host.
 9. Check it: `test-broker box list` shows `ssh-myvps`, and `test-broker doctor` has an `ssh myvps` line.
 
 More: [ssh hosts](test-broker.md#ssh-hosts-42) in the reference (slots, a trial mode, swap and disk settings).
