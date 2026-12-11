@@ -25,7 +25,12 @@ export async function runServer(): Promise<void> {
     serverLog(`usage off: ${(e as Error).message}`)
   }
   const broker = new Broker({ cfg, stateDir: dir, log: serverLog, usage })
-  const boat = await startBoat(cfg, dir, serverLog, usage)
+  // the remote side always starts, also with Boat off (#72). With Boat off it is not wired in yet: the broker, the
+  // socket, reload and hello answer as with no side, and it never touches the hosts or the box states (afterListen),
+  // until the server says what a side with Boat off is (hello, status, the no-provider answers)
+  const remote = await startBoat(cfg, dir, serverLog, usage)
+  const boatOn = remote.boatRuns.boatOn
+  const boat = boatOn ? remote : null
   broker.setBoat(boat?.side ?? null)
   const sock = socketPath()
   const configPath = join(configDir(), 'config.json')
@@ -58,7 +63,7 @@ export async function runServer(): Promise<void> {
   serverLog(`test-brokerd listening on ${sock} (budget ${cfg.budgetFactor} × nproc; boat ${boat ? 'on' : 'off'})`)
   const stop = async (sig: string) => {
     serverLog(`${sig}: stopping`)
-    await boat?.stop()
+    await remote.stop()
     await server.close()
     process.exit(0)
   }
