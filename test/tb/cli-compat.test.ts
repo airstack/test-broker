@@ -152,7 +152,7 @@ test('run frozen lines: remote output prefixed [<shard>], unchanged; the receipt
   }
 })
 
-test('run: the running line names where the shards run (v0.12.0, #69): Boat, ssh hosts, both, or remote boxes (an older server)', () => {
+test('run: the running line names where the shards run (v0.13.0, #69): Boat, ssh hosts, both, or remote boxes (an older server)', () => {
   const line = (o: object) => runningLine({ run: 'tb-1', shards: 3, ...o })
   assert.equal(line({ sshShards: 0 }), 'running on Boat: tb-1 (3 shard(s)); Ctrl-C cancels it')
   assert.equal(line({ sshShards: 3 }), 'running on ssh hosts: tb-1 (3 shard(s)); Ctrl-C cancels it')

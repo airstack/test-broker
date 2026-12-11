@@ -20,7 +20,7 @@ export type AskReq = { root: string; suite: string; flags: AskFlags; pid: number
 export type BoxView = { nproc: number; load1: number; leasedCpus: number; freeCpus: number; memAvailGb: number }
 
 export type Answer =
-  /** boatOff: only from a server with Boat off (#72): the run is on its ssh hosts. sshShards (v0.12.0, #69): how many
+  /** boatOff: only from a server with Boat off (#72): the run is on its ssh hosts. sshShards (v0.13.0, #69): how many
    *  of its shards started on ssh hosts (the rest on Boat); absent from an older server */
   | { decision: 'boat'; boat: { run: string; shards: number; sshShards?: number; follow: string; boatOff?: true }; box: BoxView }
   /** runId: the run's runs.db row (none when nothing was recorded) */

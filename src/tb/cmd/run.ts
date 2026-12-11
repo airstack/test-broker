@@ -167,7 +167,7 @@ async function followRun(c: Conn, run: string, fallback = false, stopped = () =>
 }
 
 /**
- * The line a remote run starts with: where its shards run (v0.12.0, #69). `sshShards` says how many started on ssh
+ * The line a remote run starts with: where its shards run (v0.13.0, #69). `sshShards` says how many started on ssh
  * hosts (the rest on Boat); a server with Boat off sends `boatOff` (#72), and an older server neither: then the line
  * says only `remote boxes`.
  */

@@ -279,7 +279,7 @@ test('ask: with Boat off the peek names the ssh hosts (no pool or budget line), 
     send({ t: 'answer', answer: decision === 'local' ? { decision, local: { lease: 'peek', cpus: 2, locks: [] }, box, peek: p } : { decision, busy: { reasons: [], retryAfterSec: 30 }, box, peek: p } })
   })
   try {
-    // Boat on: the remote part (ssh hosts and Boat), then Boat's pool (v0.12.0, #69: provider-neutral labels)
+    // Boat on: the remote part (ssh hosts and Boat), then Boat's pool (v0.13.0, #69: provider-neutral labels)
     p = peek({ shards: [{ name: 'a', how: 'ssh', box: 'ssh-h1' }, { name: 'b', how: 'none', box: null }] })
     let r = await cliRun(['ask', 'all'], { sock: s.sock })
     assert.equal(r.out, `local: 2 CPU(s)\n  box: 8 CPUs, load 7, 0 leased, 1 free, 10 GB mem available\nremote: 2 shard(s)\n  a: now on ssh host ssh-h1\n  b: no box now (it would run here)\n  Boat pool: 0 busy, 0 idle, 0 starting, 0 stopped; 0 shard(s) waiting\n`)

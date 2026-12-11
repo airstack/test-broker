@@ -59,7 +59,7 @@ export type Req =
   | { op: 'reset' }
   | { op: 'hint'; root: string; ttlMin?: number; gone?: boolean }
   | { op: 'boxes' }
-  // drain and undrain: no client of v0.12.0 (Release B, #69) sends them; kept for old clients (their box drain and
+  // drain and undrain: no client of v0.13.0 (Release B, #69) sends them; kept for old clients (their box drain and
   // box undrain), with the old replies
   | { op: 'drain'; box: string; reason?: string }
   | { op: 'undrain'; box: string }

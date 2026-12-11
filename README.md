@@ -218,7 +218,7 @@ Options: --json  --no-color  -h, --help  -V, --version
 
 `test-broker help <command>` (or `<command> --help`) prints its options, examples and exit codes. `test-broker
 --version` prints the installed release. The old names `boxes`, `reset`, `box drain` and `box undrain` are gone
-since v0.12.0: each is an unknown command (exit 2) that names its new one (`box list`, `box reset --all`, `box pause`,
+since v0.13.0: each is an unknown command (exit 2) that names its new one (`box list`, `box reset --all`, `box pause`,
 `box resume`). For an automatic drain (retire, hang, install), use `box reset <box> --drain`.
 
 ## Boat (optional)
@@ -242,7 +242,7 @@ use Boat:
    `"auto"`, stays quiet: Boat is on when the `boat` CLI answers at the start, else off. `false` turns Boat off with
    no `boat` call at all.
 3. In the repo, add a `remote` block to `.test-broker.json` (at the top level, and in each suite that runs on
-   boxes) and a remote script that runs one shard on a box. (`boat`, the old name of `remote`, is an error since v0.12.0:
+   boxes) and a remote script that runs one shard on a box. (`boat`, the old name of `remote`, is an error since v0.13.0:
    rename it.) See
    [examples/.test-broker.json](examples/.test-broker.json) and the remote script contract in
    [DEVELOPMENT.md](DEVELOPMENT.md#the-remote-script-contract).

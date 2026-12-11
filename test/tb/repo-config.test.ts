@@ -34,8 +34,8 @@ test('the example config uses remote and parses', () => {
 })
 
 test('the old key boat (Release B, #69): at the top level or in a suite, a file with it fails with the rename message', () => {
-  assert.equal(BOAT_KEY_REMOVED_IN, 'v0.12.0')
-  const msg = (where: string) => new RegExp(`^${where.replace(/\./g, '\\.')}: "boat" is the old name of "remote" \\(test-broker v0\\.12\\.0\\): rename it$`)
+  assert.equal(BOAT_KEY_REMOVED_IN, 'v0.13.0')
+  const msg = (where: string) => new RegExp(`^${where.replace(/\./g, '\\.')}: "boat" is the old name of "remote" \\(test-broker v0\\.13\\.0\\): rename it$`)
   bad({ boat: top, suites: { s: { local: { cpus: 2 } } } }, msg('.test-broker.json'))
   // also with remote beside it, and before any other check of the object (an unknown key, a bad value)
   bad({ remote: top, boat: top, suites: { s: { local: { cpus: 2 } } } }, msg('.test-broker.json'))
@@ -46,7 +46,7 @@ test('the old key boat (Release B, #69): at the top level or in a suite, a file 
   // loaded from a worktree: the message names the file's path
   const dir = tmp('tb-repo-cfg-')
   writeFileSync(join(dir, '.test-broker.json'), JSON.stringify({ boat: top, suites: { s: { local: { cpus: 2 } } } }))
-  assert.throws(() => loadRepoConfig(dir), (e: Error) => e instanceof RepoConfigError && e.message === `${join(dir, '.test-broker.json')}: "boat" is the old name of "remote" (test-broker v0.12.0): rename it`)
+  assert.throws(() => loadRepoConfig(dir), (e: Error) => e instanceof RepoConfigError && e.message === `${join(dir, '.test-broker.json')}: "boat" is the old name of "remote" (test-broker v0.13.0): rename it`)
 })
 
 test('remote: messages name the key', () => {

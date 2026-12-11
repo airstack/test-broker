@@ -16,7 +16,7 @@ export function boatSetting(cfg: MachineConfig): BoatSetting {
 }
 
 /** the answer when there is no remote provider at all (Boat off, no ssh host on): an ask's why, the remote ops' error,
- *  `status`'s line. Before v0.12.0 (Release B, #69) it was OLD_NOT_SET_UP, which runs.db may still hold */
+ *  `status`'s line. Before v0.13.0 (Release B, #69) it was OLD_NOT_SET_UP, which runs.db may still hold */
 export const NOT_SET_UP = 'no remote boxes are set up on this machine (Boat is off, no ssh hosts)'
 export const OLD_NOT_SET_UP = 'Boat is not set up on this machine'
 

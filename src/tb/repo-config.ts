@@ -159,7 +159,7 @@ function boat(v: unknown, where: string): SuiteBoat | null {
 }
 
 /** the version that removed the old key `boat` (Release B, #69) */
-export const BOAT_KEY_REMOVED_IN = 'v0.12.0'
+export const BOAT_KEY_REMOVED_IN = 'v0.13.0'
 
 /** `boat`, the old name of `remote` (#68), is gone since Release B (#69): a file that still has it fails, naming the fix */
 function noBoatKey(o: Record<string, unknown>, where: string): void {

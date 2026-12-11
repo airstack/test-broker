@@ -165,7 +165,7 @@ export const COMMANDS: Command[] = [
   {
     path: ['box', 'resume'], group: 'Boxes', usage: 'box resume <box>',
     summary: 'put it back in rotation',
-    description: 'Ends a pause (also an operator drain: one made with box drain, a command removed in v0.12.0). The box takes shards again. An automatic drain (retire, hang, install) and a quarantine stay: see box reset.',
+    description: 'Ends a pause (also an operator drain: one made with box drain, a command removed in v0.13.0). The box takes shards again. An automatic drain (retire, hang, install) and a quarantine stay: see box reset.',
     args: [{ name: 'box', required: true, complete: 'box' }],
     flags: [{ ...json, summary: 'the reply as JSON: box, was (the pause, or null)' }],
     examples: [{ cmd: 'test-broker box resume devops2', what: 'put ssh-devops2 back' }],
