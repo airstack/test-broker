@@ -5,6 +5,7 @@
 // restart: they are reported and left as they are, the rest still applies.
 import type { Broker } from './broker.ts'
 import type { MachineConfig, SshConfig, SshHostConfig } from './machine-config.ts'
+import { boatSetting, type BoatState } from './providers.ts'
 import { hostCap, login } from './ssh-hosts.ts'
 
 export type ReloadResult = { ok: boolean; changes: string[]; restartNeeded: string[]; errors: string[] }
@@ -13,10 +14,17 @@ export type ReloadResult = { ok: boolean; changes: string[]; restartNeeded: stri
 export interface ReloadTarget {
   exclusive<T>(fn: () => T): Promise<T>
   reconfigure(next: MachineConfig): unknown
+  /** Boat on or off for the life of the process (#72): Boat-only keys have no effect while it is off */
+  boatState?(): BoatState
 }
 
 /** keys a reload never changes: the restart applies them */
-const RESTART_KEYS = ['boat.hostId', 'boatBin', 'boat.packing', 'ssh.sshBin', 'ssh.scpBin'] as const
+const RESTART_KEYS = ['boat.enabled', 'boat.hostId', 'boatBin', 'boat.packing', 'ssh.sshBin', 'ssh.scpBin'] as const
+/** `boat.*` keys only Boat reads (spec 2026-12-remote-providers §6.3): with Boat off a reload keeps them in the config in
+ *  use, with no effect until a start with Boat on */
+const BOAT_ONLY = ['maxBoxes', 'startsReserve', 'idleStopMin', 'shortIdleMin', 'hintTtlMin', 'maxWaitSec', 'stoppedDeleteHours', 'ttlSec', 'sizes', 'outageFails', 'outageWindowMin', 'outagePauseMin', 'owners'].map((k) => `boat.${k}`)
+/** Boat on, as a reload with no remote side reads it (tests that reload a broker alone) */
+const BOAT_ON: BoatState = { on: true, setting: 'auto', why: null, cause: null, keptRows: 0 }
 
 const get = (o: unknown, key: string): unknown => key.split('.').reduce<unknown>((v, k) => (v && typeof v === 'object' ? (v as Record<string, unknown>)[k] : undefined), o)
 function set(o: Record<string, unknown>, key: string, v: unknown) {
@@ -66,10 +74,11 @@ function sshHostChanges(a: SshConfig, b: SshConfig, packing: boolean): string[] 
 
 /**
  * Compare the config in use with the new one. Returns the config to use (the new one, with every restart-only key
- * kept as it is), the changes it makes (one line each) and the restart-only keys that differ. `boatSide`: the Boat side
- * started (when it did not, every ssh change needs a restart: the ssh hosts run inside it, #72).
+ * kept as it is), the changes it makes (one line each) and the restart-only keys that differ. `boat`: Boat's state for
+ * the life of the process (#72): on or off is restart-only; with Boat off the ssh hosts still change, and a Boat-only
+ * key's change line says it has no effect.
  */
-export function planReload(cur: MachineConfig, next: MachineConfig, boatSide: boolean): { use: MachineConfig; changes: string[]; restartNeeded: string[] } {
+export function planReload(cur: MachineConfig, next: MachineConfig, boat: BoatState): { use: MachineConfig; changes: string[]; restartNeeded: string[] } {
   const use = structuredClone(next) as unknown as Record<string, unknown>
   const restartNeeded: string[] = []
   for (const k of RESTART_KEYS)
@@ -77,21 +86,23 @@ export function planReload(cur: MachineConfig, next: MachineConfig, boatSide: bo
       restartNeeded.push(k)
       set(use, k, get(cur, k))
     }
-  // the Boat side on or off
-  if ((cur.boat.maxBoxes === 0) !== (next.boat.maxBoxes === 0)) {
-    restartNeeded.push('boat.maxBoxes')
-    set(use, 'boat.maxBoxes', cur.boat.maxBoxes)
+  // Boat on or off (boat.enabled, maxBoxes 0 or more): a restart; both keys stay as they are in use
+  if ((boatSetting(cur) === 'off') !== (boatSetting(next) === 'off')) {
+    for (const k of ['boat.enabled', 'boat.maxBoxes'])
+      if (!same(get(cur, k), get(next, k))) {
+        restartNeeded.push(k)
+        set(use, k, get(cur, k))
+      }
   }
   const u = use as unknown as MachineConfig
-  if (!boatSide && !same(cur.ssh, u.ssh)) {
-    restartNeeded.push(...leafDiff(cur.ssh, u.ssh, 'ssh'))
-    if (!same(cur.ssh.hosts, u.ssh.hosts)) restartNeeded.push('ssh.hosts')
-    u.ssh = structuredClone(cur.ssh)
-  }
+  const diff = leafDiff(cur, u)
+  const noEffect = (k: string) => !boat.on && BOAT_ONLY.some((b) => k === b || k.startsWith(`${b}.`))
   const changes = [
-    ...leafDiff(cur, u).map((k) => `${k} ${show(get(cur, k))} → ${show(get(u, k))}`),
+    ...diff.map((k) => `${k} ${show(get(cur, k))} → ${show(get(u, k))}${noEffect(k) ? ' (no effect: Boat is off)' : ''}`),
     ...sshHostChanges(cur.ssh, u.ssh, u.boat.packing),
   ]
+  // Boat off since the start, not by the config (no CLI, or it failed): a reload does not try it again
+  if (!boat.on && boat.cause !== 'config' && diff.some(noEffect)) restartNeeded.push(`boat (off since the start: ${boat.why ?? 'unknown'})`)
   return { use: u, changes, restartNeeded: [...new Set(restartNeeded)] }
 }
 
@@ -109,7 +120,7 @@ export async function reload(o: { broker: Broker; boat: ReloadTarget | null; loa
       o.log(`reload${o.via ? ` (${o.via})` : ''}: failed: ${msg}; nothing changed`)
       return { ok: false, changes: [], restartNeeded: [], errors: [msg] }
     }
-    const p = planReload(o.broker.cfg, next, !!o.boat)
+    const p = planReload(o.broker.cfg, next, o.boat?.boatState?.() ?? BOAT_ON)
     // one synchronous step: the broker and the Boat side (its pool and its ssh hosts) see the new config together
     o.broker.setConfig(p.use)
     o.boat?.reconfigure(p.use)
