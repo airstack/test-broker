@@ -109,7 +109,7 @@ Core (`src/core/`):
 | `frames.ts` | turns `boat exec` JSON frames back into output and an exit code |
 | `boatpool.ts` | a broker's own Boat pool: `setState`, `place`, budget, reconcile, idle stop, quarantine, `resetBox`; reads `PoolCfg`; hooks `fixed` (not Boat's boxes), `keep` (never deleted) and `hidden` (rows the pool neither lists nor touches: the Boat rows while Boat is off, #72) |
 | `boxes-db.ts` | the boxes table: `BoxTable` (on any open SQLite file), `BoxesDb` (a file with just that table), `BoxStore` |
-| `clikit.ts` | the CLI kit: a command table, the pre-scan for the command path, standard parsing (`util.parseArgs`, our own checks, "Did you mean"), raw commands, grouped help for 100 columns, color per stream, `--json` errors |
+| `clikit.ts` | the CLI kit: a command table, the pre-scan for the command path, standard parsing (`util.parseArgs`, our own checks, "Did you mean"; `renamed`: removed names that suggest their new one), raw commands, grouped help for 100 columns, color per stream, `--json` errors |
 | `completion.ts` | shell completion scripts (bash, zsh, fish) made from a kit command table: commands, flags, an arg's `choices`, and an arg's `complete` kind listed at completion time by `<app> __complete <kind>` |
 | `boat-commands.ts` | the shell commands run on a box: run a shard through the wrapper, kill a slot, the seed probe, artifacts |
 | `mirror.ts` | one bare mirror per repo (URL passed on every fetch, hooks/fsmonitor off); by-sha fetch; bundles; `cloneForRun`; gated gc; `isMerged`; per-repo mutex; `repoDir` |
@@ -126,7 +126,7 @@ test-broker (`src/tb/`):
 | `cli.ts` | the `test-broker` client's entry point: the command table (from `cmd/*.ts`), handed to the kit; re-exports what other modules and tests import |
 | `cmd/run.ts` | the Run tests group: `run` (ask, then run here, follow the remote run, or exit 75; signals; the result file `test-broker-result/1`, one outcome per exit path), `ask`, `hint` |
 | `cmd/runs.ts` | the Runs group: `status` (text and `--json`), `logs`, `cancel`, `usage` |
-| `cmd/box.ts` | the Boxes group: `box list`, `box show`, `box pause`, `box resume`, `box reset <box>` (`--drain`: the `resetDrain` op) / `--all`, `box probe`, `box add ssh` and `box remove` (the machine config changed through `cmd/setup.ts`), and the old names (`boxes`, `reset`, `box drain`, `box undrain`) |
+| `cmd/box.ts` | the Boxes group: `box list`, `box show`, `box pause`, `box resume`, `box reset <box>` (`--drain`: the `resetDrain` op) / `--all`, `box probe`, `box add ssh` and `box remove` (the machine config changed through `cmd/setup.ts`). The old names are gone (`RENAMED` in `cli.ts`, #69) |
 | `cmd/setup.ts` | the Setup group: `config path`, `config show`, `config check`, `doctor` (its checks: `remoteSide` from the server's `hello`, or the config and the `boat` CLI, then `boatChecks`, #72; `sshHostCheck` through `SshHost`). The safe write of the machine config (`readConfigFile`, `writeConfigFile`: the symlink's target, a backup with the newest 5 kept, a temp file and a rename, nothing written when it changed meanwhile) and `applyConfigChange` (parse, `--dry-run`, write, reload when the server reads that file) |
 | `cmd/server.ts` | the Server group: `server run` (imports `main.ts` only then), `start`/`stop`/`restart` (`systemctl --user`, the no-unit and no-bus answers, `--yes`), `status` (the `hello` op), `reload`, `logs` (the file) |
 | `cmd/install.ts` | `server install` / `server uninstall` (the user units from `scripts/*.service`, the same text as `install.sh`; `installRoot`: the `current` link of a release) and doctor's `serviceCheck` |
@@ -140,7 +140,7 @@ test-broker (`src/tb/`):
 | `broker.ts` | answers asks, keeps the leases, hands Boat runs to the Boat side |
 | `admit.ts` | the local half of an ask: locks, then load |
 | `boat-side.ts` | the remote side (Boat and the ssh hosts; PR 4 renames it `remote-side.ts`): reserve boxes, run shards, the queue, faults and re-runs. It starts in every case; Boat is a switch inside it (`boatOff`), fixed for the life of the process, and each Boat-only path checks it first (#72) |
-| `repo-config.ts` | `.test-broker.json` |
+| `repo-config.ts` | `.test-broker.json` (key `remote`; the old key `boat` is an error naming `remote`, #69; the parsed `RepoConfig` keeps its internal field names) |
 | `machine-config.ts` | `~/.config/test-broker/config.json` over defaults (`boat.enabled`: `"auto"`, true or false); state and socket paths |
 | `providers.ts` | the remote providers as the server reports them (`BoatState`, `RemoteProviders`, `boatSetting`, `boatFail`, #72), and `NOT_SET_UP`, the one text for no provider (the ops, the broker, `status`, `usage`): types and pure helpers only, so the client imports it with no server code |
 | `runs-db.ts` | `runs.db`: every run, box state changes, `boat limits` snapshots, probes |
@@ -242,9 +242,12 @@ off, the Boat-only `boat.*` keys are kept in the config in use with no effect un
    `usage` (its label in the list), `description`, `args`, `flags`, `examples`, `exits`. Table order is help order.
 3. A new socket op gets a new name: an older server answers `unknown op <op>` (exit 70). Never add a field to an
    old op that changes what it does.
-4. Never style `run`'s output, `usage`, the old names or anything under `--json`.
+4. Never style `run`'s output, `usage` or anything under `--json`.
 5. Add it to the CLI section of `docs/test-broker.md`, and a test.
-6. Shell completion picks it up from the table. Give a positional arg `choices` (fixed values) or `complete: '<kind>'`
+6. To rename a command: give the new one its entry, and put the old path in `RENAMED` (`src/tb/cli.ts`, the kit's
+   `App.renamed`): the old name is then an unknown command (exit 2) that names the new one. Keep the old socket op
+   answering on the server for old clients. Removing a name is a minor release (0.x).
+7. Shell completion picks it up from the table. Give a positional arg `choices` (fixed values) or `complete: '<kind>'`
    (values `__complete <kind>` lists: `box`, `suite`). A flag whose `value` is `path` completes as a file.
 
 `parse: 'raw'` hands the handler argv as is (after the path): `run` and the lenient commands (`ask`, `status`,
@@ -398,7 +401,7 @@ How the daemon reads the result:
 | anything else | failed |
 
 The example's infra codes: 89 bootstrap, 90 no repo, 91 fetch, 92 checkout, 93 install, 96 disk
-(`ci/profiles/example/remote-run.sh`). It is also a starting point for a test-broker `boat.remoteScript`. A remote script calls
+(`ci/profiles/example/remote-run.sh`). It is also a starting point for a test-broker `remote.remoteScript`. A remote script calls
 `cib-wrap.sh --verify-tree <checkout> <sha>` right after its checkout (#25; see docs/test-broker.md).
 
 ## Writing a profile

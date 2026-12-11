@@ -9,24 +9,41 @@ The full behaviour of test-broker, for operators and agents. Start with the [REA
 error is `{"error": "<text>"}` on stdout, the text on stderr), `--no-color`, `-h`/`--help`, `-V`/`--version`.
 
 Color: `--no-color` or `--json` turns it off; then `NO_COLOR` (set and not empty) off; `FORCE_COLOR` (set and not
-`0`) on; `TERM=dumb` off; a terminal on. `run`'s output, the remote output it relays, `usage` and the old names are
-never styled.
+`0`) on; `TERM=dumb` off; a terminal on. `run`'s output, the remote output it relays and `usage` are never styled.
 
 **Run tests**
 
 ```
 test-broker run [--here] [--result-file <path>] [--cpus N] [--force-load] [--json] [-f] <suite> [suite args…] -- <direct command…>
-test-broker ask [--here] [--cpus N] [--force-load] [--json] <suite>   # a peek: what a run would get, here and on Boat; no lease, claim or start
+test-broker ask [--here] [--cpus N] [--force-load] [--json] <suite>   # a peek: what a run would get, here and on remote boxes; no lease, claim or start
 test-broker hint --worktree <path> [--ttl 60m] [--gone]   # optional: an agent works here, tests are likely soon
 ```
 
 `run`'s `--cpus`, `--force-load`, `--json` and `-f`/`--follow` work before or after the suite name (`-f` is accepted
 for old callers: `run` always follows a remote run to its end); after it, any other argument is a suite arg. `--here`, `--result-file`, `-h` and `--no-color` work before the suite name only (after it they are suite
-args). Its output and exit codes do not change in v1 (scripts read them).
+args). Its exit codes are stable. Its message text is not: since v0.12.0 the lines say `remote run <id>`, not `Boat
+run <id>` (see "Messages" below). A script reads the result file, not the text.
+
+**Messages** (stderr unless said; each a line of its own, never styled):
+
+- busy: `test-broker: busy — not started. Retry in about <n>s, ask with fewer --cpus, or run the direct command.`
+- advised against: the advice text, first line `` test-broker: `<suite>` was not run. It is a heavy suite, and: ``
+- a remote run starts: `test-broker: running on <where>: <id> (<n> shard(s)); Ctrl-C cancels it`. `<where>`:
+  `Boat`, `ssh hosts`, or `ssh hosts and Boat` (then `(<n> shard(s): <s> on ssh hosts, <b> on Boat)`), where its
+  shards started; `remote boxes` from a server older than v0.12.0.
+- a remote run that did not start: `test-broker: the remote run did not start in time; asking again to run here`;
+  its receipt (stdout) ends with `remote run <id> not started: asking again to run here` in place of its RESULT line.
+- the run here then (stdout): `RESULT: LOCAL-PASS (local fallback; remote run <id> not started)` (or `LOCAL-FAIL`).
+- a heavy suite does not run here then: `test-broker: remote run <id> gave no test result (not started, or box faults
+  only), and this heavy suite does not run here instead: not run. Ask again in about <n>s.` (exit 75).
+- a run here: `test-broker: running here with <n> CPU(s) (lease <id>)`, then `; remote: <why>` when the server says
+  why it is not remote (`suite runs local only`, `--no-boat`, `remote run <id> not started`, no box now, …). A busy
+  answer has a line `  remote: <why>` too. `ask` says `(remote: <why>)`.
+- the server down: `test-brokerd is not running (no answer on <socket>); running the command directly`.
 
 Here or remote: a suite with remote shards (`remote` in `.test-broker.json`) runs on remote boxes (Boat sandboxes or
 ssh hosts) when one can take it, else here. `--here` keeps it on this machine. `--no-boat` is the old name of
-`--here`; it still works and is hidden in the help. `ask` takes `--here` the same way (before the suite name): what
+`--here`; it stays for good (a permanent alias) and is hidden in the help. `ask` takes `--here` the same way (before the suite name): what
 a run on this machine only would get.
 
 Signals: while the command runs here, SIGINT, SIGTERM and SIGHUP go to it, and `run` exits with its code. While `run`
@@ -97,8 +114,8 @@ test-broker box remove <box> [--dry-run] [--json]   # an ssh host out of the con
 `<box>` is a box's name, its Boat id, or the end of its name after a dash (`devops2` finds `ssh-devops2`). A name
 that matches more than one box lists them (exit 1).
 
-`box list` shows a state per box: `idle`, `busy`, `starting`, `stopped`, `paused` (by you: `box pause`, or the old
-`box drain`), `quarantined`, `down` (an ssh host that does not answer), `retired` (an automatic drain: retire, hang,
+`box list` shows a state per box: `idle`, `busy`, `starting`, `stopped`, `paused` (by you: `box pause`, or an
+operator drain made with `box drain` before v0.12.0), `quarantined`, `down` (an ssh host that does not answer), `retired` (an automatic drain: retire, hang,
 install), `removing` (an ssh host a reload took out of the config, kept until no shard of ours is on it). The note says until when: `paused 1h 40m left: OS updates`, `recheck in 4 min`. `--json` adds a `view` to
 each box: `{ shown, db, out: [{ kind, by, why, until }] }`, every reason it is out (`until`: ms since the epoch, the
 end of a pause or an ssh host's next recheck; null: until undone).
@@ -107,10 +124,10 @@ end of a pause or an ssh host's next recheck; null: until undone).
 quarantined or retired ssh host is not rechecked. Shards on it finish. A shard waiting for it is placed elsewhere at
 once. `box probe` still works on a paused idle box: check a host after OS updates, then `box resume`. A pause never
 deletes a box: a paused Boat box keeps its place under `boat.maxBoxes` (the pool's cost stays bounded), is not deleted
-to make room or after `stoppedDeleteHours`, is not in the warm target, and stops when idle as usual (a drain, the
-old `box drain` or an automatic one, still deletes it once free). `--for` ends it on its own (log: `box <name>:
+to make room or after `stoppedDeleteHours`, is not in the warm target, and stops when idle as usual (a drain, an
+old operator drain or an automatic one, still deletes it once free). `--for` ends it on its own (log: `box <name>:
 pause ended (paused for <n> min: <reason>)`); pausing a paused box sets its end and reason again. `box resume` of a
-box that is not paused says so and exits 0. Pauses are in `state/box-flags.json` and survive a restart. `box resume` also ends a drain made with the old `box drain`; it never removes an automatic drain.
+box that is not paused says so and exits 0. Pauses are in `state/box-flags.json` and survive a restart. `box resume` also ends an operator drain (made with `box drain` before v0.12.0); it never removes an automatic drain.
 
 **Reset.** `box reset <box>` clears one box's quarantine (a Boat box comes back as stopped, an ssh host as idle), its
 fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start
@@ -126,15 +143,16 @@ is killed, and after an install drain the installs (`node_modules`) of the drain
 (every repo's, for a drain that names none). This never runs while a shard of ours is on the host, and the host
 takes no shard until it passes (a failure is logged and tried again by the sweep each minute). A Boat box gets no
 cleanup. It only helps a Boat box that still has work: a Boat box with an automatic drain is deleted as soon as it
-is free, so `--drain` keeps it only when it runs before that. An operator drain (the old
-`box drain`) shows as a pause: `box resume` ends it. The reply's `drain` is the drain it removed (null: none). It is
+is free, so `--drain` keeps it only when it runs before that. An operator drain (made with `box drain` before
+v0.12.0) shows as a pause: `box resume` ends it. The reply's `drain` is the drain it removed (null: none). It is
 a new socket op (`resetDrain`), so an older server answers that it is older than the client (exit 70) and changes
-nothing. Use it instead of `box undrain`, which goes in a later release.
+nothing.
 
-The old names work until a later release, with their old output, after one note on stderr: `boxes` (now `box
-list`), `reset` (now `box reset --all`), `box drain` (now `box pause`; it keeps its old behavior: a Boat box is
-deleted once free, an ssh host is kept) and `box undrain` (now `box resume`, or `box reset <box> --drain` for an
-automatic drain; it removes any drain, also an automatic one).
+**Old names.** `boxes`, `reset`, `box drain` and `box undrain` are gone since v0.12.0 (Release B, #69). Each is an
+unknown command (exit 2) whose suggestion is the new name: `test-broker: unknown command 'boxes'. Did you mean 'box
+list'?` (`reset`: `box reset --all`; `box drain`: `box pause`; `box undrain`: `box resume`, or `box reset <box>
+--drain` for an automatic drain). The server still answers the old socket ops (`boxes`, `reset`, `drain`,
+`undrain`) for an older client.
 
 **Setup**
 
@@ -212,7 +230,7 @@ These work with the server down.
   or move that entry first (its billing is never dropped silently). A Boat box is refused (exit 1): the pool manages Boat boxes; `box pause` keeps one out. The
   host takes no new shard and goes once no shard of ours is on it (see "Reload").
 - `completion <shell>` prints a completion script for `bash`, `zsh` or `fish`, made from the command table: the
-  commands and subcommands (not the old names), each command's flags, the values of `completion`'s argument, box
+  commands and subcommands, each command's flags, the values of `completion`'s argument, box
   names for the `box` commands and suite names for `run` and `ask`. A value of a `<path>` flag (`--result-file`) and
   the command after `run … --` complete as files. Box names come from the server (the `boxes` op) only when it
   answers within 0.5 s; suite names from the `.test-broker.json` of the worktree you are in. Both come through the
@@ -322,7 +340,8 @@ none.
      shards; the new host is connected, cleaned and used only once the old one is free. Its speed starts again: the
      old machine's steal, timeouts, scores and probes do not count (`scoreFrom` in `box-flags.json`). The old
      machine's automatic drain (retire, hang, install) and slow mark go. What you set on the name stays: a pause, and
-     a drain made with the old `box drain`, so a host you paused to move it stays out until `box resume`.
+     an operator drain (made with `box drain` before v0.12.0), so a host you paused to move it stays out until
+     `box resume`.
    - **other fields** (`cpus`, `memGb`, `slots`, `fsync`, `pin`, `provider`): the next placement uses them. A host
      that shrank below the units in use takes no new shard until its use fits.
    - `ssh.mode` `off` → `on` or `trial`: every listed host is added; → `off`: every host is removed.
@@ -346,10 +365,10 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   kinds of `where` can come later (ssh). The web view's Live runs card shows them.
 - A repo opts in with `.test-broker.json` at its root (suites: `local` cpus/minCpus/memGb/locks, `remote` shards) and,
   for Boat, a remote script in the repo (`remote.remoteScript`).
-- `remote` in `.test-broker.json` is the new name of `boat` (v0.11), at the top level and in each suite: the same
-  shape and keys. `boat` is the old name; it is still read until a later release. One object with both is an error
-  (`set remote or boat, not both; boat is the old name`); an error names the key the file used. A script that reads
-  `.test-broker.json` itself must read both names.
+- `remote` in `.test-broker.json` is the key at the top level and in each suite. Its old name `boat` (read until
+  v0.12.0) is an error now, at the top level or in a suite: `.test-broker.json: "boat" is the old name of "remote"
+  (test-broker v0.12.0): rename it` (in a suite, the message names `.test-broker.json.suites.<suite>`). Rename the
+  key; the shape and the keys inside it are the same.
 - Box dependencies: test-broker installs nothing for the code under test. A pool box starts from Boat's plain image
   (it has Docker; sudo needs no password), and the repo's remote script installs what its tests need (apt packages,
   a browser, `just`, `uv`) in a bootstrap step. Boxes are reused, stopped, resumed, and shared by the repos of a pool,
@@ -654,9 +673,8 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   it is free), and the pool makes a new one when it needs one; an ssh host is kept and rechecked (ssh hosts,
   Recheck). `test-broker box reset <box> --drain` ends an automatic drain by hand (see CLI, End an automatic drain).
   On a Boat box it helps only while the box still has work: a drained Boat box is deleted as soon as it is free,
-  so once it is gone there is nothing to keep. The old
-  `test-broker box drain <box>` keeps its old behavior (a Boat box is deleted once free) and `box undrain` removes any
-  drain. Pauses and drains are in `state/box-flags.json`. `test-broker box list` lists every box
+  so once it is gone there is nothing to keep. An operator drain made with `box drain` before v0.12.0 shows as a
+  pause; `box resume` ends it. Pauses and drains are in `state/box-flags.json`. `test-broker box list` lists every box
   with its score, shards scored, slow time and why it is out, slowest first; `test-broker box show <box>` gives one box
   in detail; `status` shows each box's `speed`, `slow`, `drained` and `view`. No verb pins a suite to a box: boxes come
   and go, and speed ranking already prefers the fast ones.
@@ -718,13 +736,13 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   within 30s of the last one counted: one failure with it`. An I/O fault (a box's own fault) counts at once. No
   automatic recheck of a quarantined Boat box (a recheck would cost a resume): `test-broker box reset --all` still clears
   quarantine. A quarantined ssh host is rechecked on its own (see ssh hosts, Recheck).
-- The output of such a fallback has one `RESULT:` line, from the run here: `RESULT: LOCAL-PASS (local fallback; Boat
+- The output of such a fallback has one `RESULT:` line, from the run here: `RESULT: LOCAL-PASS (local fallback; remote
   run <run> not started)` (or `LOCAL-FAIL`), and the exit code is the run's. `LOCAL-` keeps a script that reads
-  `RESULT: PASS|FAIL` as a gate result from taking a local fallback for one (#31). The not-started Boat receipt says
-  `Boat run <run> not started: asking again without Boat` in place of its `RESULT: FAIL`, after its `not started:
-  <why>` line.
+  `RESULT: PASS|FAIL` as a gate result from taking a local fallback for one (#31); the result file says
+  `local-pass` or `local-fail`. The not-started receipt says `remote run <run> not started: asking again to run here`
+  in place of its `RESULT: FAIL`, after its `not started: <why>` line. (Before v0.12.0 these lines said `Boat run`.)
 - **A heavy suite does not fall back (#31).** When the suite is heavy (the steering class: `heavy` in the suite, else
-  learned from its past runs), the ask again without Boat answers busy: the client prints `Boat run <run> gave no
+  learned from its past runs), the ask again to run here answers busy: the client prints `remote run <run> gave no
   test result (not started, or box faults only), and this heavy suite does not run here instead: not run` and exits 75, with no `RESULT:` line. A heavy suite run
   here while the machine is busy gave test timeouts, and a false red on a gate run. `TEST_BROKER_LOCAL_FALLBACK=1`
   allows the fallback for one call.
@@ -775,8 +793,9 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   `state/seeds/`, the newest 3 per repo are kept). The wrapper puts it in the clone and moves the default branch forward to
   the base. The start deadline covers only placing and starting the boxes, and is held while a box hydrates (Boat's
   hydrate wait, up to 120 s, can be longer than the deadline; the shard then has 20 s more); a seed upload may take
-  600 s. When a Boat run does not start in time, `test-broker run` runs the command here; runs.db records that run's
-  Boat reason as `Boat run <id> not started`, not `--no-boat` (that reason is only the caller's flag).
+  600 s. When a remote run does not start in time, `test-broker run` runs the command here; runs.db records that
+  run's reason as `remote run <id> not started` (`Boat run <id> not started` before v0.12.0; `usage` reads both as
+  `remoteNotStarted`), not `--no-boat` (that reason is only the caller's flag).
   State: `~/.local/state/test-broker/`. Socket: `$XDG_RUNTIME_DIR/test-broker.sock`.
 - Install or update: `scripts/install.sh` from an unpacked release tarball (`test-broker-vX.Y.Z.tar.gz` on the
   GitHub release; no git clone) or from a clean checkout (no root; a user systemd unit). From a tarball it first
@@ -903,11 +922,11 @@ and `ssh.scpBin` need a restart).
   `recheckMaxReturns` (3) times in 24 h and out again is rechecked no more (log: `no more automatic rechecks`) until
   `test-broker box reset <host>` (or `--all`), which also starts its count again. `test-broker box list` shows
   `recheck in <n> min`. The count of returns is kept in memory: a restart of test-brokerd starts it again. A pause or
-  a drain made with the old `box drain` is never rechecked.
+  an operator drain (made with `box drain` before v0.12.0) is never rechecked.
 - **Retire.** A retire for speed drains a host as it does a Boat box, but it does not count in
   `speed.maxRetirePerDay` (that limit protects the Boat pool), and the recheck above brings the host back.
-- **Old drains.** `test-broker box drain ssh-<name>` (or `<name>`): no new shards; the host is kept (never deleted)
-  until `test-broker box resume` (or the old `box undrain`).
+- **Old drains.** An operator drain made with `box drain` before v0.12.0 (that command is gone): no new shards; the
+  host is kept (never deleted) until `test-broker box resume`.
 - **Probes and speed.** An idle host is probed over ssh like an idle Boat box (after `probeIdleSec`, then every
   `probeEveryMin`). Its probe score is against the Boat boxes with as many CPUs (8 CPUs: `large`; runs.db stores the
   probe's size as `ssh:large`). Its run score compares its shard times with the same shards on Boat boxes. Peers are
@@ -967,15 +986,14 @@ start. While Boat is off, no `gh` call is made for the repo gate.
 - Steering: the `budget` check reads Boat data only, so it is off while Boat is off. `sameTree`, `sameCode` and
   `perWorktree` work as with Boat.
 
-**Commands.** New text appears only with Boat off; with Boat on every line is as before.
+**Commands.** Some text differs with Boat off.
 
-- `ask`: `ssh hosts: <n> shard(s)` instead of `boat: …`, each shard `now on ssh host ssh-<name>` (every shard fits)
-  or `no box now (it would run here)`; no `pool:` or `budget:` line. With `ssh.mode` `trial`: `ssh.mode trial: a
+- `ask`: `ssh hosts: <n> shard(s)` instead of `remote: …`, each shard `now on ssh host ssh-<name>` (every shard fits)
+  or `no box now (it would run here)`; no `Boat pool:` or `Boat budget:` line. With `ssh.mode` `trial`: `ssh.mode trial: a
   share of the runs use the hosts (picked at the run)`. `--json`: the peek's `boat` has `boatOff: <why>` and
   `sshMode`.
-- `run`: the frozen lines do not change (they say `Boat run <id>` also for a run on ssh hosts). Two warn lines
-  differ when the server says `boatOff: true` in its answer: `running on ssh hosts: <id> (<n> shard(s)); Ctrl-C
-  cancels it` and `the remote run did not start in time; asking again to run here`.
+- `run`: the lines are the same with Boat on or off (`remote run <id>`, see CLI, Messages). The running line says
+  `running on ssh hosts: …` (the server's `boatOff: true`, or its `sshShards`).
 - `status`: with ssh hosts on, one line `remote: ssh hosts only (Boat off: <why>)`; no `Boat paused` line.
   `boat.enabled: true` with Boat off: `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)` (red
   on a terminal). Boat boxes that were up when Boat turned off: `warning: <n> Boat box(es) may still be up (they were
@@ -984,7 +1002,7 @@ start. While Boat is off, no `gh` call is made for the repo gate.
   `why`, `cause`, `keptRows`; `ssh`: `on`, `mode`, `hosts`). Read `providers.boat.on`, not `boat: null`, to know
   whether Boat is on.
 - `box list`: the hosts. Boat rows kept from a start with Boat on are not shown: `<n> Boat box row(s) not shown: Boat
-  is off` (`--json`: `hiddenBoatRows`; the old `boxes` leaves it out). They stay in `boxes.db`, with their pauses,
+  is off` (`--json`: `hiddenBoatRows`). They stay in `boxes.db`, with their pauses,
   drains and speed marks, for the next start with Boat on. `box show`, `pause`, `resume`, `reset` and `probe` on one
   of them: `no box <q> in the pool (Boat is off on this machine; its Boat boxes are not managed)`, exit 1.
 - **Boat boxes still up.** A Boat box that was up when Boat turned off runs until its ttl (Boat bills it). The server
