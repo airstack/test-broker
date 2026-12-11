@@ -139,7 +139,8 @@ test('ssh only, Boat off by the config: runs on the host, a held run (status, lo
     // a shard no host holds: the peek says none; a run goes here, and the why says so
     r = await cli(['ask', '--json', 'big'], m.env, m.work)
     assert.deepEqual(JSON.parse(r.out).peek.boat.shards.map((x: { how: string }) => x.how), ['none'])
-    r = await cli(['run', '--json', 'big', '--', 'true'], m.env, m.work)
+    // --force-load: the run here must not depend on this machine's real load (a busy dev box answers busy, 75)
+    r = await cli(['run', '--json', '--force-load', 'big', '--', 'true'], m.env, m.work)
     assert.equal(r.code, 0, r.out + r.err)
     const here = JSON.parse(r.out.split('\n')[0])
     assert.equal(here.decision, 'local')
