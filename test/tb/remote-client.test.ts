@@ -124,7 +124,7 @@ test('status text with no provider (boat null): as before; with boat.enabled tru
   const now = 60_000
   const none = { ...status(), boat: null }
   const before = statusText(none, now, false)
-  assert.match(before, /^runs and boxes: Boat is not set up on this machine\n$/m)
+  assert.match(before, /^runs and boxes: no remote boxes are set up on this machine \(Boat is off, no ssh hosts\)\n$/m)
   // a top-level providers with Boat off by config and no ssh host: nothing more
   assert.equal(statusText({ ...none, providers: prov(boatOffCfg, 0) }, now, false), before)
   const t = statusText({ ...none, providers: prov({ on: false, setting: 'on', why: 'no boat CLI on the PATH (boatBin: boat)', cause: 'missing', keptRows: 2 }, 0) }, now, false)
@@ -168,7 +168,7 @@ test('server status: "boat: off (<why>); ssh hosts: on (<n>)" and the FAIL and w
     r = await cliRun(['server', 'status'], { sock: s.sock })
     assert.match(r.out, /^boat: off \(no boat CLI on the PATH \(boatBin: boat\)\); ssh hosts: off$/m)
     assert.equal(r.out.match(/^FAIL: boat\.enabled is true, but Boat is off: no boat CLI/gm)?.length, 1)
-    assert.match(r.out, /^runs and boxes: Boat is not set up on this machine$/m)
+    assert.match(r.out, /^runs and boxes: no remote boxes are set up on this machine \(Boat is off, no ssh hosts\)$/m)
     // a status with no providers at all (an early build): the FAIL line from the hello
     st = { ...status(), boat: null }
     r = await cliRun(['server', 'status'], { sock: s.sock })
@@ -245,7 +245,7 @@ const boxesReply = (hidden?: number) => ({
   ...(hidden != null ? { hiddenBoatRows: hidden } : {}),
 })
 
-test('box list: the hidden Boat rows note when above 0; the old boxes alias strips hiddenBoatRows (its output exact)', async () => {
+test('box list: the hidden Boat rows note when above 0', async () => {
   let hidden: number | undefined
   const s = await fakeServer((r, send) => r.op === 'boxes' && send(boxesReply(hidden)))
   try {
@@ -255,19 +255,12 @@ test('box list: the hidden Boat rows note when above 0; the old boxes alias stri
     assert.match(r.out, /\n2 Boat box row\(s\) not shown: Boat is off\n$/)
     r = await cliRun(['box', 'list', '--json'], { sock: s.sock })
     assert.equal(JSON.parse(r.out).hiddenBoatRows, 2)
-    const aliasJson = await cliRun(['boxes', '--json'], { sock: s.sock })
-    const aliasText = await cliRun(['boxes'], { sock: s.sock })
     hidden = 0
     r = await cliRun(['box', 'list'], { sock: s.sock })
     assert.doesNotMatch(r.out, /not shown/)
-    // the alias: the same bytes as from a server that sends no hiddenBoatRows
     hidden = undefined
-    const oldJson = await cliRun(['boxes', '--json'], { sock: s.sock })
-    const oldText = await cliRun(['boxes'], { sock: s.sock })
-    assert.equal(aliasJson.out, oldJson.out)
-    assert.equal(aliasText.out, oldText.out)
-    assert.doesNotMatch(aliasJson.out, /hiddenBoatRows/)
-    assert.doesNotMatch(aliasText.out, /not shown/)
+    r = await cliRun(['box', 'list'], { sock: s.sock })
+    assert.doesNotMatch(r.out, /not shown/)
   } finally {
     await s.close()
   }
@@ -286,10 +279,17 @@ test('ask: with Boat off the peek names the ssh hosts (no pool or budget line), 
     send({ t: 'answer', answer: decision === 'local' ? { decision, local: { lease: 'peek', cpus: 2, locks: [] }, box, peek: p } : { decision, busy: { reasons: [], retryAfterSec: 30 }, box, peek: p } })
   })
   try {
-    // Boat on: today's text
+    // Boat on: the remote part (ssh hosts and Boat), then Boat's pool (v0.13.0, #69: provider-neutral labels)
     p = peek({ shards: [{ name: 'a', how: 'ssh', box: 'ssh-h1' }, { name: 'b', how: 'none', box: null }] })
     let r = await cliRun(['ask', 'all'], { sock: s.sock })
-    assert.equal(r.out, `local: 2 CPU(s)\n  box: 8 CPUs, load 7, 0 leased, 1 free, 10 GB mem available\nboat: 2 shard(s)\n  a: now on ssh host ssh-h1\n  b: no box now (it would run here)\n  pool: 0 busy, 0 idle, 0 starting, 0 stopped; 0 shard(s) waiting\n`)
+    assert.equal(r.out, `local: 2 CPU(s)\n  box: 8 CPUs, load 7, 0 leased, 1 free, 10 GB mem available\nremote: 2 shard(s)\n  a: now on ssh host ssh-h1\n  b: no box now (it would run here)\n  Boat pool: 0 busy, 0 idle, 0 starting, 0 stopped; 0 shard(s) waiting\n`)
+    // Boat on, busy here, every shard has a box: the remote boxes run it (exit 0)
+    decision = 'busy'
+    p = peek({ shards: [{ name: 'a', how: 'ssh', box: 'ssh-h1' }, { name: 'b', how: 'shared', box: 'tbx-1' }] })
+    r = await cliRun(['ask', 'all'], { sock: s.sock })
+    assert.equal(r.code, 0)
+    assert.match(r.out, /^ {2}\(busy here, but the remote boxes would run it now: a run goes to them\)$/m)
+    decision = 'local'
     // Boat off, every shard on a host; busy here: the ssh hosts run it (exit 0)
     decision = 'busy'
     p = peek({ boatOff: 'boat.enabled is false', shards: [{ name: 'a', how: 'ssh', box: 'ssh-h1' }, { name: 'b', how: 'ssh', box: 'ssh-h2' }] })
@@ -334,8 +334,8 @@ test('run: a server with Boat off says boatOff: the two warn lines name the ssh 
     const r = await cliRun(['run', 'all', '--', 'sh', '-c', 'echo here'], { sock: s.sock })
     assert.equal(r.code, 0)
     assert.equal(r.err, `test-broker: running on ssh hosts: ${run} (2 shard(s)); Ctrl-C cancels it\ntest-broker: the remote run did not start in time; asking again to run here\ntest-broker: running here with 2 CPU(s) (lease L-1)\n`)
-    // the frozen stdout lines, unchanged (Release B renames them, #69)
-    assert.equal(r.out, `\nFAIL a default 0s -\nBoat run ${run} not started: asking again without Boat\nhere\n\nRESULT: LOCAL-PASS (local fallback; Boat run ${run} not started)\n`)
+    // the stdout lines, provider-neutral since Release B (#69)
+    assert.equal(r.out, `\nFAIL a default 0s -\nremote run ${run} not started: asking again to run here\nhere\n\nRESULT: LOCAL-PASS (local fallback; remote run ${run} not started)\n`)
     assert.deepEqual(s.reqs[1].flags, { noBoat: true, fallbackOf: run })
   } finally {
     await s.close()

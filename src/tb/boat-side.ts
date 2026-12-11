@@ -772,7 +772,7 @@ export class BoatRuns implements BoatSide, Runs {
       this.record(() => this.d.usage!.setGit(id, g))
     })
     this.track(this.execute(run, o))
-    return { run: id, shards: shards.length }
+    return { run: id, shards: shards.length, sshShards: sshPicks.length }
   }
 
   /** The Boat part of an ask: the box sizes, the pool's gate, then packing or a box per shard. */

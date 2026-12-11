@@ -196,6 +196,30 @@ test('unknown command: a suggestion within 2 edits (paths, group words, aliases)
   assert.equal((await run(['zzzzzzzz'])).err, "tb: unknown command 'zzzzzzzz'\nRun 'tb --help' for the commands.\n")
 })
 
+test('a removed name (App.renamed): an unknown command whose suggestion is its new name, exit 2; a near miss too', async () => {
+  const app = { ...testApp(), renamed: { reset: 'box reset --all', 'box drain': 'box pause' } }
+  const go = async (argv: string[]) => {
+    const x = io()
+    seen.length = 0
+    return { code: await runCli(app, argv, x), out: x.o, err: x.e, ran: seen.length }
+  }
+  for (const [argv, err] of [
+    [['reset'], "tb: unknown command 'reset'. Did you mean 'box reset --all'?\nRun 'tb --help' for the commands.\n"],
+    [['reset', 'x'], "tb: unknown command 'reset'. Did you mean 'box reset --all'?\nRun 'tb --help' for the commands.\n"],
+    [['box', 'drain', 'devops2', '--reason', 'r'], "tb: unknown command 'box drain'. Did you mean 'box pause'?\nRun 'tb --help' for the commands.\n"],
+    [['help', 'box', 'drain'], "tb: unknown command 'box drain'. Did you mean 'box pause'?\nRun 'tb --help' for the commands.\n"],
+    [['box', 'drian', 'x'], "tb: unknown command 'box drian'. Did you mean 'box pause'?\nRun 'tb --help' for the commands.\n"],
+  ] as const) {
+    const r = await go([...argv])
+    assert.deepEqual([r.code, r.out, r.err, r.ran], [2, '', err, 0], argv.join(' '))
+  }
+  const j = await go(['--json', 'reset'])
+  assert.deepEqual([j.code, JSON.parse(j.out)], [2, { error: "unknown command 'reset'. Did you mean 'box reset --all'?" }])
+  // a renamed name is never a command, nor in the help
+  const h = await go(['--help'])
+  assert.doesNotMatch(h.out, /drain|reset/)
+})
+
 test('standard parsing: flags, values, multiple, positionals, --, and our own errors', async () => {
   const ok = await run(['box', 'pause', 'devops2', '--for', '2h', '--reason=OS updates', '-t', 'a', '--tag', 'b'])
   assert.equal(ok.code, 0)

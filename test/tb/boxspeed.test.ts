@@ -102,9 +102,9 @@ test('config: boat.speed and a suite\'s avoidSlow are checked', () => {
   assert.throws(() => parseMachineConfig({ boat: { speed: { timeoutFails: 0 } } }), MachineConfigError)
   assert.throws(() => parseMachineConfig({ boat: { speed: { nope: 1 } } }), /unknown key "nope"/)
   assert.throws(() => parseMachineConfig({ boat: { speed: { minSamples: 50, window: 40 } } }), /minSamples/)
-  const doc = (avoidSlow: unknown) => ({ boat: { remoteScript: 'r.sh' }, suites: { e2e: { local: { cpus: 2 }, boat: { avoidSlow, shards: [{ name: 'a', args: [] }] } } } })
+  const doc = (avoidSlow: unknown) => ({ remote: { remoteScript: 'r.sh' }, suites: { e2e: { local: { cpus: 2 }, remote: { avoidSlow, shards: [{ name: 'a', args: [] }] } } } })
   assert.equal(parseRepoConfig(doc(true), '/w').suites.e2e.boat!.avoidSlow, true)
-  assert.equal(parseRepoConfig({ boat: { remoteScript: 'r.sh' }, suites: { e2e: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', args: [] }] } } } }, '/w').suites.e2e.boat!.avoidSlow, false)
+  assert.equal(parseRepoConfig({ remote: { remoteScript: 'r.sh' }, suites: { e2e: { local: { cpus: 2 }, remote: { shards: [{ name: 'a', args: [] }] } } } }, '/w').suites.e2e.boat!.avoidSlow, false)
   assert.throws(() => parseRepoConfig(doc('yes'), '/w'), RepoConfigError)
 })
 

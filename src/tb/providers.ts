@@ -15,9 +15,10 @@ export function boatSetting(cfg: MachineConfig): BoatSetting {
   return cfg.boat.enabled === true ? 'on' : 'auto'
 }
 
-/** the answer when there is no remote provider (no Boat side, or Boat off and no ssh host): every remote op's error,
- *  the why of a run here, the `status` text, and what `usage` classifies as `remoteNotSetUp`. One text: they match it */
-export const NOT_SET_UP = 'Boat is not set up on this machine'
+/** the answer when there is no remote provider at all (Boat off, no ssh host on): an ask's why, the remote ops' error,
+ *  `status`'s line. Before v0.13.0 (Release B, #69) it was OLD_NOT_SET_UP, which runs.db may still hold */
+export const NOT_SET_UP = 'no remote boxes are set up on this machine (Boat is off, no ssh hosts)'
+export const OLD_NOT_SET_UP = 'Boat is not set up on this machine'
 
 /** setting 'on' and Boat off: the state `status` and `doctor` show as a fail */
 export const boatFail = (b: BoatState) => b.setting === 'on' && !b.on

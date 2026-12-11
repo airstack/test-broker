@@ -31,7 +31,7 @@ Not in scope:
 - a queue (waits) for busy ssh hosts (#82), ssh hosts as each other's speed peers (#83), time estimates from ssh
   shards (#84)
 - turning Boat on or off without a restart (#85; section 4)
-- new names: the `Boat run <id>` wording of the frozen lines and the shared settings under `boat.*` (Release B, #69)
+- new names: the `Boat run <id>` wording of the frozen lines and the shared settings under `boat.*` (Release B, #69: it renamed the wording, v0.13.0; the shared `boat.*` settings stay where they are for now)
 
 ## 2. The architecture change
 
@@ -264,8 +264,8 @@ New text appears only when Boat is off. With Boat on, every line below is as tod
 | Command | ssh only |
 |---|---|
 | `ask` | The peek (`peek()`). A run is all ssh or not remote, so: every shard fits on a host (mode `on`): each `ssh` (`now on ssh host ssh-<name>`); else **every** shard `none` (`no box now (it would run here)`). `ssh.mode trial`: every shard `none`, and one more text line `ssh.mode trial: a share of the runs use the hosts (picked at the run)`. `pool` all zeros; `budget` null; new fields `boatOff: <why>` and `sshMode` (the server's `ssh.mode`: the client prefers it to its own config for the trial line). The text says `ssh hosts: <n> shard(s)` instead of `boat: …`, and has no `pool:` or `budget:` line. Exit code by `askExit`, unchanged. |
-| `run` | Shards that fit go to the hosts; else the run goes here (a lease), or exit 75 busy, or 76 advised, as today. Every section 3.1 line of CLI v1 stays byte-for-byte (they say `Boat run <id>` also for a run on ssh hosts; Release B renames, operator decision 6). The `boat` answer gets a new field `boatOff: true` **only from a server with Boat off**; then two warn lines that are not frozen say `running on ssh hosts: <id> (<n> shard(s)); Ctrl-C cancels it` and `the remote run did not start in time; asking again to run here`. Without the field (Boat on, or an older server) the lines are today's `running on Boat: …` and `Boat did not start in time; asking again without Boat`. |
-| `status` | `--json`: `boat` is an object (it was null with Boat off; it stays null with no provider, 2.5): the same fields, `starts` null, `warm` `[]`, `outage` and `auth` at rest. `providers` (2.6) is a field at the **top level** of the `status` reply (`status.providers`, beside `box`, `leases` and `boat`), present whenever the server knows it, also when `boat` is null (no provider; the operator's decision at the PR 2 review). Text: the runs and boxes as with Boat; no `Boat paused` line; with ssh hosts on, one line `remote: ssh hosts only (Boat off: <why>)`. The `FAIL` and `warning` lines below print also with no provider (after `runs and boxes: Boat is not set up on this machine`). `boatFail`: a line `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)`, red on a TTY. `keptRows` > 0: `warning: <n> Boat box(es) may still be up (they were up when Boat turned off)`. |
+| `run` | Shards that fit go to the hosts; else the run goes here (a lease), or exit 75 busy, or 76 advised, as today. Every section 3.1 line of CLI v1 stayed byte-for-byte in this release (they said `Boat run <id>` also for a run on ssh hosts; Release B, v0.13.0, renamed them: CLI v1 spec §3.1, operator decision 6). The `boat` answer gets a new field `boatOff: true` **only from a server with Boat off**; then two warn lines that are not frozen say `running on ssh hosts: <id> (<n> shard(s)); Ctrl-C cancels it` and `the remote run did not start in time; asking again to run here`. Without the field (Boat on, or an older server) the lines were `running on Boat: …` and `Boat did not start in time; asking again without Boat` until Release B (v0.13.0), which names where the shards run (CLI v1 §3.1). |
+| `status` | `--json`: `boat` is an object (it was null with Boat off; it stays null with no provider, 2.5): the same fields, `starts` null, `warm` `[]`, `outage` and `auth` at rest. `providers` (2.6) is a field at the **top level** of the `status` reply (`status.providers`, beside `box`, `leases` and `boat`), present whenever the server knows it, also when `boat` is null (no provider; the operator's decision at the PR 2 review). Text: the runs and boxes as with Boat; no `Boat paused` line; with ssh hosts on, one line `remote: ssh hosts only (Boat off: <why>)`. The `FAIL` and `warning` lines below print also with no provider (after `runs and boxes: <NOT_SET_UP>`, whose text Release B changed to `no remote boxes are set up on this machine (Boat is off, no ssh hosts)`). `boatFail`: a line `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)`, red on a TTY. `keptRows` > 0: `warning: <n> Boat box(es) may still be up (they were up when Boat turned off)`. |
 | `logs`, `cancel` | Work on ssh runs (the server now has `Runs` whenever a provider is on). |
 | `box list` | The hosts, as today. The `boxes` reply gets a new field `hiddenBoatRows: number`, only from a server with Boat off (absent with Boat on: that reply is as before); the text adds `<n> Boat box row(s) not shown: Boat is off` when it is above 0. The old `boxes [--json]` alias strips `hiddenBoatRows` as it strips `view` (`cmd/box.ts`, `cmdBoxes`), so its output stays exact. |
 | `box show`, `pause`, `resume`, `reset <box>` / `--all`, `probe` | Work on hosts, as today. A hidden Boat box: `no box <q> in the pool (Boat is off on this machine; its Boat boxes are not managed)`, exit 1. |
@@ -423,7 +423,7 @@ Some `boat.*` keys apply to ssh hosts too. The docs list them under "ssh hosts" 
 - Boat only: `maxBoxes`, `startsReserve`, `idleStopMin`, `shortIdleMin`, `hintTtlMin`, `maxWaitSec`,
   `stoppedDeleteHours`, `ttlSec`, `sizes`, `outageFails`, `outageWindowMin`, `outagePauseMin`, `owners`
 
-Moving the shared keys to a `remote` object is Release B work (#69).
+Moving the shared keys to a `remote` object was planned for Release B (#69); Release B (v0.13.0) left them under `boat.*`: later work.
 
 ### 6.4 The `gh` calls that stay
 
@@ -519,7 +519,7 @@ The operator settled the open questions of rev 1:
 4. ssh hosts as each other's speed peers: later, #83. With no Boat, a host is never slow by score; steal and
    timeout failures still mark it.
 5. Time estimates from ssh shards: later, #84. `ask` shows no run time for an ssh shard until then.
-6. The `Boat run <id>` wording of the frozen lines waits for Release B (#69).
+6. The `Boat run <id>` wording of the frozen lines waits for Release B (#69). Done in v0.13.0: `remote run <id>`, and the running line names where the shards started (CLI v1 spec §3.1).
 7. `boat.enabled: true` with a failing CLI: the server starts with Boat off; `doctor`, `status`, `server status` and
    the web view show a FAIL (6.1, 6.2, 3.2, 3.4).
 8. Turning Boat on by reload: later, #85. Boat on ↔ off stays restart-only (section 4).

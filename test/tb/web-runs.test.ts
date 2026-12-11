@@ -112,7 +112,7 @@ test('live runs: leases and Boat runs in one list, newest first; state from the 
   assert.equal(l1.branch, 'feat')
   assert.deepEqual(l1.where, { kind: 'local', host: 'devops1', cpus: 4 })
   assert.deepEqual(l1.open, { kind: 'run', run: 'L-1-abc' })
-  assert.match(runs.find((r) => r.id === 'L-2-abd')!.detail, /Boat run tb-009-x did not start/)
+  assert.match(runs.find((r) => r.id === 'L-2-abd')!.detail, /remote run tb-009-x did not start/)
   assert.equal(runs.find((r) => r.id === 'tb-003')!.detail, 'its box starts')
   const b1 = runs.find((r) => r.id === 'tb-001')!
   assert.deepEqual(b1.open, { kind: 'log', run: 'tb-001' })

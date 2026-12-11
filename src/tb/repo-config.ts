@@ -14,7 +14,7 @@ export const REPO_CONFIG_FILE = '.test-broker.json'
  * memMb is always set (memGb, else 4 GB a unit). With packing, a box holds shards while both their units (CPUs) and
  * their memMb fit; the box size must hold both (`boxUnits`).
  */
-/** a shard waits for a busy box at most this long by default (`boat.maxWaitSec`); the most a repo may set */
+/** a shard waits for a busy box at most this long by default (`remote.maxWaitSec`); the most a repo may set */
 export const DEFAULT_MAX_WAIT_SEC = 60
 export const MAX_WAIT_SEC = 900
 export type BoatShard = { name: string; size: string | null; units: number; memMb: number; args: string[]; passArgs: boolean }
@@ -50,9 +50,13 @@ export type RepoConfig = {
 export type ExtraRepo = { name: string; repo: string; ref: { sha: string } | { file: string; key: string[] } }
 
 export class RepoConfigError extends Error {}
+/** a repo config with the old key `boat` (Release B, #69): the tree is older than the rename. `run` fails closed on it
+ *  (exit 2, nothing runs), not the fail-open direct run of other config errors: a stale tree's gate must not run a
+ *  whole suite here with no lease */
+export class BoatKeyError extends RepoConfigError {}
 
 /**
- * The caller's env vars a Boat run passes to the box: the repo's `boat.passEnv` names that are set in `env` (an empty
+ * The caller's env vars a remote run passes to the box: the repo's `remote.passEnv` names that are set in `env` (an empty
  * value is passed; an unset name is not). Anything else in `env` is dropped: the allow-list keeps secrets off the box.
  */
 export function pickPassEnv(cfg: RepoConfig, env: Record<string, string | undefined> | undefined): Record<string, string> {
@@ -158,25 +162,25 @@ function boat(v: unknown, where: string): SuiteBoat | null {
   }
 }
 
-/** the key an object uses for its remote part: `remote`, or the old name `boat` (both: an error); null: neither */
-function remoteKey(o: Record<string, unknown>, where: string): 'remote' | 'boat' | null {
-  const r = o.remote !== undefined
-  const b = o.boat !== undefined
-  if (r && b) throw new RepoConfigError(`${where}: set remote or boat, not both; boat is the old name`)
-  return r ? 'remote' : b ? 'boat' : null
+/** the version that removed the old key `boat` (Release B, #69) */
+export const BOAT_KEY_REMOVED_IN = 'v0.13.0'
+
+/** `boat`, the old name of `remote` (#68), is gone since Release B (#69): a file that still has it fails, naming the fix */
+function noBoatKey(o: Record<string, unknown>, where: string): void {
+  if (Object.hasOwn(o, 'boat')) throw new BoatKeyError(`${where}: "boat" is the old name of "remote" (test-broker ${BOAT_KEY_REMOVED_IN}): rename it`)
 }
 
 export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_FILE): RepoConfig {
   if (!isObj(doc)) throw new RepoConfigError(`${file}: must be a JSON object`)
-  only(doc, ['remote', 'boat', 'suites', 'advice'], file)
+  noBoatKey(doc, file)
+  only(doc, ['remote', 'suites', 'advice'], file)
   const adviceOk = (a: unknown) => a === undefined || (typeof a === 'string' && !!a.trim() && a.length <= 2000)
   if (!adviceOk(doc.advice)) throw new RepoConfigError(`${file}.advice: must be text, at most 2000 characters`)
+  // the parsed field keeps its old name (`boat`): an internal name, not the file's key
   let b: RepoConfig['boat'] = null
-  // `remote` (#68), or its old name `boat`: the same shape; messages name the key the file used
-  const topKey = remoteKey(doc, file)
-  const top = topKey ? doc[topKey] : undefined
-  if (topKey && top !== undefined) {
-    const k = `${file}.${topKey}`
+  const top = doc.remote
+  if (top !== undefined) {
+    const k = `${file}.remote`
     if (!isObj(top)) throw new RepoConfigError(`${k}: must be an object with remoteScript`)
     only(top, ['pool', 'environment', 'remoteScript', 'artifacts', 'extraRepos', 'maxWaitSec', 'infraExitCodes', 'passEnv', 'ssh'], k)
     if (top.ssh !== undefined && typeof top.ssh !== 'boolean') throw new RepoConfigError(`${k}.ssh: must be true or false`)
@@ -207,12 +211,12 @@ export function parseRepoConfig(doc: unknown, root: string, file = REPO_CONFIG_F
     const w = `${file}.suites.${name}`
     if (!NAME_RE.test(name)) throw new RepoConfigError(`${w}: suite names must match ${NAME_RE}`)
     if (!isObj(s)) throw new RepoConfigError(`${w}: must be an object with local (and remote)`)
-    only(s, ['local', 'remote', 'boat', 'heavy', 'advice'], w)
+    noBoatKey(s, w)
+    only(s, ['local', 'remote', 'heavy', 'advice'], w)
     if (!adviceOk(s.advice)) throw new RepoConfigError(`${w}.advice: must be text, at most 2000 characters`)
     if (s.heavy !== undefined && typeof s.heavy !== 'boolean') throw new RepoConfigError(`${w}.heavy: must be true or false (leave it out to learn it from past runs)`)
-    const sk = remoteKey(s, w) ?? 'remote'
-    const sb = boat(s[sk], `${w}.${sk}`)
-    if (sb && !b) throw new RepoConfigError(`${w}.${sk}: needs the top-level ${sk} (remoteScript)`)
+    const sb = boat(s.remote, `${w}.remote`)
+    if (sb && !b) throw new RepoConfigError(`${w}.remote: needs the top-level remote (remoteScript)`)
     suites[name] = { name, local: local(s.local, `${w}.local`), boat: sb, heavy: typeof s.heavy === 'boolean' ? s.heavy : null, advice: typeof s.advice === 'string' ? s.advice.trim() : null }
   }
   return { root, boat: b, suites, advice: typeof doc.advice === 'string' ? doc.advice.trim() : null }

@@ -200,7 +200,7 @@ function leaseRow(l: StatusLease, now: number): LiveRow {
   const where = { ...(l.where ?? { kind: 'local' }), cpus: l.cpus }
   const parts = [`${l.cpus} CPU${l.cpus === 1 ? '' : 's'}`]
   if (l.locks?.length) parts.push(`locks ${l.locks.join(', ')}`)
-  if (l.fallbackOf) parts.push(`Boat run ${l.fallbackOf} did not start: its result is LOCAL-PASS or LOCAL-FAIL`)
+  if (l.fallbackOf) parts.push(`remote run ${l.fallbackOf} did not start: its result is LOCAL-PASS or LOCAL-FAIL`)
   return {
     id: l.runId ?? l.id, repo: l.repo, worktree: shortTree(l.root), branch: l.branch ?? null, suite: l.suite, where, state: l.fallbackOf ? 'fallback' : 'running',
     sinceSec: since(l.since, now), detail: parts.join('; '), open: l.runId ? { kind: 'run', run: l.runId } : null,

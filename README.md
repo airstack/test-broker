@@ -154,11 +154,11 @@ should set `boat.enabled: true` (see [Boat](#boat-optional)).
 
 | code | meaning |
 |---|---|
-| the command's code | the command ran (here or on Boat) and ended with this code |
+| the command's code | the command ran (here or on remote boxes) and ended with this code |
 | 75 | busy: nothing ran; the message says why |
 | 76 | steered off: a heavy run that the repo's policy advises against now (Boat budget). Set `TEST_BROKER_CONFIRM="<why>"` to run it anyway |
 
-A script or agent should not parse the output. Ask for a result file instead:
+A script or agent should not parse the output: its text may change in any release. Ask for a result file instead:
 
 ```bash
 test-broker run --result-file /tmp/unit.json unit -- npm test
@@ -168,8 +168,9 @@ It is one JSON object (`test-broker-result/1`) with the `outcome` (`pass`, `fail
 `exitCode` and the run's id. See [the result file](docs/test-broker.md#cli). `TEST_BROKER_RESULT_FILE=<path>` does
 the same. `--here` runs the suite on this machine only, never on remote boxes.
 
-If a Boat run cannot start (for example during a Boat outage), `run` asks again without Boat and runs the suite
-here. If the daemon is down, `run` runs the command directly, with a warning. If the daemon does not answer in 60 seconds,
+If a remote run cannot start (for example during a Boat outage, or with every ssh host busy), `run` asks again to
+run the suite here, and ends with `RESULT: LOCAL-PASS` or `LOCAL-FAIL` (the result file: `local-pass`,
+`local-fail`). A heavy suite does not run here then: it exits 75 (`no-result`). If the daemon is down, `run` runs the command directly, with a warning. If the daemon does not answer in 60 seconds,
 `run` runs the command with `TEST_BROKER_CPUS` at a quarter of the machine.
 
 ## Commands
@@ -216,10 +217,9 @@ Options: --json  --no-color  -h, --help  -V, --version
 ```
 
 `test-broker help <command>` (or `<command> --help`) prints its options, examples and exit codes. `test-broker
---version` prints the installed release. The old names `boxes`, `reset`, `box drain` and `box undrain` still work,
-with their old output, until a later release (`box drain` keeps its old behavior: a Boat box is deleted once free;
-`box pause` never deletes a box). In place of `box undrain`: `box resume`, or `box reset <box> --drain` for an
-automatic drain (retire, hang, install).
+--version` prints the installed release. The old names `boxes`, `reset`, `box drain` and `box undrain` are gone
+since v0.13.0: each is an unknown command (exit 2) that names its new one (`box list`, `box reset --all`, `box pause`,
+`box resume`). For an automatic drain (retire, hang, install), use `box reset <box> --drain`.
 
 ## Boat (optional)
 
@@ -242,7 +242,8 @@ use Boat:
    `"auto"`, stays quiet: Boat is on when the `boat` CLI answers at the start, else off. `false` turns Boat off with
    no `boat` call at all.
 3. In the repo, add a `remote` block to `.test-broker.json` (at the top level, and in each suite that runs on
-   boxes) and a remote script that runs one shard on a box. `boat` is the old name of `remote`; it still works. See
+   boxes) and a remote script that runs one shard on a box. (`boat`, the old name of `remote`, is an error since v0.13.0:
+   rename it.) See
    [examples/.test-broker.json](examples/.test-broker.json) and the remote script contract in
    [DEVELOPMENT.md](DEVELOPMENT.md#the-remote-script-contract).
 4. Run `test-broker server install` again (it puts `boat` and `gh` on the service's `PATH`), then
@@ -322,7 +323,7 @@ route that changes anything.
 - The Live runs card shows this machine's live runs: local runs (leases) and Boat runs, newest first. Each row
   has where it runs (`local · <host> (N CPUs)`, or `boat · <box>`; a Boat run with many shards expands to shard →
   box), how long it has run, and its state: starting (a box starts), waiting (for a busy box), running, or
-  fallback (a local run after its Boat run did not start: its result is LOCAL-PASS or LOCAL-FAIL). A click on a
+  fallback (a local run after its remote run did not start: its result is LOCAL-PASS or LOCAL-FAIL). A click on a
   Boat run opens its log; a click on a local run opens the run. The line above the table counts the runs and
   shows the CPUs leased and the load here: a high load with few leased CPUs comes from outside test-broker.
   Finished runs are in the runs table below.

@@ -1,19 +1,19 @@
-// The compatibility contract of CLI v1, Release A (spec §3): run's argv and its frozen lines (exact text and
-// stream, never styled, also with FORCE_COLOR=1), the old names' output byte-for-byte against the code before v1,
-// the old ops against the new server, and the exports of cli.ts. A fake server speaks the socket protocol, so each
-// answer is exact.
+// The compatibility contract of CLI v1, Release B (spec §3): run's argv and its lines (exact text and stream, never
+// styled, also with FORCE_COLOR=1), the old names as unknown commands that name the new ones, the old ops against the
+// new server (old clients still send them), and the exports of cli.ts. A fake server speaks the socket protocol, so
+// each answer is exact.
 import '../tmp-root.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { createConnection, createServer, type Server } from 'node:net'
 import { join } from 'node:path'
 import { makeOrigin, tmp } from '../harness.ts'
 import * as cli from '../../src/tb/cli.ts'
 import { parseFlags } from '../../src/tb/cmd/common.ts'
-import { askArgv, runPrescan } from '../../src/tb/cmd/run.ts'
-import { noteText } from '../../src/tb/cmd/box.ts'
+import { askArgv, runningLine, runPrescan } from '../../src/tb/cmd/run.ts'
+import { NOT_SET_UP } from '../../src/tb/providers.ts'
 import { adviceText } from '../../src/tb/steer.ts'
 import { BrokerServer, type Runs } from '../../src/tb/server.ts'
 import { Broker } from '../../src/tb/broker.ts'
@@ -21,8 +21,6 @@ import { MACHINE_DEFAULTS } from '../../src/tb/machine-config.ts'
 
 const REPO = join(import.meta.dirname, '..', '..')
 const BIN = join(REPO, 'bin', 'test-broker')
-/** the last release before CLI v1 (v0.10.0, on main): the old code paths the aliases are pinned against */
-const BASE = 'b8a16079fcae48fdf550238f2ed19c81f6185dc2'
 const ESC = '\x1b'
 
 type Reply = (req: Record<string, unknown>, send: (o: unknown) => void, n: number) => unknown
@@ -109,7 +107,7 @@ test('run frozen lines: busy (75), with --json the answer first on stdout; never
     assert.equal(r.err, [
       'test-broker: busy — not started. Retry in about 30s, ask with fewer --cpus, or run the direct command.',
       'test-broker:   load: 1 CPU(s) free, the suite needs at least 2',
-      'test-broker:   boat: no box',
+      'test-broker:   remote: no box',
       'test-broker:   box: 8 CPUs, load 7, 0 leased, 1 free, 10 GB mem available',
       '',
     ].join('\n'))
@@ -131,8 +129,9 @@ test('run frozen lines: advised (76) prints the advice text as is on stderr', as
   }
 })
 
-const runEvents = (run: string, send: (o: unknown) => void, done: { code: number; receipt: string; notStarted?: boolean }) => {
-  send({ t: 'answer', answer: { decision: 'boat', boat: { run, shards: 2, follow: `test-broker logs ${run} -f` }, box } })
+/** a remote run's answer and events; `where`: fields of the answer's boat part (sshShards, boatOff) */
+const runEvents = (run: string, send: (o: unknown) => void, done: { code: number; receipt: string; notStarted?: boolean }, where: object = {}) => {
+  send({ t: 'answer', answer: { decision: 'boat', boat: { run, shards: 2, ...where, follow: `test-broker logs ${run} -f` }, box } })
   send({ t: 'run', run, event: { t: 'state', shard: 'a', state: 'running' } })
   send({ t: 'run', run, event: { t: 'log', shard: 'a', data: 'one\n\x1b[32mgreen\x1b[0m\ntwo' } })
   send({ t: 'run', run, event: { t: 'log', shard: 'b', data: 'b1\n' } })
@@ -142,15 +141,24 @@ const runEvents = (run: string, send: (o: unknown) => void, done: { code: number
 
 test('run frozen lines: remote output prefixed [<shard>], unchanged; the receipt; the run\'s exit code', async () => {
   const receipt = 'PASS a default 12s ssh-devops2\nFAIL b default 3s tbx-1\nRESULT: FAIL'
-  const s = await fakeServer((r, send) => r.op === 'ask' && runEvents('tb-1-abc', send, { code: 1, receipt }))
+  const s = await fakeServer((r, send) => r.op === 'ask' && runEvents('tb-1-abc', send, { code: 1, receipt }, { sshShards: 1 }))
   try {
     const r = await cliRun(['run', 'all', '--', 'true'], { sock: s.sock })
     assert.equal(r.code, 1)
     assert.equal(r.out, `[a] one\n[a] \x1b[32mgreen\x1b[0m\n[b] b1\n[a] two parts\n[a] last-no-newline\n\n${receipt}\n`)
-    assert.equal(r.err, 'test-broker: running on Boat: tb-1-abc (2 shard(s)); Ctrl-C cancels it\ntest-broker: [a] running\n')
+    assert.equal(r.err, 'test-broker: running on ssh hosts and Boat: tb-1-abc (2 shard(s): 1 on ssh hosts, 1 on Boat); Ctrl-C cancels it\ntest-broker: [a] running\n')
   } finally {
     await s.close()
   }
+})
+
+test('run: the running line names where the shards run (v0.13.0, #69): Boat, ssh hosts, both, or remote boxes (an older server)', () => {
+  const line = (o: object) => runningLine({ run: 'tb-1', shards: 3, ...o })
+  assert.equal(line({ sshShards: 0 }), 'running on Boat: tb-1 (3 shard(s)); Ctrl-C cancels it')
+  assert.equal(line({ sshShards: 3 }), 'running on ssh hosts: tb-1 (3 shard(s)); Ctrl-C cancels it')
+  assert.equal(line({ sshShards: 2 }), 'running on ssh hosts and Boat: tb-1 (3 shard(s): 2 on ssh hosts, 1 on Boat); Ctrl-C cancels it')
+  assert.equal(line({ boatOff: true }), 'running on ssh hosts: tb-1 (3 shard(s)); Ctrl-C cancels it')
+  assert.equal(line({}), 'running on remote boxes: tb-1 (3 shard(s)); Ctrl-C cancels it')
 })
 
 test('run frozen lines: a remote run not started runs here: the receipt\'s RESULT replaced, then RESULT: LOCAL-PASS / LOCAL-FAIL', async () => {
@@ -163,8 +171,8 @@ test('run frozen lines: a remote run not started runs here: the receipt\'s RESUL
     try {
       const r = await cliRun(['run', 'all', '--', 'sh', '-c', `echo here cpus=$TEST_BROKER_CPUS lease=$TEST_BROKER_LEASE; exit ${code}`], { sock: s.sock })
       assert.equal(r.code, code)
-      assert.equal(r.out, `[a] one\n[a] \x1b[32mgreen\x1b[0m\n[b] b1\n[a] two parts\n[a] last-no-newline\n\nFAIL a default 0s -\nBoat run tb-2-xyz not started: asking again without Boat\nhere cpus=2 lease=L-1\n\nRESULT: LOCAL-${word} (local fallback; Boat run tb-2-xyz not started)\n`)
-      assert.equal(r.err, 'test-broker: running on Boat: tb-2-xyz (2 shard(s)); Ctrl-C cancels it\ntest-broker: [a] running\ntest-broker: Boat did not start in time; asking again without Boat\ntest-broker: running here with 2 CPU(s) (lease L-1)\n')
+      assert.equal(r.out, `[a] one\n[a] \x1b[32mgreen\x1b[0m\n[b] b1\n[a] two parts\n[a] last-no-newline\n\nFAIL a default 0s -\nremote run tb-2-xyz not started: asking again to run here\nhere cpus=2 lease=L-1\n\nRESULT: LOCAL-${word} (local fallback; remote run tb-2-xyz not started)\n`)
+      assert.equal(r.err, 'test-broker: running on remote boxes: tb-2-xyz (2 shard(s)); Ctrl-C cancels it\ntest-broker: [a] running\ntest-broker: the remote run did not start in time; asking again to run here\ntest-broker: running here with 2 CPU(s) (lease L-1)\n')
       assert.deepEqual(s.reqs[1].flags, { noBoat: true, fallbackOf: 'tb-2-xyz' })
       assert.deepEqual(s.reqs[2], { op: 'done', lease: 'L-1', code })
     } finally {
@@ -182,7 +190,7 @@ test('run frozen lines: a heavy suite with no result: the no-result line, exit 7
     const r = await cliRun(['run', 'all', '--', 'echo', 'LOCAL'], { sock: s.sock })
     assert.equal(r.code, 75)
     assert.doesNotMatch(r.out, /LOCAL|^RESULT/m)
-    assert.ok(r.err.includes('\ntest-broker: Boat run tb-3-q gave no test result (not started, or box faults only), and this heavy suite does not run here instead: not run. Ask again in about 60s.\n'), r.err)
+    assert.ok(r.err.includes('\ntest-broker: remote run tb-3-q gave no test result (not started, or box faults only), and this heavy suite does not run here instead: not run. Ask again in about 60s.\n'), r.err)
   } finally {
     await s.close()
   }
@@ -211,7 +219,7 @@ test('ask --json: the answer object, unchanged, as the first stdout line; ask an
     const t = await cliRun(['status'], { sock: s.sock, env: { FORCE_COLOR: '', NO_COLOR: '1' } })
     assert.equal(t.code, 0)
     assert.match(t.out, /^server: up \(an older server: no version\)\nhere: 8 CPUs, load 7/)
-    assert.match(t.out, /runs and boxes: Boat is not set up on this machine\n$/)
+    assert.match(t.out, /runs and boxes: no remote boxes are set up on this machine \(Boat is off, no ssh hosts\)\n$/)
     const bad = await cliRun(['ask', '--bogus', 'unit'], { sock: s.sock })
     assert.deepEqual([bad.code, bad.err], [2, 'test-broker: unknown option --bogus\n'])
   } finally {
@@ -252,7 +260,7 @@ test('run\'s help lists -f/--follow (#78), and still hides --no-boat', async () 
   assert.doesNotMatch(h.out, /--no-boat/)
 })
 
-// ---- the old names, against the code before v1
+// ---- the boxes group; the old names are gone (Release B, #69)
 
 const BOXES = {
   speed: { mode: 'retire', slowAt: 1.4, clearAt: 1.25, retireAfterMin: 120, maxRetirePerDay: 2, minSamples: 10, stealSlowPct: 15 },
@@ -262,82 +270,49 @@ const BOXES = {
     { name: 'ssh-devops2', env: 'ssh', size: 'ssh', state: 'quarantined', lastRepo: null, score: null, samples: 0, slow: false, probe: null, probedMin: null, probing: true, slowMin: null, drain: null, infraFails: 3, steal: null, kind: 'ssh', host: 'devops2', units: 4, unitsUsed: 0, memMb: 8192, memUsedMb: 0, slots: 2, down: { min: 4, why: 'no route' }, recheck: { inMin: 7 } },
   ],
 }
-const withView = {
-  ...BOXES,
-  boxes: BOXES.boxes.map((b) => ({ ...b, view: { shown: 'x', db: b.state, out: [] } })),
-}
-
-let oldBin: string | null | undefined
-/** the client as it was before CLI v1 (null: the commit is not in this clone) */
-function oldClient(): string | null {
-  if (oldBin !== undefined) return oldBin
-  try {
-    execFileSync('git', ['-C', REPO, 'cat-file', '-e', `${BASE}^{commit}`], { stdio: 'ignore' })
-  } catch {
-    return (oldBin = null)
-  }
-  const dir = tmp('tb-old-')
-  execFileSync('sh', ['-c', `git -C "$1" archive "$2" bin src | tar -x -C "$3"`, 'sh', REPO, BASE, dir])
-  return (oldBin = join(dir, 'bin', 'test-broker'))
-}
-
-/** the old server's replies (no view), and the new server's (a view on each box) */
-const replies = (newer: boolean): Reply => (r, send) => {
-  if (r.op === 'boxes') send({ t: 'boxes', ...(newer ? withView : BOXES) })
+/** a server's replies to the box ops (an older server: no view on each box) */
+const replies = (): Reply => (r, send) => {
+  if (r.op === 'boxes') send({ t: 'boxes', ...BOXES })
   else if (r.op === 'reset') send({ t: 'reset', boxes: 2 })
-  else if (r.op === 'drain') send(r.box === 'nope' ? { t: 'error', error: 'no box nope in the pool (test-broker boxes lists them)' } : { t: 'drain', box: 'tbx-a-large-aaaa', state: 'busy', deleted: false })
-  else if (r.op === 'undrain') send({ t: 'undrain', box: 'tbx-a-large-aaaa', was: { by: 'retire', reason: 'slow' } })
   else send({ t: 'error', error: `unknown op ${r.op}` })
 }
 
-test('the old names: stdout byte-for-byte as before v1 (also with FORCE_COLOR=1), the same exit code, one note on stderr first', async (t) => {
-  const old = oldClient()
-  // CI fetches the full history (test.yml: fetch-depth 0): there a missing base is a failure, never a silent skip
-  if (!old) {
-    if (process.env.CI) assert.fail(`commit ${BASE} is not in this clone: the alias pin cannot run`)
-    return t.skip(`commit ${BASE} is not in this clone`)
-  }
-  const oldS = await fakeServer(replies(false))
-  const newS = await fakeServer(replies(true))
-  const notes: Record<string, string> = {
-    boxes: noteText('boxes', 'box list'),
-    reset: noteText('reset', 'box reset --all'),
-    'box drain': noteText('box drain', 'box pause', ' (a pause by itself never deletes a box)'),
-    'box undrain': noteText('box undrain', 'box resume'),
-  }
-  assert.equal(notes.boxes, "test-broker: note: 'boxes' is now 'box list'; the old name goes in a later release.\n")
-  assert.equal(notes['box drain'], "test-broker: note: 'box drain' is now 'box pause' (a pause by itself never deletes a box); the old name goes in a later release.\n")
+test('the old names (Release B, #69): an unknown command that names the new one, exit 2, nothing sent; also with --json, help or the server down', async () => {
+  const s = await fakeServer(replies())
+  const down = join(tmp('tb-none-'), 'none.sock')
+  const more = "Run 'test-broker --help' for the commands.\n"
   try {
-    const cases: [string, string[]][] = [
-      ['boxes', ['boxes']], ['boxes', ['boxes', '--json']], ['boxes', ['boxes', '--bogus']], ['reset', ['reset']], ['reset', ['reset', 'x']],
-      ['box drain', ['box', 'drain', 'aaaa', '--reason', 'bad disk']], ['box drain', ['box', 'drain', 'nope']], ['box drain', ['box', 'drain']],
-      ['box undrain', ['box', 'undrain', 'aaaa']],
+    const cases: [string[], string, string][] = [
+      [['boxes'], 'boxes', 'box list'], [['boxes', '--json'], 'boxes', 'box list'], [['reset'], 'reset', 'box reset --all'], [['reset', 'x'], 'reset', 'box reset --all'],
+      [['box', 'drain', 'aaaa', '--reason', 'bad disk'], 'box drain', 'box pause'], [['box', 'drain'], 'box drain', 'box pause'],
+      [['box', 'undrain', 'aaaa'], 'box undrain', 'box resume'], [['help', 'boxes'], 'boxes', 'box list'], [['box', 'undrain', '--help'], 'box undrain', 'box resume'],
     ]
-    for (const [name, args] of cases) {
-      const a = await cliRun(args, { sock: oldS.sock, bin: old })
-      const b = await cliRun(args, { sock: newS.sock })
-      assert.equal(b.out, a.out, args.join(' '))
-      assert.equal(b.code, a.code, args.join(' '))
-      assert.equal(b.err, `${notes[name]}${a.err}`, args.join(' '))
-      assert.ok(!b.out.includes(ESC) && !b.err.includes(ESC), args.join(' '))
+    for (const [args, old, now] of cases) {
+      const text = `unknown command '${old}'. Did you mean '${now}'?`
+      for (const sock of [s.sock, down]) {
+        const r = await cliRun(args, { sock })
+        assert.equal(r.code, 2, args.join(' '))
+        assert.equal(r.out, args.includes('--json') ? `${JSON.stringify({ error: text })}\n` : '', args.join(' '))
+        assert.equal(r.err, `test-broker: ${text}\n${more}`, args.join(' '))
+        assert.ok(!r.err.includes(ESC), args.join(' '))
+      }
     }
-    // the server down: the old line, exit 2
-    const down = join(tmp('tb-none-'), 'none.sock')
-    for (const args of [['boxes'], ['reset'], ['box', 'drain', 'x'], ['box', 'probe', 'x']]) {
-      const a = await cliRun(args, { sock: down, bin: old })
-      const b = await cliRun(args, { sock: down })
-      assert.equal(b.code, 2)
-      assert.equal(b.code, a.code)
-      assert.ok(b.err.endsWith(a.err), `${args.join(' ')}: ${b.err}`)
-    }
+    assert.deepEqual(s.reqs, [], 'an old name sends nothing')
+    // a near miss of an old name: its new name too
+    assert.match((await cliRun(['boxs'], { sock: s.sock })).err, /^test-broker: unknown command 'boxs'\. Did you mean 'box list'\?\n/)
+    // the help lists none of them
+    const h = await cliRun(['--help'], { sock: down, env: { FORCE_COLOR: '', NO_COLOR: '1' } })
+    assert.doesNotMatch(h.out, /^ {2}(boxes|reset|box drain|box undrain)\b/m)
+    // box probe without --json keeps its old answer with the server down: the line, exit 2
+    const p = await cliRun(['box', 'probe', 'x'], { sock: down })
+    assert.deepEqual([p.code, p.err], [2, `test-broker: test-brokerd is not running (no answer on ${down})\n`])
   } finally {
-    await oldS.close()
-    await newS.close()
+    await s.close()
   }
 })
 
 test('box list: a state column first; --json is the old object plus a view per box (worked out for an older server)', async () => {
-  const s = await fakeServer(replies(false))
+  const s = await fakeServer(replies())
   try {
     const r = await cliRun(['box', 'list', '--json'], { sock: s.sock })
     assert.equal(r.code, 0, r.err)
@@ -550,14 +525,19 @@ test('the new ops on the server: pause, resume, resetBox, box reach the Boat sid
   }
   const none = await mk(null)
   try {
-    for (const op of ['pause', 'resume', 'resetBox', 'resetDrain', 'box']) assert.deepEqual(await none.ask({ op, box: 'x' }), { t: 'error', error: 'Boat is not set up on this machine' })
+    for (const op of ['pause', 'resume', 'resetBox', 'resetDrain', 'box']) assert.deepEqual(await none.ask({ op, box: 'x' }), { t: 'error', error: NOT_SET_UP })
   } finally {
     await none.server.close()
   }
 })
 
-test('old ops against the new server: {op:boxes} and {op:reset} keep their reply shape', async () => {
-  const runs = { follow: () => null, cancel: () => false, resetQuarantine: () => 3, ownerGone: () => {}, status: () => ({}), boxesView: () => ({ speed: {}, retiredToday: 0, boxes: [] }) } as Runs
+test('old ops against the new server: {op:boxes}, {op:reset}, {op:drain} and {op:undrain} keep their reply shape (old clients send them)', async () => {
+  const calls: unknown[][] = []
+  const runs = {
+    follow: () => null, cancel: () => false, resetQuarantine: () => 3, ownerGone: () => {}, status: () => ({}), boxesView: () => ({ speed: {}, retiredToday: 0, boxes: [] }),
+    drainBox: (box: string, reason: string | null) => (calls.push(['drain', box, reason]), box === 'nope' ? { error: 'no box nope' } : { box: 'tbx-a', state: 'busy', deleted: false, kept: false }),
+    undrainBox: (box: string) => (calls.push(['undrain', box]), { box: 'tbx-a', was: { at: 1, by: 'operator', reason: 'bad disk' } }),
+  } as Runs
   const broker = new Broker({ cfg: structuredClone(MACHINE_DEFAULTS), stateDir: join(tmp('tb-st-'), 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', log: () => {} })
   const server = new BrokerServer(broker, runs, () => {})
   const sock = join(tmp('tb-srv-'), 's.sock')
@@ -577,6 +557,12 @@ test('old ops against the new server: {op:boxes} and {op:reset} keep their reply
   try {
     assert.deepEqual(await ask({ op: 'reset' }), { t: 'reset', boxes: 3 })
     assert.deepEqual(await ask({ op: 'boxes' }), { t: 'boxes', speed: {}, retiredToday: 0, boxes: [] })
+    // drain and undrain: no client sends them since Release B (#69); the server still answers an old one
+    assert.deepEqual(await ask({ op: 'drain', box: 'a', reason: 'bad disk' }), { t: 'drain', box: 'tbx-a', state: 'busy', deleted: false, kept: false })
+    assert.deepEqual(await ask({ op: 'drain', box: 'nope' }), { t: 'error', error: 'no box nope' })
+    assert.deepEqual(await ask({ op: 'drain' }), { t: 'error', error: 'drain needs a box' })
+    assert.deepEqual(await ask({ op: 'undrain', box: 'a' }), { t: 'undrain', box: 'tbx-a', was: { at: 1, by: 'operator', reason: 'bad disk' } })
+    assert.deepEqual(calls, [['drain', 'a', 'bad disk'], ['drain', 'nope', null], ['undrain', 'a']])
     const st = (await ask({ op: 'status' })) as Record<string, unknown>
     assert.deepEqual(Object.keys(st), ['t', 'box', 'leases', 'boat', 'server'], 'status: fields only added')
   } finally {
@@ -585,7 +571,7 @@ test('old ops against the new server: {op:boxes} and {op:reset} keep their reply
 })
 
 test('the exports of cli.ts stay (spec §3.2)', () => {
-  for (const name of ['main', 'askExit', 'EXIT_BUSY', 'EXIT_ADVISED', 'parseTtl', 'Conn', 'describeReason', 'peekText', 'fallbackCpus', 'boxesText']) assert.ok(name in cli, name)
+  for (const name of ['main', 'askExit', 'EXIT_BUSY', 'EXIT_ADVISED', 'parseTtl', 'Conn', 'describeReason', 'peekText', 'fallbackCpus']) assert.ok(name in cli, name)
   assert.equal(cli.EXIT_BUSY, 75)
   assert.equal(cli.EXIT_ADVISED, 76)
   assert.equal(cli.parseTtl('24h'), 1440)

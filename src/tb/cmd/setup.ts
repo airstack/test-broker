@@ -347,7 +347,7 @@ export function repoCheck(wt: string | null): Check {
       const st = statSync(script)
       mode = st.isFile() ? st.mode : 0
     } catch {}
-    if (!mode) return { check: 'repo', status: 'fail', detail: `the remote script ${rc.boat.remoteScript} is not there`, fix: `add ${rc.boat.remoteScript}, or fix boat.remoteScript in ${REPO_CONFIG_FILE}` }
+    if (!mode) return { check: 'repo', status: 'fail', detail: `the remote script ${rc.boat.remoteScript} is not there`, fix: `add ${rc.boat.remoteScript}, or fix remote.remoteScript in ${REPO_CONFIG_FILE}` }
     if (!(mode & 0o111)) return { check: 'repo', status: 'fail', detail: `the remote script ${rc.boat.remoteScript} is not executable`, fix: `chmod +x ${rc.boat.remoteScript} (and commit the mode)` }
   }
   return { check: 'repo', status: 'ok', detail: `${p}: ${suites} suite(s)${rc.boat ? `, remote script ${rc.boat.remoteScript}` : ''}`, fix: null }

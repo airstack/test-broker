@@ -50,8 +50,8 @@ async function setup(o: { start?: boolean; shards?: Shard[]; hosts?: SshHostConf
   execFileSync('git', ['-C', work, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'remote'])
   execFileSync('git', ['-C', work, 'push', '-q', 'origin', 'HEAD:main'])
   const doc = {
-    boat: { remoteScript: '.test-broker/remote.sh', ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...(o.extraRepos ? { extraRepos: o.extraRepos } : {}), ...o.repo },
-    suites: { all: { local: { cpus: 2 }, boat: { shards: o.shards ?? [{ name: 'a', units: 1, args: ['ok'] }], ...o.suite } } },
+    remote: { remoteScript: '.test-broker/remote.sh', ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...(o.extraRepos ? { extraRepos: o.extraRepos } : {}), ...o.repo },
+    suites: { all: { local: { cpus: 2 }, remote: { shards: o.shards ?? [{ name: 'a', units: 1, args: ['ok'] }], ...o.suite } } },
   }
   const cfg = parseRepoConfig(doc, work)
   const ssh = makeFakeSsh(join(root, 'ssh'))
@@ -80,7 +80,7 @@ async function setup(o: { start?: boolean; shards?: Shard[]; hosts?: SshHostConf
     await runs.idle()
     const done = ev.find((e) => e.t === 'done')!
     const out = ev.filter((e) => e.t === 'log').map((e) => (e.t === 'log' ? e.data : '')).join('')
-    return { id: a.run, code: done.t === 'done' ? done.code : -1, receipt: done.t === 'done' ? done.receipt : '', out, ev }
+    return { id: a.run, code: done.t === 'done' ? done.code : -1, receipt: done.t === 'done' ? done.receipt : '', out, ev, placed: a }
   }
   if (o.start !== false) await runs.startSsh()
   return { root, work, cfg, ssh, boat, runs, ask, run, logs, mc }
@@ -177,10 +177,13 @@ test('placement: ssh slots first by units, RAM and slots; what does not fit goes
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.equal((r.out.match(/on=h1/g) ?? []).length, 1)
   assert.equal((r.out.match(/on=boat/g) ?? []).length, 1)
+  // the ask's answer says how many started on ssh hosts (#69: the client's running line names where)
+  assert.deepEqual(r.placed, { run: r.id, shards: 2, sshShards: 1 })
   // two slots: both on the host
   t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }], shards: [{ name: 'a', units: 1, args: ['ok'] }, { name: 'b', units: 1, args: ['ok'] }] })
   r = await t.run()
   assert.equal((r.out.match(/on=h1/g) ?? []).length, 2, r.out)
+  assert.deepEqual(r.placed, { run: r.id, shards: 2, sshShards: 2 })
   // two slots, but RAM for one shard of 5 GB only
   t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, slots: 2 }], shards: [{ name: 'a', units: 1, memGb: 5, args: ['ok'] }, { name: 'b', units: 1, memGb: 5, args: ['ok'] }] })
   r = await t.run()
@@ -194,6 +197,7 @@ test('placement: ssh slots first by units, RAM and slots; what does not fit goes
   t = await setup({ shards: [{ name: 'a', units: 4, args: ['ok'] }] })
   r = await t.run()
   assert.match(r.out, /on=boat/)
+  assert.deepEqual(r.placed, { run: r.id, shards: 1, sshShards: 0 })
 })
 
 test('trial: only a share of the runs uses the hosts; the rest run on Boat', async () => {
@@ -541,7 +545,7 @@ test('machine config: ssh hosts are checked (names, an ssh host never starting w
   bad({ ssh: { hosts: [{ name: 'a', host: 'x', cpus: 8, memGb: 16 }, { name: 'a', host: 'y', cpus: 8, memGb: 16 }] } }, /named twice/)
   bad({ ssh: { hosts: [{ name: 'a', host: 'x', cpus: 8 }] } }, /memGb/)
   bad({ ssh: { other: 1 } }, /unknown key/)
-  assert.throws(() => parseRepoConfig({ boat: { remoteScript: 'r.sh', ssh: 'no' }, suites: { a: { local: { cpus: 1 } } } }, '/x'), /boat\.ssh: must be true or false/)
+  assert.throws(() => parseRepoConfig({ remote: { remoteScript: 'r.sh', ssh: 'no' }, suites: { a: { local: { cpus: 1 } } } }, '/x'), /remote\.ssh: must be true or false/)
 })
 
 test('a host with fsync: false and pin: false: shards run with fsync off and no CPUs of their own; units still place them', async () => {
@@ -629,7 +633,7 @@ test('a slot prep with no free_gb line (df failed) takes no shard there', async 
 
 test('passEnv: GITHUB_TOKEN and GH_TOKEN may not be passed', () => {
   for (const n of ['GITHUB_TOKEN', 'GH_TOKEN'])
-    assert.throws(() => parseRepoConfig({ boat: { remoteScript: 'r.sh', passEnv: [n] }, suites: { a: { local: { cpus: 1 } } } }, '/x'), new RegExp(`${n} may not be passed`))
+    assert.throws(() => parseRepoConfig({ remote: { remoteScript: 'r.sh', passEnv: [n] }, suites: { a: { local: { cpus: 1 } } } }, '/x'), new RegExp(`${n} may not be passed`))
 })
 
 // ---- pause, resume, reset one box, box show, and the automatic drains coming back (CLI v1, #65)

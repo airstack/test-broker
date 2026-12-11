@@ -36,8 +36,8 @@ function setup(o: { shards?: { name: string; size?: string; units?: number; memG
   mkdirSync(join(work, '.test-broker'))
   writeFileSync(join(work, '.test-broker', 'remote.sh'), o.remote ?? REMOTE)
   const doc = {
-    boat: { ...(o.pool ? { pool: o.pool } : {}), remoteScript: '.test-broker/remote.sh', ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...(o.extraRepos ? { extraRepos: o.extraRepos } : {}) },
-    suites: { all: { local: { cpus: 2 }, boat: { shards: o.shards ?? [{ name: 'a', args: ['ok'] }, { name: 'b', args: ['ok'] }], ...(o.silentSec ? { silentSec: 30 } : {}) } } },
+    remote: { ...(o.pool ? { pool: o.pool } : {}), remoteScript: '.test-broker/remote.sh', ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...(o.extraRepos ? { extraRepos: o.extraRepos } : {}) },
+    suites: { all: { local: { cpus: 2 }, remote: { shards: o.shards ?? [{ name: 'a', args: ['ok'] }, { name: 'b', args: ['ok'] }], ...(o.silentSec ? { silentSec: 30 } : {}) } } },
   }
   writeFileSync(join(work, '.test-broker.json'), JSON.stringify(doc))
   const cfg = parseRepoConfig(doc, work)
@@ -385,6 +385,8 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     assert.match(r.out, /\[a\] remote sha=\w+ mode=fail/)
     assert.match(r.out, /RESULT: FAIL/)
     assert.doesNotMatch(r.out, /LOCAL/)
+    // the server says where the shards started (sshShards, #69): all on Boat
+    assert.match(r.err, /^test-broker: running on Boat: tb-\S+ \(1 shard\(s\)\); Ctrl-C cancels it$/m)
     await t.runs.idle()
     // the box now waits on a gated resume: the deadline passes, the client asks again without Boat. The short deadline
     // only from here: under load, the first run's shard was not running within 0.5 s and ran here.
@@ -394,20 +396,20 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     t.boat.gate.resume = new Promise(() => {})
     const r2 = await cli(['run', 'all', '--', 'sh', '-c', 'echo LOCAL cpus=$TEST_BROKER_CPUS'])
     assert.equal(r2.code, 0, r2.err)
-    assert.match(r2.err, /Boat did not start in time; asking again without Boat/)
+    assert.match(r2.err, /the remote run did not start in time; asking again to run here/)
     assert.match(r2.out, /LOCAL cpus=2/)
     // #3: the Boat run's not-started receipt gives no RESULT line; the run here gives it, and names the Boat run
-    assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: LOCAL-PASS \(local fallback; Boat run (tb-\S+) not started\)$/m)![0]])
-    assert.match(r2.out, /^Boat run tb-\S+ not started: asking again without Boat$/m)
+    assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: LOCAL-PASS \(local fallback; remote run (tb-\S+) not started\)$/m)![0]])
+    assert.match(r2.out, /^remote run tb-\S+ not started: asking again to run here$/m)
     // the local run is recorded as the Boat run's fallback, not as the caller's --no-boat
     const fb = usage.runsSince(0).filter((x) => x.whereRan === 'local')
-    assert.deepEqual(fb.map((x) => x.boatWhy), [`Boat run ${r2.out.match(/Boat run (tb-\S+) not started\)/)![1]} not started`])
+    assert.deepEqual(fb.map((x) => x.boatWhy), [`remote run ${r2.out.match(/remote run (tb-\S+) not started\)/)![1]} not started`])
     // a local run that fails after the fallback still says FAIL
     t.boat.gate.resume = new Promise(() => {})
     for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
     const r3 = await cli(['run', 'all', '--', 'sh', '-c', 'exit 4'])
     assert.equal(r3.code, 4, r3.err)
-    assert.match(r3.out, /^RESULT: LOCAL-FAIL \(local fallback; Boat run tb-\S+ not started\)$/m)
+    assert.match(r3.out, /^RESULT: LOCAL-FAIL \(local fallback; remote run tb-\S+ not started\)$/m)
     assert.doesNotMatch(r3.out, /^RESULT: PASS/m)
     // #31: a heavy suite does not fall back to this machine: busy (75), no RESULT line, no local run
     const doc = JSON.parse(readFileSync(join(t.work, '.test-broker.json'), 'utf8'))
@@ -419,14 +421,14 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     assert.equal(r4.code, 75, r4.err)
     assert.doesNotMatch(r4.out, /LOCAL/)
     assert.doesNotMatch(r4.out, /^RESULT:/m)
-    assert.match(r4.err, /Boat run tb-\S+ gave no test result \(not started, or box faults only\), and this heavy suite does not run here instead: not run/)
+    assert.match(r4.err, /remote run tb-\S+ gave no test result \(not started, or box faults only\), and this heavy suite does not run here instead: not run/)
     assert.match(r4.err, /heavy suite: it does not fall back to this machine/)
     // the caller may allow it
     t.boat.gate.resume = new Promise(() => {})
     for (const b of t.runs.pool.boxes()) t.runs.pool.setState(b.name, 'stopped')
     const r5 = await cli(['run', 'all', '--', 'sh', '-c', 'echo LOCAL'], { TEST_BROKER_LOCAL_FALLBACK: '1' })
     assert.equal(r5.code, 0, r5.err)
-    assert.match(r5.out, /^RESULT: LOCAL-PASS \(local fallback; Boat run tb-\S+ not started\)$/m)
+    assert.match(r5.out, /^RESULT: LOCAL-PASS \(local fallback; remote run tb-\S+ not started\)$/m)
   } finally {
     await server.close()
   }
@@ -434,13 +436,13 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
 
 test("passEnv: the caller's listed env vars reach the remote script, others do not; the receipt names them (#8)", async () => {
   const t = setup({ shards: [{ name: 'a', args: ['ok'] }], remote: '#!/usr/bin/env bash\necho "mode=${HUB_MODE:-default} other=${OTHER_SECRET:-none} empty=${EMPTY_V-unset}"\n' })
-  const cfg = parseRepoConfig({ boat: { remoteScript: '.test-broker/remote.sh', passEnv: ['HUB_MODE', 'EMPTY_V', 'NOT_SET'] }, suites: { all: { local: { cpus: 1 }, boat: { shards: [{ name: 'a', args: ['ok'] }] } } } }, t.work)
+  const cfg = parseRepoConfig({ remote: { remoteScript: '.test-broker/remote.sh', passEnv: ['HUB_MODE', 'EMPTY_V', 'NOT_SET'] }, suites: { all: { local: { cpus: 1 }, remote: { shards: [{ name: 'a', args: ['ok'] }] } } } }, t.work)
   idleBoxes(t, 1)
   await t.runs.pool.reconcile()
   const { Broker } = await import('../../src/tb/broker.ts')
   const tried: Record<string, string>[] = []
   const side = { tryRun: (o: Parameters<typeof t.runs.tryRun>[0]) => (tried.push(o.env ?? {}), t.runs.tryRun({ ...o, cfg })) }
-  writeFileSync(join(t.work, '.test-broker.json'), JSON.stringify({ boat: { remoteScript: '.test-broker/remote.sh', passEnv: ['HUB_MODE', 'EMPTY_V', 'NOT_SET'] }, suites: { all: { local: { cpus: 1 }, boat: { shards: [{ name: 'a', args: ['ok'] }] } } } }))
+  writeFileSync(join(t.work, '.test-broker.json'), JSON.stringify({ remote: { remoteScript: '.test-broker/remote.sh', passEnv: ['HUB_MODE', 'EMPTY_V', 'NOT_SET'] }, suites: { all: { local: { cpus: 1 }, remote: { shards: [{ name: 'a', args: ['ok'] }] } } } }))
   const broker = new Broker({ cfg: t.mc, stateDir: join(t.root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', boat: side, log: () => {} })
   const a = await broker.ask({ root: t.work, suite: 'all', flags: {}, pid: null, args: [], env: { HUB_MODE: "sharded 'x'", EMPTY_V: '', OTHER_SECRET: 's3cret' } }, 'c1', false)
   assert.equal(a.decision, 'boat', JSON.stringify(a))
@@ -456,17 +458,17 @@ test("passEnv: the caller's listed env vars reach the remote script, others do n
 })
 
 test('passEnv: names the broker or the box sets are refused', () => {
-  const doc = (passEnv: unknown) => ({ boat: { remoteScript: 'r.sh', passEnv }, suites: { all: { local: { cpus: 1 } } } })
+  const doc = (passEnv: unknown) => ({ remote: { remoteScript: 'r.sh', passEnv }, suites: { all: { local: { cpus: 1 } } } })
   for (const bad of [['CIB_SHA'], ['PATH'], ['LD_PRELOAD'], ['BASH_ENV'], ['TEST_BROKER_CPUS'], ['a-b'], 'HUB_MODE', [1]])
     assert.throws(() => parseRepoConfig(doc(bad), '/x'), /passEnv/, JSON.stringify(bad))
   assert.deepEqual(parseRepoConfig(doc(['HUB_MODE', 'HUB_MODE', 'vitest_pool']), '/x').boat!.passEnv, ['HUB_MODE', 'vitest_pool'])
-  assert.deepEqual(parseRepoConfig({ boat: { remoteScript: 'r.sh' }, suites: { all: { local: { cpus: 1 } } } }, '/x').boat!.passEnv, [])
+  assert.deepEqual(parseRepoConfig({ remote: { remoteScript: 'r.sh' }, suites: { all: { local: { cpus: 1 } } } }, '/x').boat!.passEnv, [])
 })
 
 test('suite args go to passArgs shards only', async () => {
   const t = setup({ shards: [{ name: 'a', args: ['ok'] }] })
   const cfg = parseRepoConfig(
-    { boat: { environment: 'acme', remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 1 }, boat: { shards: [{ name: 'p', args: ['ok'], passArgs: true }, { name: 'q', args: ['ok'] }] } } } },
+    { remote: { environment: 'acme', remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 1 }, remote: { shards: [{ name: 'p', args: ['ok'], passArgs: true }, { name: 'q', args: ['ok'] }] } } } },
     t.work,
   )
   idleBoxes(t, 2)
@@ -967,7 +969,7 @@ test('packing: memGb is a second dimension: an e2e-like shard (2 units, 11 GB) l
   const st = t.runs.status()
   assert.deepEqual([st.boxes[0].unitsUsed, st.boxes[0].memUsedMb, st.boxes[0].memMb], [2, 11264, 16384])
   const ask = async (shard: object) => {
-    const c = parseRepoConfig({ boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards: [{ name: 'x', args: ['x'], ...shard }] } } } }, t.work)
+    const c = parseRepoConfig({ remote: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, remote: { shards: [{ name: 'x', args: ['x'], ...shard }] } } } }, t.work)
     return t.runs.tryRun({ repo: 'me/app', cfg: c, suite: c.suites.all, args: [], owner: 'c2' })
   }
   // 2 units at 8 GB: the CPUs are free, the RAM is not (11 + 8 > 16): a box of its own
@@ -1040,7 +1042,7 @@ test('packing: a run that fails to place after claiming units on a busy box give
   await until(() => ev1.some((e) => e.t === 'state' && e.state === 'running'), 'run 1 running')
   const box = t.runs.pool.boxes()[0].name
   // run 2: shard a shares the large box; shard b needs a new box, and the budget read waits for run 1 to end, then says no
-  const cfg2 = parseRepoConfig({ boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', units: 2, args: ['a'] }, { name: 'b', units: 2, args: ['b'] }] } } } }, t.work)
+  const cfg2 = parseRepoConfig({ remote: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, remote: { shards: [{ name: 'a', units: 2, args: ['a'] }, { name: 'b', units: 2, args: ['b'] }] } } } }, t.work)
   const real = t.boat.starts.bind(t.boat)
   t.boat.starts = async () => {
     await until(() => ev1.some((e) => e.t === 'done'), 'run 1 to end')
@@ -1222,10 +1224,10 @@ test('infra exit codes: a box whose shards exit with one is charged and quaranti
 })
 
 test('infra exit codes: the repo key wins over the machine map', () => {
-  const doc = { boat: { remoteScript: 'r.sh', infraExitCodes: [89, 91, 91] }, suites: { s: { local: { cpus: 2 } } } }
+  const doc = { remote: { remoteScript: 'r.sh', infraExitCodes: [89, 91, 91] }, suites: { s: { local: { cpus: 2 } } } }
   assert.deepEqual(parseRepoConfig(doc, '/r').boat!.infraExitCodes, [89, 91])
-  assert.equal(parseRepoConfig({ boat: { remoteScript: 'r.sh' }, suites: { s: { local: { cpus: 2 } } } }, '/r').boat!.infraExitCodes, null)
-  assert.throws(() => parseRepoConfig({ boat: { remoteScript: 'r.sh', infraExitCodes: [1] }, suites: { s: { local: { cpus: 2 } } } }, '/r'), /infraExitCodes/)
+  assert.equal(parseRepoConfig({ remote: { remoteScript: 'r.sh' }, suites: { s: { local: { cpus: 2 } } } }, '/r').boat!.infraExitCodes, null)
+  assert.throws(() => parseRepoConfig({ remote: { remoteScript: 'r.sh', infraExitCodes: [1] }, suites: { s: { local: { cpus: 2 } } } }, '/r'), /infraExitCodes/)
 })
 
 // ---- the warm pool (Part B)
@@ -1509,7 +1511,7 @@ test('a shard placed again through a wait for a busy box (#31): it runs there on
   const one = await t.ask()
   assert.ok('run' in one, JSON.stringify(one))
   const busy = t.runs.pool.boxes().find((b) => b.state === 'busy')!.name
-  const doc = { boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', units: 4, args: ['hold', '1'] }] } } } }
+  const doc = { remote: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, remote: { shards: [{ name: 'a', units: 4, args: ['hold', '1'] }] } } } }
   const cfg = parseRepoConfig(doc, t.work)
   cfg.suites.all.boat!.maxSec = 3
   t.boat.failResume = true
@@ -1538,7 +1540,7 @@ const setScores = (t: ReturnType<typeof setup>, m: Record<string, number>) => {
 }
 const speedSetup = (o: { avoidSlow?: boolean; now?: () => number; usage?: RunsDb; cfg?: (c: MachineConfig) => void } = {}) => {
   const t = setup({ remote: SLOT_REMOTE, shards: [{ name: 'a', units: 2, args: ['a'] }], ...(o.now ? { now: o.now } : {}), ...(o.usage ? { usage: o.usage } : {}), cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large']; o.cfg?.(c) } })
-  const doc = { boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { avoidSlow: !!o.avoidSlow, shards: [{ name: 'a', units: 2, args: ['a'] }] } } } }
+  const doc = { remote: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, remote: { avoidSlow: !!o.avoidSlow, shards: [{ name: 'a', units: 2, args: ['a'] }] } } } }
   const cfg = parseRepoConfig(doc, t.work)
   const ask = () => t.runs.tryRun({ repo: 'me/app', cfg, suite: cfg.suites.all, args: [], owner: 'c1' })
   return { ...t, ask }
@@ -1596,7 +1598,7 @@ test('speed: an avoidSlow suite never takes a slow box (a new box instead); spee
 test('drain: a busy box gets no new shards and is deleted when its run ends; a free one at once; undrain; names by suffix', async () => {
   const t = speedSetup()
   t.mc.boat.sizes = ['large']
-  const longDoc = { boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', units: 2, args: ['hold', '2'] }] } } } }
+  const longDoc = { remote: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, remote: { shards: [{ name: 'a', units: 2, args: ['hold', '2'] }] } } } }
   const long = parseRepoConfig(longDoc, t.work)
   largeBox(t)
   largeBox(t)

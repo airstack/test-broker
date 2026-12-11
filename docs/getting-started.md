@@ -242,7 +242,8 @@ test-broker run unit -- npm run test:unit
 ```
 
 When a remote box is free, the shard runs there. stderr says where it runs, and stdout has each output line of the
-shard with its name in front, then a receipt (about like this; with Boat on, the first line says `running on Boat`):
+shard with its name in front, then a receipt (about like this; the first line names where the shards run: `ssh
+hosts`, `Boat`, or `ssh hosts and Boat`):
 
 ```
 test-broker: running on ssh hosts: tb-812-k3x9q (1 shard(s)); Ctrl-C cancels it
