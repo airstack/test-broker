@@ -462,7 +462,7 @@ and 3 are merged and the full suite passes. The release notes carry section 5.2.
 PR 1a and 1b change the server's files, PR 2 the client's, the reports and the docs (`usage.ts`: 1a adds the
 `untracked` rule, 2 the `configured` rule, in different functions). PR 3 touches tests only.
 
-### 7.2 The end-to-end test (`test/tb/ssh-only-e2e.test.ts`)
+### 7.2 The end-to-end test (`test/tb/ssh-only-server.test.ts`)
 
 One machine, ssh only, a real server process, with the fake ssh and the Boat and `gh` tripwires:
 
