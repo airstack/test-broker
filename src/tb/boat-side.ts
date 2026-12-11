@@ -35,7 +35,7 @@ import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
 import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain, type Pause } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
-import { boatSetting, type BoatSetting, type BoatState, type RemoteProviders } from './providers.ts'
+import { boatSetting, NOT_SET_UP, type BoatSetting, type BoatState, type RemoteProviders } from './providers.ts'
 import { SSH_SIZE, SshHosts, dropRow, login, isSshRow, sshBoxName, sshHostName, sshKillAllCommand, sshSlotPrepCommand, type SshReconfig } from './ssh-hosts.ts'
 
 const slotDir = (slot: number) => `/home/user/cib/${slot}`
@@ -207,8 +207,6 @@ type Run = {
   cfg: MachineConfig
 }
 
-/** the answer when there is no provider at all (Boat off, no ssh host): the broker's own text for no Boat side */
-export const NO_PROVIDER_WHY = 'Boat is not set up on this machine'
 /** reserve's answer when the hosts filled while the ask waited in the queue and the gate was not asked: tryRun asks the
  *  gate (outside serial()) and places once more */
 export const SSH_FILLED_WHY = 'ssh hosts filled while the ask waited; ask again'
@@ -524,7 +522,7 @@ export class BoatRuns implements BoatSide, Runs {
 
   async tryRun(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry> {
     // no provider at all (Boat off, no ssh host): the broker's answer for no Boat side (#72)
-    if (!this.hasProviders()) return { why: NO_PROVIDER_WHY }
+    if (!this.hasProviders()) return { why: NOT_SET_UP }
     // an agent tests in this worktree: the warm pool counts it (and refreshes its hint)
     this.activity.run(o.cfg.root, o.repo, this.envOf(o.cfg), this.d.now())
     // a slow ask makes the caller wait (and, past its timeout, run here with no lease): log where the time went
@@ -1108,7 +1106,7 @@ export class BoatRuns implements BoatSide, Runs {
    * judged on its own: two shards may name the same box.
    */
   async peek(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }): Promise<BoatPeek | { why: string }> {
-    if (!this.hasProviders()) return { why: NO_PROVIDER_WHY }
+    if (!this.hasProviders()) return { why: NOT_SET_UP }
     // ssh hosts first (#42): with ssh.mode on (a trial run is picked only at the ask), the shards that fit there now
     const viaSsh = this.ssh.cfg.mode === 'on' && this.sshAllowed(o.cfg, o.suite) ? this.placeSsh(o.suite.boat!.shards, o.suite.boat!.avoidSlow, new Set(), true) : []
     const key = (s: BoatShard): EtaKey => ({ repo: o.repo, suite: o.suite.name, shape: o.args.length ? 'narrowed' : 'whole', shard: s.name, argsKey: s.passArgs ? argsKey(o.args) : '-' })

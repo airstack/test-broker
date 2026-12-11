@@ -10,6 +10,7 @@ import type { RunsDb, UsageSteer } from './runs-db.ts'
 import { adviceText, heavyClass, judge, pickAdvice, type EarlierPass, type SteerVerdict } from './steer.ts'
 import { buildSnapshot } from '../core/snapshot.ts'
 import type { MachineConfig } from './machine-config.ts'
+import { NOT_SET_UP } from './providers.ts'
 import { loadRepoConfig, pickPassEnv, RepoConfigError, type RepoConfig, type Suite } from './repo-config.ts'
 import type { BoatPeek } from './boat-side.ts'
 
@@ -234,7 +235,7 @@ export class Broker {
     let boatPeek: BoatPeek | null = null
     if (!suite.boat) boatWhy = 'suite runs local only'
     else if (req.flags.noBoat) boatWhy = typeof req.flags.fallbackOf === 'string' ? `Boat run ${req.flags.fallbackOf} not started` : '--no-boat'
-    else if (!this.d.boat) boatWhy = 'Boat is not set up on this machine'
+    else if (!this.d.boat) boatWhy = NOT_SET_UP
     else if (dryRun) {
       boatPeek = null
       if (this.d.boat.peek)
