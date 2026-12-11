@@ -112,6 +112,31 @@ Run 'tb help <command>' for options and examples.
   for (const l of want.split('\n')) assert.ok(l.length <= WIDTH, l)
 })
 
+test('help: a path inside a group (box add, for box add ssh) is a group too: its commands (exit 2 alone, 0 asked)', async () => {
+  const app = testApp()
+  app.commands.push({ path: ['box', 'add', 'ssh'], group: 'Boxes', usage: 'box add ssh <name>', summary: 'add an ssh host', args: [{ name: 'name', required: true }], handler })
+  const go = async (argv: string[]) => {
+    const x = io()
+    const code = await runCli(app, argv, x)
+    return [code, x.o, x.e]
+  }
+  const group = `Usage: tb box add <command> [options]
+
+Boxes
+  box add ssh <name>          add an ssh host
+
+Run 'tb help box add <command>' for options and examples.
+`
+  assert.deepEqual(await go(['box', 'add']), [2, group, ''])
+  assert.deepEqual(await go(['box', 'add', '--help']), [0, group, ''])
+  assert.deepEqual(await go(['help', 'box', 'add']), [0, group, ''])
+  // the command itself still runs, and an unknown word after the group is still unknown
+  assert.equal((await go(['box', 'add', 'ssh', 'h1']))[0], 0)
+  const r = await go(['box', 'add', 'nope'])
+  assert.equal(r[0], 2)
+  assert.match(String(r[2]), /unknown command/)
+})
+
 test('help: a group word alone is its help (exit 2); asked, exit 0; help <cmd> and <cmd> --help (exit 0)', async () => {
   const group = `Usage: tb box <command> [options]
 
