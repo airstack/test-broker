@@ -50,8 +50,8 @@ async function setup(o: { start?: boolean; shards?: Shard[]; hosts?: SshHostConf
   execFileSync('git', ['-C', work, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'remote'])
   execFileSync('git', ['-C', work, 'push', '-q', 'origin', 'HEAD:main'])
   const doc = {
-    boat: { remoteScript: '.test-broker/remote.sh', ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...(o.extraRepos ? { extraRepos: o.extraRepos } : {}), ...o.repo },
-    suites: { all: { local: { cpus: 2 }, boat: { shards: o.shards ?? [{ name: 'a', units: 1, args: ['ok'] }], ...o.suite } } },
+    remote: { remoteScript: '.test-broker/remote.sh', ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...(o.extraRepos ? { extraRepos: o.extraRepos } : {}), ...o.repo },
+    suites: { all: { local: { cpus: 2 }, remote: { shards: o.shards ?? [{ name: 'a', units: 1, args: ['ok'] }], ...o.suite } } },
   }
   const cfg = parseRepoConfig(doc, work)
   const ssh = makeFakeSsh(join(root, 'ssh'))
@@ -545,7 +545,7 @@ test('machine config: ssh hosts are checked (names, an ssh host never starting w
   bad({ ssh: { hosts: [{ name: 'a', host: 'x', cpus: 8, memGb: 16 }, { name: 'a', host: 'y', cpus: 8, memGb: 16 }] } }, /named twice/)
   bad({ ssh: { hosts: [{ name: 'a', host: 'x', cpus: 8 }] } }, /memGb/)
   bad({ ssh: { other: 1 } }, /unknown key/)
-  assert.throws(() => parseRepoConfig({ boat: { remoteScript: 'r.sh', ssh: 'no' }, suites: { a: { local: { cpus: 1 } } } }, '/x'), /boat\.ssh: must be true or false/)
+  assert.throws(() => parseRepoConfig({ remote: { remoteScript: 'r.sh', ssh: 'no' }, suites: { a: { local: { cpus: 1 } } } }, '/x'), /remote\.ssh: must be true or false/)
 })
 
 test('a host with fsync: false and pin: false: shards run with fsync off and no CPUs of their own; units still place them', async () => {
@@ -633,7 +633,7 @@ test('a slot prep with no free_gb line (df failed) takes no shard there', async 
 
 test('passEnv: GITHUB_TOKEN and GH_TOKEN may not be passed', () => {
   for (const n of ['GITHUB_TOKEN', 'GH_TOKEN'])
-    assert.throws(() => parseRepoConfig({ boat: { remoteScript: 'r.sh', passEnv: [n] }, suites: { a: { local: { cpus: 1 } } } }, '/x'), new RegExp(`${n} may not be passed`))
+    assert.throws(() => parseRepoConfig({ remote: { remoteScript: 'r.sh', passEnv: [n] }, suites: { a: { local: { cpus: 1 } } } }, '/x'), new RegExp(`${n} may not be passed`))
 })
 
 // ---- pause, resume, reset one box, box show, and the automatic drains coming back (CLI v1, #65)

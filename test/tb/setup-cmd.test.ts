@@ -226,7 +226,7 @@ test('doctor: each check; a down host is a fail; warns for few CPUs; the ssh opt
   const wt = join(m.root, 'repo')
   mkdirSync(wt)
   execFileSync('git', ['init', '-q', wt], { env: { ...process.env, ...m.env } })
-  writeFileSync(join(wt, '.test-broker.json'), JSON.stringify({ boat: { remoteScript: 'remote.sh' }, suites: { unit: { local: { cpus: 2 } } } }))
+  writeFileSync(join(wt, '.test-broker.json'), JSON.stringify({ remote: { remoteScript: 'remote.sh' }, suites: { unit: { local: { cpus: 2 } } } }))
   m.write(base(m))
   let r = await m.cli(['doctor', '--json'], { cwd: wt })
   let by = Object.fromEntries((JSON.parse(r.out) as Chk[]).map((c) => [c.check, c]))

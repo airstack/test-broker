@@ -263,7 +263,7 @@ test('a slow answer: run says it is waiting, then takes the answer (no direct ru
 
 test('hint: the daemon takes it and hands it to the Boat side; no daemon or no repo: exit 0, nothing said', async () => {
   const t = setup()
-  writeFileSync(join(t.work, '.test-broker.json'), JSON.stringify({ boat: { remoteScript: 'r.sh' }, suites: { unit: { local: { cpus: 1 }, boat: { shards: [{ name: 'u', args: [] }] } } } }))
+  writeFileSync(join(t.work, '.test-broker.json'), JSON.stringify({ remote: { remoteScript: 'r.sh' }, suites: { unit: { local: { cpus: 1 }, remote: { shards: [{ name: 'u', args: [] }] } } } }))
   const got: unknown[] = []
   t.broker.setBoat({ tryRun: async () => ({ why: 'no' }), hint: (o) => got.push({ root: o.root, repo: o.repo, ttlMs: o.ttlMs, gone: o.gone }) })
   // no daemon yet: still 0
@@ -351,7 +351,7 @@ async function ask1(sock: string, req: object, end: (m: { t: string }) => boolea
 test('Boat off: the budget check does not steer (Boat data only), and the boat answer says boatOff; Boat on: the budget advises, no boatOff', async () => {
   const root = tmp('tb-boatoff-')
   const { work } = makeOrigin(join(root, 'origins'), 'me/app')
-  writeFileSync(join(work, '.test-broker.json'), JSON.stringify({ boat: { remoteScript: 'r.sh' }, suites: { e2e: { heavy: true, local: { cpus: 1 }, boat: { shards: [{ name: 'a', args: [] }] } } } }))
+  writeFileSync(join(work, '.test-broker.json'), JSON.stringify({ remote: { remoteScript: 'r.sh' }, suites: { e2e: { heavy: true, local: { cpus: 1 }, remote: { shards: [{ name: 'a', args: [] }] } } } }))
   // a plan with almost no hours left, and a Boat box busy since the day began: the budget is spent, every heavy run is
   // advised (at any time of day)
   const now = Date.now()

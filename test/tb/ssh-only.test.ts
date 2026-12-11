@@ -58,10 +58,10 @@ async function setup(o: Opts = {}) {
   execFileSync('git', ['-C', work, 'add', '-A'])
   execFileSync('git', ['-C', work, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'remote'])
   execFileSync('git', ['-C', work, 'push', '-q', 'origin', 'HEAD:main'])
-  const suite = (shards: { name: string; units?: number; args: string[] }[], extra: Record<string, unknown> = {}) => ({ local: { cpus: 2 }, boat: { shards, ...extra } })
+  const suite = (shards: { name: string; units?: number; args: string[] }[], extra: Record<string, unknown> = {}) => ({ local: { cpus: 2 }, remote: { shards, ...extra } })
   const a = { name: 'a', units: 1, args: ['ok'] }
   const doc = {
-    boat: { remoteScript: '.test-broker/remote.sh', ...(o.extra ? { extraRepos: [{ name: 'gw', repo: 'org/gw', ref: o.extra.sha }] } : {}) },
+    remote: { remoteScript: '.test-broker/remote.sh', ...(o.extra ? { extraRepos: [{ name: 'gw', repo: 'org/gw', ref: o.extra.sha }] } : {}) },
     suites: {
       one: suite([a]),
       two: suite([a, { name: 'b', units: 1, args: ['ok'] }]),

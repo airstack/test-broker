@@ -266,7 +266,7 @@ async function setup(o: { hosts?: SshHostConfig[]; mode?: 'off' | 'trial' | 'on'
   execFileSync('git', ['-C', work, 'add', '-A'])
   execFileSync('git', ['-C', work, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'remote'])
   execFileSync('git', ['-C', work, 'push', '-q', 'origin', 'HEAD:main'])
-  const repoCfg = (shards: Shard[]): RepoConfig => parseRepoConfig({ boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards } } } }, work)
+  const repoCfg = (shards: Shard[]): RepoConfig => parseRepoConfig({ remote: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, remote: { shards } } } }, work)
   const ssh = makeFakeSsh(join(root, 'ssh'))
   const realGit = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
   writeFileSync(join(ssh.root, 'hostbin', 'git'), `#!/usr/bin/env bash\nGIT_ALLOW_PROTOCOL=file exec ${realGit} "$@"\n`)
@@ -416,7 +416,7 @@ test('ssh host added: a row (idle) and a connection; cleaned before its first sh
 test('Boat off (#72): no provider at the start; a reload adds a host (live, no restart) and a run uses it; Boat-only keys apply with no effect; Boat on is restart-only; no Boat call, no gate call', async () => {
   const t = await setup({ boatOff: true, mode: 'off', cfg: (c) => (c.boat.enabled = false) })
   assert.equal(t.runs.hasProviders(), false)
-  const cfg = parseRepoConfig({ boat: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, boat: { shards: [{ name: 'a', units: 1, args: ['ok'] }] } } } }, t.root)
+  const cfg = parseRepoConfig({ remote: { remoteScript: '.test-broker/remote.sh' }, suites: { all: { local: { cpus: 2 }, remote: { shards: [{ name: 'a', units: 1, args: ['ok'] }] } } } }, t.root)
   assert.deepEqual(await t.runs.tryRun({ repo: 'me/app', cfg, suite: cfg.suites.all, args: [], owner: 'c1' }), { why: NOT_SET_UP })
   // ssh on with a host, and a Boat-only key: both in one reload
   let r = await t.reloadWith((c) => {
