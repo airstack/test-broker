@@ -4,7 +4,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, renameSync, rmSync, s
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { dirname } from 'node:path'
 import type { Broker } from './broker.ts'
-import type { RemoteProviders } from './providers.ts'
+import { NOT_SET_UP, type RemoteProviders } from './providers.ts'
 import { brokerVersion, serverTree } from './version.ts'
 
 /** Boat runs as the server sees them (Release 2 fills this in). */
@@ -73,8 +73,6 @@ export type Req =
   | { op: 'reload' }
 
 const MAX_LINE = 1 << 20
-/** the answer of every remote op on a machine with no provider (no Boat side, or Boat off and no ssh host) */
-const NOT_SET_UP = 'Boat is not set up on this machine'
 
 export class BrokerServer {
   private server: Server | null = null

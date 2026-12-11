@@ -44,9 +44,10 @@ else
 fi
 node=$(command -v node) || { echo "install: node is not on PATH" >&2; exit 1; }
 boat=$(command -v boat || true)
-# the Boat repo gate asks GitHub through gh (its own login): without gh on the unit's PATH no repo goes to Boat
+# the Boat repo gate asks GitHub through gh (its own login): without gh on the unit's PATH no repo goes to Boat. Only
+# a machine with a boat CLI hears it: ssh hosts and runs here need no gh
 gh=$(command -v gh || true)
-[ -n "$gh" ] || echo "install: WARNING: gh is not on PATH; the Boat repo gate will refuse every repo" >&2
+[ -n "$gh" ] || [ -z "$boat" ] || echo "install: WARNING: gh is not on PATH; the Boat repo gate will refuse every repo" >&2
 base=${XDG_DATA_HOME:-$HOME/.local/share}/test-broker
 path="$(dirname "$node")${boat:+:$(dirname "$boat")}${gh:+:$(dirname "$gh")}:/usr/local/bin:/usr/bin:/bin"
 # a systemd unit splits ExecStart= at spaces and expands %: such a path would run something else

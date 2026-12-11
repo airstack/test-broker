@@ -21,6 +21,9 @@ direct() {
   shift || true
   local n=${TEST_BROKER_CPUS:-4}
   [[ "$n" =~ ^[1-9][0-9]*$ ]] || n=4
+  # the lease's variables are for this script only: this repo's tests spawn the CLI and the server, and an inherited
+  # TEST_BROKER_CPUS or TEST_BROKER_LEASE changes what they check (remote.sh clears them on a box the same way)
+  unset TEST_BROKER_CPUS TEST_BROKER_LEASE TEST_BROKER_RESULT_FILE
   cd "$ROOT" || exit 2
   case "$suite" in
     test) exec node --test --test-concurrency="$n" 'test/**/*.test.ts' ;;

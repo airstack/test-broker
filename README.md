@@ -38,17 +38,18 @@ from it (no git clone):
    cd "$(mktemp -d)"
    curl -fsSL "https://github.com/airstack/test-broker/releases/download/$v/test-broker-$v.tar.gz" | tar -xz
    ```
-2. Install the command and the service. This copies the code to
+2. Keep your user's services running after you log out. Do this before the install: on a headless VPS (no desktop
+   session) the systemd user services need it to start and to stay up:
+   ```bash
+   loginctl enable-linger "$USER"
+   ```
+3. Install the command and the service. This copies the code to
    `~/.local/share/test-broker/releases/<sha>/`, links `~/.local/bin/test-broker`, and starts the services
    `test-brokerd` and `test-broker-web`:
    ```bash
    "./test-broker-$v/scripts/install.sh"
    ```
    The unpacked dir is not needed after this.
-3. Keep the service running after you log out:
-   ```bash
-   loginctl enable-linger "$USER"
-   ```
 4. Check it:
    ```bash
    test-broker doctor
@@ -60,7 +61,8 @@ checkout's `HEAD` and refuses a checkout with uncommitted changes.
 
 **Upgrade.**
 
-- Tarball: do steps 1 and 2 again with the new version. To roll back, install an older version the same way.
+- Tarball: do steps 1 and 3 again with the new version. To roll back, install an older version the same way. v0.12.0
+  is the first release with a tarball: to roll back to an older one, install it from a clone (below).
 - Clone: `git checkout main && git pull`, then `scripts/install.sh`. For a given release, check out its tag first
   (`git checkout v0.12.0`; the list: `git tag -l 'v*'`).
 
@@ -256,8 +258,11 @@ named `boat` is on your `PATH`, set `"boat": { "enabled": false }` so it is neve
 ### ssh hosts
 
 An ssh host is an always-on machine (a VPS) that runs shards over ssh, before Boat. ssh hosts work with Boat on or
-off. Add one with `test-broker box add ssh <name> --host <alias> --cpus N --mem-gb N`: it checks the host, writes the
-machine config and reloads the server. `test-broker doctor` checks each host. Setup and details:
+off. Add one with `test-broker box add ssh <name> --host <alias> --cpus N --mem-gb N --slots N`: it checks the host,
+writes the machine config and reloads the server. `test-broker doctor` checks each host. A slot is room for one
+shard; `--slots` is the most shards the host runs at once (default 1, unless `boat.packing` is on). A run goes to the
+hosts only when all its shards fit at once, so a 2-shard suite needs 2 slots in all. Give a host more than 1 slot
+only when the remote script keeps its slots apart, as [examples/remote.sh](examples/remote.sh) does. Setup and details:
 [docs/test-broker.md](docs/test-broker.md#ssh-hosts-42).
 
 ### Quick start: ssh hosts only (no Boat)
@@ -276,9 +281,10 @@ machine config and reloads the server. `test-broker doctor` checks each host. Se
    ```bash
    test-broker server restart
    ```
-4. Add the host. It checks the host, writes the config and reloads the server:
+4. Add the host. It checks the host, writes the config and reloads the server. `--slots 2` lets it run two shards
+   at once (see [ssh hosts](#ssh-hosts) above):
    ```bash
-   test-broker box add ssh myhost --host myhost --cpus 8 --mem-gb 16
+   test-broker box add ssh myhost --host myhost --cpus 8 --mem-gb 16 --slots 2
    ```
 5. Check the setup. The `boat` check says `Boat is off (boat.enabled is false); runs go to ssh hosts, then here`:
    ```bash

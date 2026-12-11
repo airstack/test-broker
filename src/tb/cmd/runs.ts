@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { paint, type Ctx } from '../../core/clikit.ts'
 import { loadMachineConfig, MACHINE_DEFAULTS, stateDir, type MachineConfig } from '../machine-config.ts'
-import { boatFail, type BoatState, type RemoteProviders } from '../providers.ts'
+import { boatFail, NOT_SET_UP, type BoatState, type RemoteProviders } from '../providers.ts'
 import { RunsDb } from '../runs-db.ts'
 import { formatRuns, formatUsage, usageReport } from '../usage.ts'
 import { stateColor, viewOf, type WireBox } from './box.ts'
@@ -217,7 +217,7 @@ export function statusText(s: StatusView, now: number, color: boolean, opt: { re
   const pv = providersOf(s)
   const boatOff = pv && !pv.boat.on ? pv.boat : null
   if (!s.boat) {
-    L.push(`${bold('runs and boxes:')} Boat is not set up on this machine`, ...(boatOff ? boatOffLines(boatOff, color) : []))
+    L.push(`${bold('runs and boxes:')} ${NOT_SET_UP}`, ...(boatOff ? boatOffLines(boatOff, color) : []))
     return `${L.join('\n')}\n`
   }
   if (boatOff) {

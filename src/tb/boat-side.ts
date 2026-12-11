@@ -35,7 +35,7 @@ import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
 import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain, type Pause } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
-import { boatSetting, type BoatSetting, type BoatState, type RemoteProviders } from './providers.ts'
+import { boatSetting, NOT_SET_UP, type BoatSetting, type BoatState, type RemoteProviders } from './providers.ts'
 import { SSH_SIZE, SshHosts, dropRow, login, isSshRow, sshBoxName, sshHostName, sshKillAllCommand, sshSlotPrepCommand, type SshReconfig } from './ssh-hosts.ts'
 
 const slotDir = (slot: number) => `/home/user/cib/${slot}`
@@ -207,8 +207,9 @@ type Run = {
   cfg: MachineConfig
 }
 
-/** the answer when there is no provider at all (Boat off, no ssh host): the broker's own text for no Boat side */
-export const NO_PROVIDER_WHY = 'Boat is not set up on this machine'
+/** reserve's answer when the hosts filled while the ask waited in the queue and the gate was not asked: tryRun asks the
+ *  gate (outside serial()) and places once more */
+export const SSH_FILLED_WHY = 'ssh hosts filled while the ask waited; ask again'
 /** a box event state (runs.db only, never a row's state): from here on the box is not tracked (Boat turned off while
  *  it was up); usage counts no up-hours for it until its next event (#72) */
 export const UNTRACKED = 'untracked'
@@ -521,7 +522,7 @@ export class BoatRuns implements BoatSide, Runs {
 
   async tryRun(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[]; env?: Record<string, string>; owner: string }): Promise<BoatTry> {
     // no provider at all (Boat off, no ssh host): the broker's answer for no Boat side (#72)
-    if (!this.hasProviders()) return { why: NO_PROVIDER_WHY }
+    if (!this.hasProviders()) return { why: NOT_SET_UP }
     // an agent tests in this worktree: the warm pool counts it (and refreshes its hint)
     this.activity.run(o.cfg.root, o.repo, this.envOf(o.cfg), this.d.now())
     // a slow ask makes the caller wait (and, past its timeout, run here with no lease): log where the time went
@@ -534,13 +535,16 @@ export class BoatRuns implements BoatSide, Runs {
     let gateWhy: string | null = null
     let boatOff: string | null = null
     let gateChecked = true
+    // the gate (may call `gh`), then sign-in (signed out: no Boat call works, and the caller is told why, not to sign
+    // in itself), then the outage pause. Never inside serial()
+    const askGate = async () => {
+      gateWhy = await this.gate(o.repo)
+      boatOff = gateWhy ?? (await this.auth.check(this.d.boat)) ?? this.outage.check()
+      gateChecked = true
+    }
     if (!this.boatOn) gateWhy = boatOff = this.boatOffWhy(sshOk, useSsh)
     else if (useSsh && this.placeSsh(o.suite.boat!.shards, o.suite.boat!.avoidSlow, new Set(), true).length === o.suite.boat!.shards.length) gateChecked = false
-    else {
-      gateWhy = await this.gate(o.repo)
-      // signed out: no Boat call works, and the caller is told why (not to sign in itself); then the outage pause
-      boatOff = gateWhy ?? (await this.auth.check(this.d.boat)) ?? this.outage.check()
-    }
+    else await askGate()
     // no shard may go to Boat, and none to the ssh hosts: the run goes here
     if (boatOff && !useSsh) {
       this.slowAsk(o, t0, `gate ${Date.now() - t0}ms`)
@@ -548,16 +552,27 @@ export class BoatRuns implements BoatSide, Runs {
     }
     const t1 = Date.now()
     let t2 = t1
+    let t3 = t1
     try {
-      const t = await this.serial(() => {
-        t2 = Date.now()
-        return this.reserve({ ...o, useSsh, boatOff, gateWhy, gateChecked })
-      })
+      const place = () =>
+        this.serial(() => {
+          t2 = Date.now()
+          return this.reserve({ ...o, useSsh, boatOff, gateWhy, gateChecked })
+        })
+      let t = await place()
+      // the hosts filled while the ask waited in the queue (another ask took the slot), and the gate was not asked:
+      // ask it now, outside serial(), and place once more, so Boat may take the shards the hosts no longer hold. One
+      // retry: the second reserve has the gate's answer and never sends the ask back for it
+      if ('why' in t && t.why === SSH_FILLED_WHY) {
+        t3 = Date.now()
+        await askGate()
+        t = await place()
+      }
       // a 401 during the pool check: say that, not the raw error (which tells the caller to run `boat login`)
       const now = 'why' in t ? this.auth.why() : null
       return now ? { why: now } : t
     } finally {
-      this.slowAsk(o, t0, `gate ${t1 - t0}ms, queue ${t2 - t1}ms, reserve ${Date.now() - t2}ms`)
+      this.slowAsk(o, t0, `gate ${t1 - t0}ms, queue ${t2 - t1}ms, reserve ${Date.now() - t2}ms${t3 > t1 ? `, filled (gate again) at ${t3 - t0}ms` : ''}`)
     }
   }
 
@@ -705,14 +720,14 @@ export class BoatRuns implements BoatSide, Runs {
     // Boat off: a run is all on ssh hosts or not remote at all (#72); the why names what kept the rest off them
     if (rest.length && !this.boatOn) {
       // the hosts as this run's picks left them (busy), before the picks go back
-      const why = this.noSshRoom(rest, all.length)
+      const why = this.noSshRoom(rest, all)
       this.undoSsh(sshPicks, o.repo)
       return { why }
     }
     // the hosts filled while the ask waited in the queue, and the gate was not asked: no `gh` call under serial()
     if (rest.length && !o.gateChecked) {
       this.undoSsh(sshPicks, o.repo)
-      return { why: 'ssh hosts filled while the ask waited; ask again' }
+      return { why: SSH_FILLED_WHY }
     }
     const placed = rest.length ? await this.reserveBoat(o, rest, key) : { picks: [] as Pick[] }
     if ('why' in placed) {
@@ -857,16 +872,27 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   /**
-   * Boat off: why the run's `rest` shards (of `n`) have no ssh host (#72, spec 3.1): a shard no host could ever hold,
-   * else the hosts as they are now (boxView).
+   * Boat off: why the run's `rest` shards (of `all`) have no ssh host (#72, spec 3.1): a shard no host could ever
+   * hold; else a run the hosts together can never hold at once (their slots, units or RAM in all, against the run's
+   * shards: a run is all on ssh hosts or not remote); else the hosts as they are now (boxView).
    */
-  private noSshRoom(rest: BoatShard[], n: number): string {
+  private noSshRoom(rest: BoatShard[], all: BoatShard[]): string {
     const caps = this.ssh.cfg.hosts.map((h) => this.ssh.cap(sshBoxName(h.name))).filter((c) => c != null)
     const never = rest.find((s) => !caps.some((c) => s.units <= c.units && s.memMb <= c.memMb))
     if (never) return `ssh: no host holds ${never.name} (${never.units} unit(s), ${never.memMb} MB); Boat is off on this machine`
+    const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0)
+    const has = { slots: sum(caps.map((c) => c.slots)), units: sum(caps.map((c) => c.units)), memMb: sum(caps.map((c) => c.memMb)) }
+    const needs = { units: sum(all.map((s) => s.units)), memMb: sum(all.map((s) => s.memMb)) }
+    const short = [
+      ...(has.slots < all.length ? [`${has.slots} slot(s) in all`] : []),
+      ...(has.units < needs.units ? [`${has.units} unit(s) in all, the run needs ${needs.units}`] : []),
+      ...(has.memMb < needs.memMb ? [`${has.memMb} MB in all, the run needs ${needs.memMb}`] : []),
+    ]
+    const slotsShort = has.slots < all.length
+    if (short.length) return `ssh: the hosts can never hold the ${all.length} shard(s) of this run at once (${short.join('; ')}): add a host${slotsShort ? ', or give one more slots (ssh.hosts[].slots)' : ''}; Boat is off on this machine`
     const ctx = this.boxCtx()
     const hosts = this.pool.boxes().filter(isSshRow).map((b) => `${sshHostName(b.name)} ${boxView(b, ctx).shown}`)
-    return `ssh: no room now for ${rest.length} of ${n} shard(s)${hosts.length ? ` (${hosts.join(', ')})` : ''}; Boat is off on this machine`
+    return `ssh: no room now for ${rest.length} of ${all.length} shard(s)${hosts.length ? ` (${hosts.join(', ')})` : ''}; Boat is off on this machine`
   }
 
   /** Give back ssh picks no shard started on: their units, and the host when nothing else holds it. */
@@ -1080,7 +1106,7 @@ export class BoatRuns implements BoatSide, Runs {
    * judged on its own: two shards may name the same box.
    */
   async peek(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }): Promise<BoatPeek | { why: string }> {
-    if (!this.hasProviders()) return { why: NO_PROVIDER_WHY }
+    if (!this.hasProviders()) return { why: NOT_SET_UP }
     // ssh hosts first (#42): with ssh.mode on (a trial run is picked only at the ask), the shards that fit there now
     const viaSsh = this.ssh.cfg.mode === 'on' && this.sshAllowed(o.cfg, o.suite) ? this.placeSsh(o.suite.boat!.shards, o.suite.boat!.avoidSlow, new Set(), true) : []
     const key = (s: BoatShard): EtaKey => ({ repo: o.repo, suite: o.suite.name, shape: o.args.length ? 'narrowed' : 'whole', shard: s.name, argsKey: s.passArgs ? argsKey(o.args) : '-' })

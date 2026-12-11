@@ -5,7 +5,7 @@ import type { BoxEventRow, LogSummary, PlanRow, RunsDb, UsageRun, UsageShard } f
 import { EARLY_STOP_REASON, EARLY_STOP_WINDOW_MS } from './warm.ts'
 import { isSshRow, sshHostName } from './ssh-hosts.ts'
 import { MACHINE_DEFAULTS, STEER_CHECK_DEFAULTS, sshProviderId, type BillingConfig, type LimitConfig, type MachineConfig, type PriceConfig, type ProviderConfig } from './machine-config.ts'
-import { boatSetting } from './providers.ts'
+import { boatSetting, NOT_SET_UP } from './providers.ts'
 
 /** Boat bills a default box (4 CPUs) 1 plan hour an hour, a large one (8 CPUs) 2: one plan hour is 4 CPUs for an hour */
 export const CPUS_PER_PLAN_HOUR = 4
@@ -263,7 +263,7 @@ export function whereReason(whereRan: string, why: string | null): string | null
   if (why === 'suite runs local only') return 'suiteLocalOnly'
   if (why === '--no-boat') return 'remoteOff'
   if (/^Boat run \S+ not started/.test(why)) return 'remoteNotStarted'
-  if (why === 'Boat is not set up on this machine') return 'remoteNotSetUp'
+  if (why === NOT_SET_UP) return 'remoteNotSetUp'
   if (why.startsWith('Boat error:')) return 'remoteError'
   if (why === 'peek: Boat not tried') return 'notTried'
   return 'remoteUnavailable'

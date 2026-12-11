@@ -210,9 +210,11 @@ export function topHelp(app: App, on: boolean): string {
   return `${L.join('\n')}\n`
 }
 
-/** the help of a group word (`box`): its commands */
-export function groupHelp(app: App, word: string, on: boolean): string {
-  const cs = visible(app).filter((c) => c.path[0] === word && c.path.length > 1)
+/** the help of a group (`box`, or a path inside one: `box add`): its commands */
+export function groupHelp(app: App, words: string | string[], on: boolean): string {
+  const ws = typeof words === 'string' ? [words] : words
+  const word = ws.join(' ')
+  const cs = visible(app).filter((c) => c.path.length > ws.length && ws.every((w, i) => c.path[i] === w))
   const L = [paint(on, 'bold', `Usage: ${app.name} ${word} <command> [options]`), '']
   const groups = [...new Set(cs.map((c) => c.group))]
   for (const g of groups) {
@@ -268,6 +270,10 @@ function findCommand(app: App, words: string[]): Command | null {
 }
 
 const groupWords = (app: App) => new Set(app.commands.filter((c) => c.path.length > 1).map((c) => c.path[0]))
+/** `words` name a group, not a command: a group word (`box`), or a path that only longer visible commands start with
+ *  (`box add`, for `box add ssh`) */
+const isGroup = (app: App, words: string[]) =>
+  words.length === 1 ? groupWords(app).has(words[0]) : words.length > 1 && visible(app).some((c) => c.path.length > words.length && words.every((w, i) => c.path[i] === w))
 
 /** `unknown command 'stauts'. Did you mean 'status'?` */
 function unknownCommand(app: App, words: string[]): string {
@@ -390,8 +396,8 @@ export async function runCli(app: App, argv: string[], io: Io = defaultIo()): Pr
       io.out(commandHelp(app, c, color.out))
       return 0
     }
-    if (ws.length === 1 && groupWords(app).has(ws[0])) {
-      io.out(groupHelp(app, ws[0], color.out))
+    if (isGroup(app, ws)) {
+      io.out(groupHelp(app, ws, color.out))
       return 0
     }
     return fail(app.name, unknownCommand(app, ws), 2, `Run '${app.name} --help' for the commands.`)
@@ -411,8 +417,8 @@ export async function runCli(app: App, argv: string[], io: Io = defaultIo()): Pr
       io.out(`${app.name} ${app.version}\n`)
       return 0
     }
-    if (ws.length === 1 && groupWords(app).has(ws[0])) {
-      io.out(groupHelp(app, ws[0], color.out))
+    if (isGroup(app, ws)) {
+      io.out(groupHelp(app, ws, color.out))
       return help ? 0 : 2
     }
     return fail(app.name, unknownCommand(app, ws), 2, `Run '${app.name} --help' for the commands.`)

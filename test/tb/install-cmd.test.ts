@@ -407,6 +407,47 @@ test('the release tarball installs with no git: SHA256SUMS and EXECUTABLES check
   }
 })
 
+test('install.sh warns that gh is missing only when a boat CLI is on the PATH (the repo gate is Boat\'s only)', async () => {
+  const m = machine()
+  const t = tarballRelease(m.root)
+  // a PATH with every tool of this one but boat and gh (first one of a name wins, as in a PATH lookup)
+  const tools = join(m.root, 'tools')
+  mkdirSync(tools)
+  const seen = new Set(['boat', 'gh'])
+  for (const d of (process.env.PATH ?? '').split(':')) {
+    if (!d || !existsSync(d)) continue
+    for (const f of readdirSync(d)) {
+      if (seen.has(f)) continue
+      seen.add(f)
+      symlinkSync(join(d, f), join(tools, f))
+    }
+  }
+  const fake = (name: string) => {
+    const d = join(m.root, `has-${name}`)
+    mkdirSync(d)
+    writeFileSync(join(d, name), '#!/bin/sh\nexit 1\n')
+    chmodSync(join(d, name), 0o755)
+    return d
+  }
+  const boat = fake('boat')
+  const gh = fake('gh')
+  const srv = await fakeServer(m.env.TEST_BROKER_SOCKET)
+  try {
+    const warn = /gh is not on PATH; the Boat repo gate will refuse every repo/
+    for (const [what, extra, warns] of [
+      ['no boat, no gh', [], false],
+      ['boat, no gh', [boat], true],
+      ['boat and gh', [boat, gh], false],
+    ] as const) {
+      const r = await run(join(t.dir, 'scripts', 'install.sh'), [], { ...m.env, PATH: [join(m.root, 'bin'), ...extra, tools].join(':') })
+      assert.equal(r.code, 0, `${what}: ${r.err}`)
+      assert.equal(warn.test(r.err), warns, `${what}: ${r.err}`)
+    }
+  } finally {
+    await srv.close()
+  }
+})
+
 test('install.sh restarts test-brokerd unless the release it runs from has the same server code and PATH: docs only (no), a half-failed install, a mode change, no pid, a changed unit, another PATH, a hash that fails, a gone dir, a path outside the base (yes)', async () => {
   const m = machine()
   const t = tarballRelease(m.root)

@@ -205,12 +205,13 @@ test('scripts/test.sh: test-broker run with the direct command after --; the dir
   // the direct command (as test-broker runs it here, or with CI / TEST_BROKER_OFF)
   r = run(['--direct', 'test'], { TEST_BROKER_CPUS: '3' })
   assert.equal(r.status, 0, r.stderr)
-  assert.equal(last(), 'node --test --test-concurrency=3 test/**/*.test.ts | TEST_BROKER_CPUS=3')
+  // the lease's TEST_BROKER_CPUS sets the worker count, and the tests do not inherit it
+  assert.equal(last(), 'node --test --test-concurrency=3 test/**/*.test.ts | TEST_BROKER_CPUS=unset')
   r = run(['test'], { CI: '1', NODE_RC: '1' })
   assert.equal(r.status, 1)
   assert.equal(last(), 'node --test --test-concurrency=4 test/**/*.test.ts | TEST_BROKER_CPUS=unset')
   r = run(['test-file', 'test/tb/eta.test.ts'], { TEST_BROKER_OFF: '1', TEST_BROKER_CPUS: 'x' })
-  assert.equal(last(), 'node --test --test-concurrency=4 test/tb/eta.test.ts | TEST_BROKER_CPUS=x')
+  assert.equal(last(), 'node --test --test-concurrency=4 test/tb/eta.test.ts | TEST_BROKER_CPUS=unset')
 
   // bad calls: 2, nothing run
   const n = readFileSync(log, 'utf8').split('\n').length
