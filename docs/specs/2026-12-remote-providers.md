@@ -110,16 +110,18 @@ ssh host is free. Making the gate Boat-only must not open that path to Boat.
 
 New rule: **the gate is one of the reasons Boat is off for a run**, as sign-in and the outage pause are.
 
-- `boatOffFor(repo): Promise<string | null>` (new): `this.boatOff` when Boat is off; else `gate(repo)`, then
-  `auth.check()`, then `outage.check()`; the first why, or null. It may call `gh api` (up to 20 s; cached 30 min
-  for ok, 5 min for no, as today), so it is **never called inside `serial()`**.
+- At the ask (`tryRun`, step 3): `this.boatOff` when Boat is off; else `gate(repo)`, then `auth.check()`, then
+  `outage.check()`; the first why, or null. On a retry, `runBoatOff(run): Promise<string | null>` (new): the run's
+  stored why; when the gate was not checked for the run, `gate(repo)` now, stored on the run. Sign-in and the outage
+  pause are not checked again there: a retry on Boat behaves as today. Both may call `gh api` (up to 20 s; cached
+  30 min for ok, 5 min for no, as today), so they are **never called inside `serial()`**.
 - `tryRun`:
   1. No provider: answer at once (2.5).
   2. `useSsh = this.sshAllowed(cfg, suite) && this.ssh.forRun()` (moved here from `reserve`, so a trial pick is made
      once per ask).
   3. Boat off: `boatOff = this.boatOff`. Boat on: when `useSsh` and a dry `placeSsh(all, …, dry = true)` places
-     every shard, the run needs no Boat now and the gate is not checked (no `gh` call); else `boatOff = await
-     boatOffFor(repo)`.
+     every shard, the run needs no Boat now and the gate is not checked (no `gh` call); else `boatOff` is the first
+     why of the gate, sign-in and the outage pause (above).
   4. `boatOff` set and `useSsh` false: return `{ why: boatOff }` (as today for a signed-out or paused Boat).
   5. `serial(() => reserve({ …, useSsh, boatOff, gateChecked }))`. In `reserve`, shards left for Boat with
      `boatOff` set get it as the why (`reserveBoat` returns it first). Shards left for Boat when the gate was not
@@ -129,7 +131,7 @@ New rule: **the gate is one of the reasons Boat is off for a run**, as sign-in a
   `Run.gateChecked: boolean`.
 - `moveShard`, `startAgain` (through `moveShard`) and `waitForBox` (its give-up path), before `envOf` and
   `poolGate`: when `run.boatOff` is set, return it (no Boat placement). When the gate was not checked for the run,
-  call `boatOffFor(repo)` there (these paths already await outside `serial()`), store the result on the run, and
+  call `runBoatOff(run)` there (these paths already await outside `serial()`), store the result on the run, and
   return it when set. So a run of a repo that fails the gate never reaches Boat, also on a retry.
 - `peek`: the same order, read-only. Boat off, or the gate fails: the Boat part is skipped (3.2, `ask`). The peek
   calls `gate()` only when not every shard fits on the hosts (mode `on`).
@@ -256,7 +258,7 @@ New text appears only when Boat is off. With Boat on, every line below is as tod
 | `run` | Shards that fit go to the hosts; else the run goes here (a lease), or exit 75 busy, or 76 advised, as today. Every section 3.1 line of CLI v1 stays byte-for-byte (they say `Boat run <id>` also for a run on ssh hosts; Release B renames, operator decision 6). The `boat` answer gets a new field `boatOff: true` **only from a server with Boat off**; then two warn lines that are not frozen say `running on ssh hosts: <id> (<n> shard(s)); Ctrl-C cancels it` and `the remote run did not start in time; asking again to run here`. Without the field (Boat on, or an older server) the lines are today's `running on Boat: …` and `Boat did not start in time; asking again without Boat`. |
 | `status` | `--json`: `boat` is an object (it was null with Boat off; it stays null with no provider, 2.5): the same fields, `starts` null, `warm` `[]`, `outage` and `auth` at rest, plus `providers` (2.6). Text: the runs and boxes as with Boat; no `Boat paused` line; one line `remote: ssh hosts only (Boat off: <why>)`. `boatFail`: a line `FAIL: boat.enabled is true, but Boat is off: <why> (test-broker doctor)`, red on a TTY. `keptRows` > 0: `warning: <n> Boat box(es) may still be up (they were up when Boat turned off)`. |
 | `logs`, `cancel` | Work on ssh runs (the server now has `Runs` whenever a provider is on). |
-| `box list` | The hosts, as today. The `boxes` reply gets a new field `hiddenBoatRows: number` (0 with Boat on); the text adds `<n> Boat box row(s) not shown: Boat is off` when it is above 0. The old `boxes [--json]` alias strips `hiddenBoatRows` as it strips `view` (`cmd/box.ts`, `cmdBoxes`), so its output stays exact. |
+| `box list` | The hosts, as today. The `boxes` reply gets a new field `hiddenBoatRows: number`, only from a server with Boat off (absent with Boat on: that reply is as before); the text adds `<n> Boat box row(s) not shown: Boat is off` when it is above 0. The old `boxes [--json]` alias strips `hiddenBoatRows` as it strips `view` (`cmd/box.ts`, `cmdBoxes`), so its output stays exact. |
 | `box show`, `pause`, `resume`, `reset <box>` / `--all`, `probe` | Work on hosts, as today. A hidden Boat box: `no box <q> in the pool (Boat is off on this machine; its Boat boxes are not managed)`, exit 1. |
 | `box add ssh` | Step 1 (the Boat refusal) goes. Against an older server (hello `ssh: needs-boat`), the reload's `restartNeeded` says so, as today. |
 | `box remove` | Unchanged. |
@@ -295,7 +297,7 @@ It reads `status` and `usage` (`web.ts`, `web/index.html`, `web-runs.ts`):
 | `ssh.sshBin`, `ssh.scpBin` | restart (as today) | restart |
 | other `ssh.*`, `ssh.hosts` | applies (as today) | **applies** (new; was restart) |
 | shared `boat.*` keys (6.3) | applies | applies (to the hosts) |
-| Boat-only `boat.*` keys (6.3) | applies | kept in the config in use, with **no effect** until a start with Boat on |
+| Boat-only `boat.*` keys (6.3) | applies | kept in the config in use, with **no effect** until a start with Boat on (the change line ends `(no effect: Boat is off)`) |
 
 Boat on ↔ off stays restart-only (operator decision 8; reload on is #85):
 
@@ -338,7 +340,10 @@ hosts needs no restart: `BoatRuns` exists with Boat off (2.1); `startBoat` makes
    call private, now runs on the ssh hosts when every shard fits there (before: it ran here). Such a run never moves
    to Boat, also on a retry; when its shards do not all fit on the hosts, it runs here, as before.
 2. **Fewer `gh` calls.** A run that fits on the hosts entirely makes no `gh api repos/<repo>` call. The gate is
-   checked when a shard needs Boat: at the ask, or at a retry that moves a shard to Boat.
+   checked when a shard needs Boat: at the ask, or at a retry that moves a shard to Boat. The same for the privacy
+   check of `remote.extraRepos` (`extraBundle`): it guards code shipped to Boat, so a run on the hosts makes none (a
+   public extra repo runs there). A shard on Boat still checks, also one that moves there later (a bundle built for
+   the hosts is checked before it goes to Boat).
 3. **One new reason a run goes here:** `ssh hosts filled while the ask waited; ask again`, for an ask that fit on the
    hosts outside the queue but not inside it, when its gate was not checked yet. It is rare (two asks racing for the
    last slot) and the run goes here as for any other why.
@@ -427,7 +432,7 @@ and 3 are merged and the full suite passes. The release notes carry section 5.2.
    (`core/boatpool.ts`, with reconcile's `known` from the DB); `boat.enabled` and `boatSetting()`
    (`machine-config.ts`, `providers.ts`); `BoatDeps.boatOff`, `boatOn`, every gate of 2.2, `refreshSpeed`'s `alive`
    from the DB, `reconcileTick`/`sweepTick`/`planTick`, the `untracked` events (and `usage.ts` reading them), the
-   whys of 3.1, `peek` with Boat off; B1 (2.3: `boatOffFor`, `Run.boatOff`, `gateChecked`, `moveShard`, `waitForBox`,
+   whys of 3.1, `peek` with Boat off; B1 (2.3: `runBoatOff`, `Run.boatOff`, `gateChecked`, `moveShard`, `waitForBox`,
    the gate as a Boat-placement check with Boat on); `startBoat` never null (`boat-side.ts`, `main.ts`). Tests:
    `test/fail-boat.ts`, `test/tb/ssh-only.test.ts` (2.7, with S1, S2 and B1), a `core` test of `hidden`.
 2. **PR 1b, what the server says.** `providers.ts` types in use; `status().providers`, `hiddenBoatRows` in the

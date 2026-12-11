@@ -1493,7 +1493,10 @@ export class BoatRuns implements BoatSide, Runs {
       this.record(() => this.d.usage!.setGit(run.id, { tree: s.tree }))
       const base = await this.d.baseOf(o.cfg.root)
       const branch = await defaultBranch(o.cfg.root).catch(() => null)
-      const extras = await this.extras(o.cfg.root, s.commit, o.cfg.boat!.extraRepos)
+      // the privacy check of the extra repos guards code shipped to Boat only: asked when a shard is on Boat now (as
+      // before #72); a shard that moves to Boat later is checked before its extras ship (extraPrivate)
+      const boatNow = this.boatOn && run.shards.some((x) => !this.isSsh(x.box))
+      const extras = await this.extras(o.cfg.root, s.commit, o.cfg.boat!.extraRepos, boatNow)
       // the commit is the base: the seed brings it (cached), and no snapshot bundle is needed
       if (base === s.commit) return { sha: s.commit, base, bundle: null as string | null, branch, extras, dirty: s.dirty }
       // no base at all: the bundle holds the commit's whole history, so the box still needs no GitHub
@@ -1725,7 +1728,7 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   /** Each extra repo's commit for this run (a sha, or read from a JSON file in the commit under test) and its bundle. */
-  private async extras(root: string, commit: string, list: ExtraRepo[]): Promise<Extra[]> {
+  private async extras(root: string, commit: string, list: ExtraRepo[], check: boolean): Promise<Extra[]> {
     const out: Extra[] = []
     for (const x of list) {
       let sha: unknown
@@ -1744,11 +1747,14 @@ export class BoatRuns implements BoatSide, Runs {
       const key = `${x.repo}@${sha}`
       let p = this.extraBuilds.get(key)
       if (!p) {
-        p = this.extraBundle(x.repo, sha as string)
+        p = this.extraBundle(x.repo, sha as string, check)
         this.extraBuilds.set(key, p)
         p.finally(() => this.extraBuilds.delete(key)).catch(() => {})
       }
-      out.push({ name: x.name, repo: x.repo, sha: sha as string, file: await p })
+      const file = await p
+      // a build in flight for an ssh run was not checked: checked now
+      if (check) await this.extraPrivate(x.repo, file)
+      out.push({ name: x.name, repo: x.repo, sha: sha as string, file })
     }
     return out
   }
@@ -1758,9 +1764,11 @@ export class BoatRuns implements BoatSide, Runs {
   /**
    * `state/extra/<owner__name>-<sha12>.bundle`: the commit's whole history (`refs/cib/extra`). The commit is fetched
    * once into a bare cache repo here, over gh's own login (a credential helper: no token in argv or on disk). Only a
-   * private repo is shipped. Bundles unused for 7 days are removed when a new one is built.
+   * private repo is shipped to Boat: `check` (a shard on Boat) asks before the fetch. Built with no check (every shard
+   * on ssh hosts, #72): `<bundle>.unchecked` says so, and extraPrivate asks before it goes to Boat. Bundles unused for
+   * 7 days are removed when a new one is built.
    */
-  private async extraBundle(repo: string, sha: string): Promise<string> {
+  private async extraBundle(repo: string, sha: string, check: boolean): Promise<string> {
     const dir = join(this.d.stateDir, 'extra')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const file = join(dir, `${repoDir(repo)}-${sha.slice(0, 12)}.bundle`)
@@ -1768,13 +1776,10 @@ export class BoatRuns implements BoatSide, Runs {
       utimesSync(file, new Date(), new Date())
       return file
     }
-    let priv: boolean
-    try {
-      priv = await this.d.isPrivate(repo)
-    } catch (e) {
-      throw new Error(`extra repo ${repo}: cannot tell if it is private (${(e as Error).message})`)
-    }
-    if (!priv) throw new Error(`extra repo ${repo} is not private: test-broker ships only private repos to Boat`)
+    if (check) {
+      await this.privateOrThrow(repo)
+      rmSync(`${file}.unchecked`, { force: true })
+    } else writeFileSync(`${file}.unchecked`, '')
     const bare = join(dir, `${repoDir(repo)}.git`)
     if (!existsSync(join(bare, 'HEAD'))) {
       mkdirSync(bare, { recursive: true })
@@ -1794,9 +1799,30 @@ export class BoatRuns implements BoatSide, Runs {
     const now = this.d.now()
     for (const f of readdirSync(dir)) {
       const p = join(dir, f)
-      if (p !== file && f.endsWith('.bundle') && now - statSync(p).mtimeMs > 7 * 86_400_000) rmSync(p, { force: true })
+      if (p !== file && f.endsWith('.bundle') && now - statSync(p).mtimeMs > 7 * 86_400_000) {
+        rmSync(p, { force: true })
+        rmSync(`${p}.unchecked`, { force: true })
+      }
     }
     return file
+  }
+
+  /** an extra repo GitHub calls private, or the error that keeps it off Boat */
+  private async privateOrThrow(repo: string) {
+    let priv: boolean
+    try {
+      priv = await this.d.isPrivate(repo)
+    } catch (e) {
+      throw new Error(`extra repo ${repo}: cannot tell if it is private (${(e as Error).message})`)
+    }
+    if (!priv) throw new Error(`extra repo ${repo} is not private: test-broker ships only private repos to Boat`)
+  }
+
+  /** before an extra repo's bundle goes to Boat: one built with no check (for ssh hosts, #72) is checked now, once */
+  private async extraPrivate(repo: string, file: string) {
+    if (!existsSync(`${file}.unchecked`)) return
+    await this.privateOrThrow(repo)
+    rmSync(`${file}.unchecked`, { force: true })
   }
 
   /** Send an extra repo's bundle unless the box already holds that commit's (`~/cib/extra/<name>.sha`). */
@@ -2090,6 +2116,13 @@ export class BoatRuns implements BoatSide, Runs {
       // the box is up and the snapshot made: the start deadline is met; uploads have their own limits
       s.ready = true
       const ssh = this.isSsh(s.box)
+      // a Boat box gets private extra repos only: a bundle built for ssh hosts was not checked (#72)
+      if (!ssh)
+        try {
+          for (const x of sn.extras) await this.extraPrivate(x.repo, x.file)
+        } catch (e) {
+          return result(null, `snapshot failed: ${(e as Error).message}`)
+        }
       // the slot prep could not reach the host (ssh exit 255): it is down, not bad
       let unreachable = false
       try {

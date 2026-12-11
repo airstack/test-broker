@@ -450,6 +450,37 @@ test('B1, Boat on: two asks race for the last host slots; the one whose gate was
   await t.end()
 })
 
+test('extra repos on ssh hosts (#72): no privacy check (no gh call) with Boat off, a public repo ships; with Boat on a shard on Boat still checks', async () => {
+  const gw = makeOrigin(join(tmp('tb-gw-'), 'o'), 'org/gw')
+  const pub = (r: string) => r !== 'org/gw'
+  // Boat off: the run on a host gets the extra repo, public as it is; no gate call, no extra repo check
+  let t = await setup({ extra: gw, privOf: pub })
+  let r = await t.run('one')
+  assert.equal(r.code, 0, r.out + r.receipt)
+  const host = /on=(h[12])/.exec(r.out)![1]
+  assert.ok(existsSync(join(t.ssh.home(host), 'cib', 'extra', 'gw.bundle')), 'the bundle is on the host')
+  await t.end()
+  noBoat(t)
+  // Boat on: a run on the hosts makes no check either; a shard on Boat checks the bundle the ssh run built, and a
+  // public extra repo does not go there
+  t = await setup({ boatOn: true, extra: gw, privOf: pub })
+  r = await t.run('one')
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.deepEqual(t.gateCalls, [])
+  r = await t.run('big')
+  assert.notEqual(r.code, 0)
+  assert.match(r.receipt, /extra repo org\/gw is not private: test-broker ships only private repos to Boat/)
+  assert.deepEqual(t.gateCalls, ['me/app', 'org/gw'])
+  await t.end()
+  // Boat on, a private extra repo: a shard on Boat checks it at the snapshot (as before #72), once
+  t = await setup({ boatOn: true, extra: gw })
+  r = await t.run('big')
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.out, /on=boat/)
+  assert.deepEqual(t.gateCalls, ['me/app', 'org/gw'])
+  await t.end()
+})
+
 test('startBoat: off by config makes no boat call; auto with a failing CLI makes one; a missing CLI; enabled true logs a FAIL', async () => {
   const dir = tmp('tb-startboat-')
   const bin = writeFailBoatBin(join(dir, 'bin'))
