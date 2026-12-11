@@ -120,6 +120,8 @@ test('.test-broker/remote.sh on a fake box: bundle, tree check, the release tag,
   fake(bin, 'node', log, ['CI', 'TEST_BROKER_CPUS', 'TB_RELEASE_TAG'], `[ "$1" = -v ] && { echo "\${NODE_VER:-v24.1.0}"; exit 0; }\necho "cib: $(env | grep -c '^CIB_') | x: $(cat test/a/x.test.ts) | tmp: $TMPDIR | describe: $(git describe --tags --match 'v*' --abbrev=0 2>&1)" >> ${JSON.stringify(log)}`)
   const env = { ...gitEnv, HOME: home, PATH: `${bin}:${process.env.PATH}`, CIB_REPO: 'me/tb', CIB_SHA: sha, CIB_SLOT: '0', CIB_BUNDLE: bundle, CIB_DIRTY: '0', CIB_MIN_FREE_GB: '0', CIB_SHM_DIR: join(root, 'shm') } as NodeJS.ProcessEnv
   delete env.TEST_BROKER_CPUS
+  // run on a box, this test itself runs under a shard whose CIB_RUN its fake box must not see (the case below sets it)
+  for (const k of Object.keys(env)) if (k.startsWith('CIB_') && !['CIB_REPO', 'CIB_SHA', 'CIB_SLOT', 'CIB_BUNDLE', 'CIB_DIRTY', 'CIB_MIN_FREE_GB', 'CIB_SHM_DIR'].includes(k)) delete env[k]
   const run = (args: string[], more: Record<string, string> = {}) => spawnSync('bash', [join(slot, 'remote.sh'), sha, ...args], { encoding: 'utf8', env: { ...env, ...more } })
   const lines = () => readFileSync(log, 'utf8').trim().split('\n')
 
