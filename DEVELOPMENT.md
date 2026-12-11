@@ -57,8 +57,9 @@ How it works:
   sends the release tag below HEAD as `TB_RELEASE_TAG` (`remote.passEnv`), and `remote.sh` adds it to the box's clone.
 - A new test file needs no config change: the `rest` shard takes every file but `boat-side`.
   `test/tb/dogfood.test.ts` checks that the shards cover each test file exactly once.
-- A public repo never runs on Boat unless its owner is in the machine's `boat.owners`. Before #72 the same gate
-  also keeps it off ssh hosts, so the full suite runs here with a lease.
+- This repo is public, so the repo gate keeps it off Boat (Boat takes only private repos whose owner is in
+  `boat.owners`). Since #72 the gate is Boat's only: the shards go to the ssh hosts. With no ssh host free, a light
+  suite runs here with a lease; a heavy one (`test`) whose remote run does not start exits 75 (busy: try again later).
 
 ## Releases
 

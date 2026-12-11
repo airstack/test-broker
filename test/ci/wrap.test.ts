@@ -126,7 +126,7 @@ test('a process that left the group (setsid) dies with the run: on --kill, on a 
 test('a wrapper that ends after a new run took the slot leaves the new run and its run.pid and run.tok alone', async () => {
   const home = tmp()
   // the script runs until the file "go" is there
-  const d = slot(home, 0, `until [ -e "${'$'}{0%/*}/go" ]; do sleep 0.1; done; exit 0\n`)
+  const d = slot(home, 0, `until [ -e "${'$'}{0%/*}/go" ] || [ ! -d "${'$'}{0%/*}" ]; do sleep 0.1; done; exit 0\n`)
   const w = spawn('bash', [join(d, 'cib-wrap.sh'), 'x'], { stdio: 'ignore' })
   const ended = new Promise((res) => w.on('close', res))
   await until(() => existsSync(join(d, 'run.pid')) && existsSync(join(d, 'run.tok')), 'the run')

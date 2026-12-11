@@ -99,6 +99,7 @@ if [ -n "${TB_RELEASE_TAG:-}" ]; then
   fi
 fi
 flock -u 8
+exec 8>&-
 cd "$WT" || exit 90
 git checkout --quiet --force --detach "$SHA" || exit 92
 # drop what an earlier run left: tracked edits and untracked files (nothing here is ignored that a run needs)
@@ -116,7 +117,11 @@ CPUS=${CIB_CPUS:-$(nproc)}
 [[ "$CPUS" =~ ^[1-9][0-9]*$ ]] || CPUS=$(nproc)
 # the tests drive test-broker's own wrapper and fake boxes: none of the broker's variables for THIS run may reach
 # them (CIB_SLOT, CIB_BUNDLE … would change what a test's wrapper does)
+# CIB_RUN stays: the wrapper kills every process that carries it when the shard is killed, also ones a test started
+# in its own session (the inner wrappers set their own CIB_RUN on their children)
+cib_run=${CIB_RUN:-}
 unset "${!CIB_@}" TB_RELEASE_TAG GITHUB_TOKEN TEST_BROKER_CPUS TEST_BROKER_LEASE
+[ -n "$cib_run" ] && export CIB_RUN="$cib_run"
 export CI=1 FORCE_COLOR=0 NO_COLOR=1
 
 # --- the tests

@@ -133,6 +133,10 @@ test('.test-broker/remote.sh on a fake box: bundle, tree check, the release tag,
   let l = lines()
   assert.equal(l.length, 2)
   assert.match(l[0], /^cib: 0 \| x: under test \| tmp: .*\/shm\/cib-me__tb-0 \| describe: v1\.2\.3$/)
+  // CIB_RUN stays for the tests (the wrapper's kill sweep finds what they started in their own sessions): one CIB_ var
+  r = run(['files', 'test/a'], { CIB_RUN: 'run-token-1', TB_RELEASE_TAG: `v1.2.3 ${base}` })
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  assert.match(lines().at(-2)!, /^cib: 1 \|/)
   assert.equal(l[1], 'node --test --test-concurrency=3 test/a/x.test.ts test/b/z.test.ts | CI=1 TEST_BROKER_CPUS=unset TB_RELEASE_TAG=unset')
 
   // a reused slot: a leftover file goes; no CIB_CPUS: the box's nproc; the tag is there already; a bad tag value is said
@@ -210,6 +214,6 @@ test('scripts/test.sh: test-broker run with the direct command after --; the dir
 
   // bad calls: 2, nothing run
   const n = readFileSync(log, 'utf8').split('\n').length
-  for (const a of [[], ['nope'], ['test', 'test/tb/eta.test.ts'], ['test-file'], ['typecheck', 'x']]) assert.equal(run(a).status, 2, a.join(' '))
+  for (const a of [[], ['nope'], ['test', 'test/tb/eta.test.ts'], ['test-file'], ['typecheck', 'x'], ['test-file', '--test-name-pattern=foo']]) assert.equal(run(a).status, 2, a.join(' '))
   assert.equal(readFileSync(log, 'utf8').split('\n').length, n)
 })

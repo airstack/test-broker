@@ -37,7 +37,10 @@ direct() {
 SUITE=${1:-}
 case "$SUITE" in
   test | typecheck) [ $# -eq 1 ] || { echo "scripts/test.sh: $SUITE takes no args (one file: scripts/test.sh test-file <file>...)" >&2; exit 2; } ;;
-  test-file) [ $# -ge 2 ] || usage ;;
+  test-file)
+    # at least one file: node --test with flags only would run its default globs, most of the full suite, as a light suite
+    files=0; for a in "${@:2}"; do case "$a" in -*) ;; *) files=$((files + 1)) ;; esac; done
+    [ "$files" -ge 1 ] || { echo "scripts/test.sh: test-file needs at least one test file" >&2; exit 2; } ;;
   *) usage ;;
 esac
 if [ -z "${CI:-}" ] && [ -z "${TEST_BROKER_OFF:-}" ] && command -v test-broker >/dev/null 2>&1; then
