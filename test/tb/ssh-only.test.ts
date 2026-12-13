@@ -475,7 +475,7 @@ test('B1, Boat on: two asks race for the last host slots; the one that lost asks
   await t.end()
 })
 
-test('B1, Boat on: the same race with a repo the gate refuses: the run that lost goes here with the gate\'s why, and Boat is not called', async () => {
+test('B1, Boat on: the same race with a repo the gate refuses: the run that lost goes here with a why that names the full hosts and the gate (#93), and Boat is not called', async () => {
   // the owner not in boat.owners (no gh call), then a public repo (one gh call, for the run that lost)
   const cases: [Opts, string, string[]][] = [
     [{ owners: [] }, 'Boat: owner me is not in boat.owners on this machine', []],
@@ -485,7 +485,10 @@ test('B1, Boat on: the same race with a repo the gate refuses: the run that lost
     const t = await setup({ boatOn: true, ...o })
     const [a, b] = await Promise.all([t.ask('two'), t.ask('two')])
     assert.ok('run' in a, JSON.stringify(a))
-    assert.deepEqual(b, { why }, 'the broker runs it here')
+    assert.ok('why' in b, JSON.stringify(b))
+    // the hosts could hold the run but have no room now, and Boat refuses the repo: both parts, so it is not read as a
+    // setup problem (#93)
+    assert.match(b.why, new RegExp(`^ssh: no room now for 2 of 2 shard\\(s\\) \\(h1 busy, h2 busy\\); ${why.replace(/[.()]/g, '\\$&')}$`), 'the broker runs it here')
     assert.deepEqual(t.gateCalls, gate)
     const ra = await t.follow(a.run)
     assert.equal(ra.code, 0, ra.out + ra.receipt)

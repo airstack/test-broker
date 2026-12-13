@@ -33,6 +33,7 @@ import { BoatAuth, isUnauthorized } from './boat-auth.ts'
 import { StealTracker, parseStealLine, timeoutLine as findTimeout } from './steal.ts'
 import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
+import { FileTotals } from './file-totals.ts'
 import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain, type Pause } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 import { boatSetting, NOT_SET_UP, type BoatSetting, type BoatState, type RemoteProviders } from './providers.ts'
@@ -105,6 +106,8 @@ type ShardRun = {
   /** a cancel or a run-wide kill (start deadline, maxSec, an error): set even when the shard was already killed, so a
    *  hung shard never runs again after one */
   stop: string | null
+  /** a run-wide kill (maxSec, the start deadline) ended it, not a cancel: a cut shard prints its finished files (#94) */
+  cut?: boolean
   /** its box failed under it for a reason of Boat's (its sandbox was not ready: Boat was updating it, #26): it runs
    *  again on another box, and the box is not charged */
   notReady?: boolean
@@ -190,8 +193,12 @@ type Run = {
   notStart: ((why: string) => void) | null
   /** boxes that did not start for this run: none of its shards is placed on them again */
   badStarts: Set<string>
-  /** when the suite's maxSec kills the run (Date.now() time); a shard placed again through a wait moves it on */
+  /** when the suite's maxSec kills the run (Date.now() time); a shard placed again through a wait moves it on, and so
+   *  does a shard run again after a box fault (by its time on the faulted box, #94) */
   maxEnd: number
+  /** seconds added to maxEnd for shards run again after a box fault (#94; the largest rerun's time on its faulted box):
+   *  the maxSec cut names them */
+  givenBackSecs: number
   /** the tree the run tests, once the snapshot is made: HEAD, and the snapshot commit when the worktree had changes */
   tree?: { head: string; commit: string; dirty: boolean }
   /** the run puts its shards on ssh hosts first (#42): at the ask, and when a shard is placed again */
@@ -729,6 +736,13 @@ export class BoatRuns implements BoatSide, Runs {
       this.undoSsh(sshPicks, o.repo)
       return { why: SSH_FILLED_WHY }
     }
+    // Boat refuses the run (the repo gate, sign-in, the outage pause) and the hosts have no room for the rest: the why
+    // names both, so a full host is not read as a setup problem (#93)
+    if (rest.length && useSsh && o.boatOff) {
+      const why = this.noSshRoom(rest, all, o.boatOff)
+      this.undoSsh(sshPicks, o.repo)
+      return { why }
+    }
     const placed = rest.length ? await this.reserveBoat(o, rest, key) : { picks: [] as Pick[] }
     if ('why' in placed) {
       this.undoSsh(sshPicks, o.repo)
@@ -746,6 +760,7 @@ export class BoatRuns implements BoatSide, Runs {
       gateChecked: o.gateChecked,
       cfg: this.d.cfg,
       maxEnd: 0,
+      givenBackSecs: 0,
       shards: shards.map((x) => ({
         shard: x.shard, box: x.box, size: x.size, slot: x.slot, how: x.how, ac: new AbortController(), fetch: new AbortController(), why: null, ready: false, started: false, t0: this.d.now(), log: '', artifacts: null, left: false,
         etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null, moves: 0,
@@ -872,14 +887,14 @@ export class BoatRuns implements BoatSide, Runs {
   }
 
   /**
-   * Boat off: why the run's `rest` shards (of `all`) have no ssh host (#72, spec 3.1): a shard no host could ever
+   * Why the run's `rest` shards (of `all`) have no ssh host (#72, spec 3.1), ending with why Boat cannot take them (`boat`: Boat off, or the gate, #93): a shard no host could ever
    * hold; else a run the hosts together can never hold at once (their slots, units or RAM in all, against the run's
    * shards: a run is all on ssh hosts or not remote); else the hosts as they are now (boxView).
    */
-  private noSshRoom(rest: BoatShard[], all: BoatShard[]): string {
+  private noSshRoom(rest: BoatShard[], all: BoatShard[], boat = 'Boat is off on this machine'): string {
     const caps = this.ssh.cfg.hosts.map((h) => this.ssh.cap(sshBoxName(h.name))).filter((c) => c != null)
     const never = rest.find((s) => !caps.some((c) => s.units <= c.units && s.memMb <= c.memMb))
-    if (never) return `ssh: no host holds ${never.name} (${never.units} unit(s), ${never.memMb} MB); Boat is off on this machine`
+    if (never) return `ssh: no host holds ${never.name} (${never.units} unit(s), ${never.memMb} MB); ${boat}`
     const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0)
     const has = { slots: sum(caps.map((c) => c.slots)), units: sum(caps.map((c) => c.units)), memMb: sum(caps.map((c) => c.memMb)) }
     const needs = { units: sum(all.map((s) => s.units)), memMb: sum(all.map((s) => s.memMb)) }
@@ -889,10 +904,10 @@ export class BoatRuns implements BoatSide, Runs {
       ...(has.memMb < needs.memMb ? [`${has.memMb} MB in all, the run needs ${needs.memMb}`] : []),
     ]
     const slotsShort = has.slots < all.length
-    if (short.length) return `ssh: the hosts can never hold the ${all.length} shard(s) of this run at once (${short.join('; ')}): add a host${slotsShort ? ', or give one more slots (ssh.hosts[].slots)' : ''}; Boat is off on this machine`
+    if (short.length) return `ssh: the hosts can never hold the ${all.length} shard(s) of this run at once (${short.join('; ')}): add a host${slotsShort ? ', or give one more slots (ssh.hosts[].slots)' : ''}; ${boat}`
     const ctx = this.boxCtx()
     const hosts = this.pool.boxes().filter(isSshRow).map((b) => `${sshHostName(b.name)} ${boxView(b, ctx).shown}`)
-    return `ssh: no room now for ${rest.length} of ${all.length} shard(s)${hosts.length ? ` (${hosts.join(', ')})` : ''}; Boat is off on this machine`
+    return `ssh: no room now for ${rest.length} of ${all.length} shard(s)${hosts.length ? ` (${hosts.join(', ')})` : ''}; ${boat}`
   }
 
   /** Give back ssh picks no shard started on: their units, and the host when nothing else holds it. */
@@ -1132,13 +1147,16 @@ export class BoatRuns implements BoatSide, Runs {
       }
     // the repo gate is Boat's only: asked only when not every shard fits on the hosts (B1, #72)
     const why = await this.gate(o.repo)
-    if (why) return { why }
+    // the hosts are in use for this suite but have no room for every shard now: name both (#93)
+    const sshOn = this.ssh.cfg.mode === 'on' && this.sshAllowed(o.cfg, o.suite)
+    const both = (w: string) => ({ why: sshOn ? this.noSshRoom(o.suite.boat!.shards.filter((s) => !viaSsh.some((p) => p.shard === s)), o.suite.boat!.shards, w) : w })
+    if (why) return both(why)
     // read only: a peek makes no Boat call, so it reports the sign-in as the last call found it
     const signedOut = this.auth.why()
-    if (signedOut) return { why: signedOut }
+    if (signedOut) return both(signedOut)
     // read only: a peek never ends the pause (check() would, once it ran out)
     const out = this.outage.view()
-    if (out.paused) return { why: `Boat paused until ${new Date(out.until!).toISOString().slice(11, 16)} UTC: box starts kept failing (last: ${out.last})` }
+    if (out.paused) return both(`Boat paused until ${new Date(out.until!).toISOString().slice(11, 16)} UTC: box starts kept failing (last: ${out.last})`)
     const env = this.envOf(o.cfg)
     // read only: the pool's filter as the last real ask got it (poolGate may create or mark the environment and
     // delete unfit boxes, so a peek never calls it)
@@ -1474,6 +1492,7 @@ export class BoatRuns implements BoatSide, Runs {
     mkdirSync(dir, { recursive: true })
     const abortAll = (why: string) => {
       for (const s of run.shards) {
+        s.cut = !s.stop
         s.stop ??= why
         if (!s.ac.signal.aborted) {
           s.why = why
@@ -1505,7 +1524,7 @@ export class BoatRuns implements BoatSide, Runs {
     const overMax = () => {
       if (run.done) return
       const left = run.maxEnd - Date.now()
-      if (left <= 0) return abortAll(`over the suite's maxSec (${sb.maxSec}s)`)
+      if (left <= 0) return abortAll(`over the suite's maxSec (${sb.maxSec}s${run.givenBackSecs ? `, plus ${run.givenBackSecs}s given back for the time on a faulted box` : ''})`)
       const t = setTimeout(overMax, left)
       t.unref?.()
       run.timers.push(t)
@@ -1914,7 +1933,14 @@ export class BoatRuns implements BoatSide, Runs {
       if (hung && !s.stop) this.pool.charge(from, `no output for ${silentSec}s (a hang)`)
       return { ...first, reason: `box fault on ${from}: ${fault}; no other box to run it again (${why}): run it again` }
     }
-    const say = `box fault on ${from} (${fault}); running the shard again on ${s.box}`
+    // its time on the faulted box does not come out of the suite's maxSec (#94): the rerun gets that time back. The
+    // deadline is the run's: two reruns at once get the larger time back, not the sum
+    const back = Math.max(0, first.secs ?? 0)
+    if (back > run.givenBackSecs) {
+      run.maxEnd += (back - run.givenBackSecs) * 1000
+      run.givenBackSecs = back
+    }
+    const say = `box fault on ${from} (${fault}); running the shard again on ${s.box}${back ? ` (its ${back}s on ${from} do not count toward the suite's maxSec)` : ''}`
     this.d.log(`run ${run.id}: ${name}: ${say}`)
     this.emit(run, { t: 'state', shard: name, state: 'retrying', message: say })
     s.log += `\ntest-broker: ${say}\n`
@@ -2241,6 +2267,8 @@ export class BoatRuns implements BoatSide, Runs {
         const oomLines = new OomLines()
         // this attempt's "Cannot find module" lines (install-fault.ts, #20)
         const installLines = new InstallLines()
+        // this attempt's finished test files (#94): a shard cut at maxSec says what passed and failed before the cut
+        const fileTotals = new FileTotals()
         let partial = ''
         let carry = ''
         // Boat answered 401 (signed out on this host): the shard never ran, and running it again cannot help
@@ -2257,6 +2285,7 @@ export class BoatRuns implements BoatSide, Runs {
               // bookkeeping: it never fails the shard
               try {
                 s.sum.feed(d)
+                fileTotals.feed(d)
               } catch {}
               s.log = (s.log + d).slice(-LOG_TAIL)
               this.emit(run, { t: 'log', shard: name, data: d })
@@ -2332,6 +2361,21 @@ export class BoatRuns implements BoatSide, Runs {
           // a killed shard (deadline, silence, maxSec) still left its files; a lost box answers nothing, so don't wait on it
           // (a cancel aborts s.fetch: no one is left to read them)
           if (sig.aborted && code !== 255) await this.fetchArtifacts(run, s, id, o.cfg)
+          // a run-wide kill (maxSec, the start deadline) ends the tests before their totals line (#94): the files that
+          // finished, from this attempt's output
+          const cut = sig.aborted && s.cut && !s.hung ? (() => {
+            try {
+              return fileTotals.summary()
+            } catch {
+              return null
+            }
+          })() : null
+          if (cut) {
+            const say = `test-broker: ${s.why ?? s.stop}: ${cut}\n`
+            s.log += `\n${say}`
+            this.emit(run, { t: 'log', shard: name, data: say })
+            return result(null, `${s.why ?? s.stop}; ${cut}`)
+          }
           // no exit status twice (not a kill of ours): Boat or the box, not the tests (#26). Not exit 255: a test command
           // can exit 255 itself
           return result(null, s.why ?? (code === 255 ? 'connection to the box lost (exit 255)' : 'no exit status from boat exec'), !sig.aborted && !signedOut && code === null)
