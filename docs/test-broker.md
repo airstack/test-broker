@@ -666,8 +666,15 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   run's steal so far (`cib-wrap.sh --kill`), so the hang itself gives a steal sample. Any other end (maxSec, a cancel, no
   other box free) charges the first box once. A cancel or a run-wide kill (start deadline, maxSec) never runs a
   killed shard again. Seen 2026-12-04: a box at 25% steal hung the same shard for 600 s in two runs in a row, and the
-  operator drained it by hand. Known cost: a run with a hang takes longer (the silence, then the whole shard again),
-  and the rerun still ends at the suite's `maxSec`, counted from the run's start.
+  operator drained it by hand. Known cost: a run with a hang takes longer (the silence, then the whole shard again).
+  A shard run again after any box fault (a hang too) gets its time on the faulted box back (#94): the run's `maxSec`
+  deadline moves on by that time, and the output says `(its <n>s on <box> do not count toward the suite's maxSec)`.
+  Before, the rerun ended at `maxSec` counted from the run's start, and a slow rerun was cut with no result. A cut
+  then says `over the suite's maxSec (<n>s, plus <m>s given back for the time on a faulted box)`.
+- **A shard cut by a run-wide kill** (maxSec, the start deadline) never prints its runner's totals line. The broker
+  prints the totals of the test files that finished in that try, in the output and in the shard's reason (#94):
+  `<k> test file(s) finished before the cut: <f> failed, <p> passed, <s> skipped; failed in: <files>`. It reads
+  vitest's line per file (` ✓ |project| src/a.test.ts (12 tests | 1 skipped) 345ms`); other runners give no such line.
 - **Pauses and drains:** to keep a box out, pause it: `test-broker box pause <box> [--for 2h] [--reason "<why>"]`
   (see CLI, Pause); `test-broker box resume <box>` puts it back. A pause never deletes a box. The automatic drains
   (retire's, an install's and a hang's) take a Boat box out for good: no new shards, deleted once free (at once when
@@ -784,7 +791,9 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   gate check (no `gh` call). The gate is checked when a shard needs Boat: at the ask (also when another ask took the
   last host slot meanwhile: the ask then checks the gate and is placed once more, so Boat can take it), or at a retry
   that moves a shard to Boat. A run of a repo that fails the gate never moves to Boat, also on a retry; when its shards do not all
-  fit on the hosts, it runs locally, and the ask says why.
+  fit on the hosts, it runs locally, and the ask says why. The why names both parts (#93), so a full host is not
+  read as a setup problem: `ssh: no room now for 1 of 1 shard(s) (devops2 busy); Boat: owner airstack is not in
+  boat.owners on this machine` (the same forms as with Boat off, below, with Boat's reason at the end).
 - Code reaches a Boat box by bundle, never from GitHub: the run bundle (the snapshot; the whole history when there is
   no base). A clean commit that is not on origin also comes as a bundle, so a bundle does not mean uncommitted
   changes: `CIB_DIRTY` (1 = a snapshot of uncommitted changes, 0 = a clean commit) tells the remote script, and

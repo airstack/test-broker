@@ -30,7 +30,7 @@ esac
 exit 0
 `
 
-function setup(o: { shards?: { name: string; size?: string; units?: number; memGb?: number; args: string[] }[]; cfg?: (c: MachineConfig) => void; silentSec?: number; artifacts?: string[]; remote?: string; pool?: string; extraRepos?: unknown[]; extraUrl?: (repo: string) => string; isPrivate?: (repo: string) => Promise<boolean>; usage?: RunsDb; now?: () => number } = {}) {
+function setup(o: { shards?: { name: string; size?: string; units?: number; memGb?: number; args: string[] }[]; cfg?: (c: MachineConfig) => void; silentSec?: number; artifacts?: string[]; remote?: string; pool?: string; extraRepos?: unknown[]; extraUrl?: (repo: string) => string; isPrivate?: (repo: string) => Promise<boolean>; usage?: RunsDb; now?: () => number; maxSec?: number } = {}) {
   const root = tmp('tb-boat-')
   const { work } = makeOrigin(join(root, 'origins'), 'me/app')
   mkdirSync(join(work, '.test-broker'))
@@ -42,6 +42,7 @@ function setup(o: { shards?: { name: string; size?: string; units?: number; memG
   writeFileSync(join(work, '.test-broker.json'), JSON.stringify(doc))
   const cfg = parseRepoConfig(doc, work)
   if (o.silentSec) cfg.suites.all.boat!.silentSec = o.silentSec
+  if (o.maxSec) cfg.suites.all.boat!.maxSec = o.maxSec
   const mc = structuredClone(MACHINE_DEFAULTS)
   mc.boat.owners = ['me']
   mc.boat.hostId = 'h1'
@@ -2751,4 +2752,57 @@ test('pause and the old box drain: a drain still deletes a paused Boat box once 
   assert.equal(t.runs.pool.evict(b, 'make room'), false)
   assert.deepEqual(t.runs.pool.boxes().map((x) => x.name), [b])
   assert.equal(t.runs.boxesView().boxes[0].view.shown, 'paused')
+})
+
+// ---- maxSec after a box fault, and the totals of a cut shard (#94)
+
+test('maxSec (#94): a shard run again after a hang gets its time on the faulted box back; the cut names the time given back', async () => {
+  const t = setup({ shards: [{ name: 'a', units: 2, args: ['x'] }], silentSec: 0.4, maxSec: 5, cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large'] } })
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  // the first box prints a line every 0.2 s for about 3 s, then hangs (killed at about 3.4 s); the second runs 2.5 s and
+  // passes. maxSec 5: the rerun ends past 5 s from the start, but inside 5 s plus the first box's 3 s
+  let hot: string | null = null
+  t.boat.onCommand = (id, cmd, o) => {
+    if (cmd.includes('cib-wrap.sh" --kill')) return { code: 0, out: '' }
+    if (!cmd.includes('cib-wrap.sh" ')) return undefined
+    const first = (hot ??= id) === id
+    return new Promise<number>((res) => {
+      let n = 0
+      const tick = setInterval(() => {
+        if (first && n++ >= 15) return clearInterval(tick)
+        o.onData?.('working\n')
+      }, 200)
+      if (!first) setTimeout(() => (clearInterval(tick), o.onData?.(`passed\n${stealLine(1)}`), res(0)), 2500)
+      o.signal?.addEventListener('abort', () => (clearInterval(tick), res(143)), { once: true })
+    })
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run, 30_000)
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.out, new RegExp(`running the shard again on \\S+ \\(its [34]s on \\S+ do not count toward the suite's maxSec\\)`))
+  assert.doesNotMatch(r.receipt, /maxSec/)
+})
+
+test('maxSec (#94): a shard cut at maxSec prints the totals of the test files that finished before the cut', async () => {
+  const t = setup({ shards: [{ name: 'a', units: 2, args: ['x'] }], maxSec: 1, cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large'] } })
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  // vitest's line per file, then the shard runs on (no totals line) until the cut
+  t.boat.onCommand = (_id, cmd, o) => {
+    if (cmd.includes('cib-wrap.sh" --kill')) return { code: 0, out: '' }
+    if (!cmd.includes('cib-wrap.sh" ')) return undefined
+    o.onData?.(' \x1b[32m✓\x1b[39m |shared| src/a.int.test.ts (4 tests | 1 skipped) 240ms\n')
+    o.onData?.(' ❯ |shared| src/b.int.test.ts (3 tests | 1 failed) 5268ms\n     × a case 5259ms\n')
+    return new Promise<number>((res) => o.signal?.addEventListener('abort', () => res(143), { once: true }))
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const r = await runToEnd(t, a.run, 20_000)
+  assert.equal(r.code, 1, r.out + r.receipt)
+  const said = "over the suite's maxSec \\(1s\\): 2 test file\\(s\\) finished before the cut: 1 failed, 5 passed, 1 skipped; failed in: src/b.int.test.ts"
+  assert.match(r.out, new RegExp(`test-broker: ${said}`))
+  assert.match(r.receipt, new RegExp(said))
 })
