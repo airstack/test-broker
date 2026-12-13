@@ -6,7 +6,7 @@
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g
 /** a file line: its mark, an optional `|project|`, a test file, and `(N tests[ | k failed| k skipped| k todo…])` */
-const FILE_LINE = /^\s*(?:✓|❯|×|↓|✗|√)\s+(?:\|[^|\s]+\|\s+)?(\S+\.(?:[cm]?[jt]sx?|mts|cts))\s+\((\d+) tests?((?:\s*\|\s*\d+ [a-z]+)*)\)/
+const FILE_LINE = /^\s*(✓|❯|×|↓|✗|√)\s+(?:\|([^|\s]+)\|\s+)?(\S+\.(?:[cm]?[jt]sx?|mts|cts))\s+\((\d+) tests?((?:\s*\|\s*\d+ [a-z]+)*)\)/
 const PART = /(\d+) ([a-z]+)/g
 /** the most file names a summary lists as failed */
 const MAX_FAILED_FILES = 10
@@ -14,7 +14,7 @@ const MAX_FAILED_FILES = 10
 export type FileCounts = { passed: number; failed: number; skipped: number }
 
 export class FileTotals {
-  private files = new Map<string, FileCounts>()
+  private files = new Map<string, FileCounts & { file: string; bad: boolean }>()
   private part = ''
 
   /** output as it streams in; a line split across chunks is read once it ends */
@@ -29,16 +29,18 @@ export class FileTotals {
     if (raw.length > 2000) return
     const m = FILE_LINE.exec(raw.replace(ANSI, ''))
     if (!m) return
-    const total = Number(m[2])
+    const total = Number(m[4])
     let failed = 0
     let skipped = 0
-    for (const p of m[3].matchAll(PART)) {
+    for (const p of m[5].matchAll(PART)) {
       const n = Number(p[1])
       if (p[2] === 'failed') failed += n
       else if (p[2] === 'skipped' || p[2] === 'todo') skipped += n
     }
-    // a file printed twice (a retry of the file) counts once: its newest line
-    this.files.set(m[1], { passed: Math.max(0, total - failed - skipped), failed, skipped })
+    // a file printed twice (a retry of the file) counts once: its newest line. A file in two projects counts twice
+    const key = `${m[2] ?? ''} ${m[3]}`
+    // a ❯ or × mark is a failed file, also one that failed to load or in a hook (no "k failed" part)
+    this.files.set(key, { file: m[3], passed: Math.max(0, total - failed - skipped), failed, skipped, bad: failed > 0 || m[1] !== '✓' && m[1] !== '√' && m[1] !== '↓' })
   }
 
   /** the files that finished, and their counts summed; null when none finished */
@@ -50,11 +52,11 @@ export class FileTotals {
     if (!this.files.size) return null
     const tests = { passed: 0, failed: 0, skipped: 0 }
     const failedFiles: string[] = []
-    for (const [f, c] of this.files) {
+    for (const c of this.files.values()) {
       tests.passed += c.passed
       tests.failed += c.failed
       tests.skipped += c.skipped
-      if (c.failed) failedFiles.push(f)
+      if (c.bad && !failedFiles.includes(c.file)) failedFiles.push(c.file)
     }
     return { files: this.files.size, failedFiles, tests }
   }
@@ -65,6 +67,6 @@ export class FileTotals {
     if (!r) return null
     const { passed, failed, skipped } = r.tests
     const names = r.failedFiles.slice(0, MAX_FAILED_FILES).join(', ') + (r.failedFiles.length > MAX_FAILED_FILES ? `, and ${r.failedFiles.length - MAX_FAILED_FILES} more` : '')
-    return `${r.files} test file(s) finished before the cut: ${failed} failed, ${passed} passed, ${skipped} skipped${failed ? `; failed in: ${names}` : ''}. The files not yet finished did not run to the end`
+    return `${r.files} test file(s) finished before the cut: ${failed} failed, ${passed} passed, ${skipped} skipped${r.failedFiles.length ? `; failed in: ${names}` : ''}. The files not yet finished did not run to the end`
   }
 }

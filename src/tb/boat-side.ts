@@ -106,6 +106,8 @@ type ShardRun = {
   /** a cancel or a run-wide kill (start deadline, maxSec, an error): set even when the shard was already killed, so a
    *  hung shard never runs again after one */
   stop: string | null
+  /** a run-wide kill (maxSec, the start deadline) ended it, not a cancel: a cut shard prints its finished files (#94) */
+  cut?: boolean
   /** its box failed under it for a reason of Boat's (its sandbox was not ready: Boat was updating it, #26): it runs
    *  again on another box, and the box is not charged */
   notReady?: boolean
@@ -194,7 +196,8 @@ type Run = {
   /** when the suite's maxSec kills the run (Date.now() time); a shard placed again through a wait moves it on, and so
    *  does a shard run again after a box fault (by its time on the faulted box, #94) */
   maxEnd: number
-  /** seconds added to maxEnd for shards run again after a box fault (#94): the maxSec cut names them */
+  /** seconds added to maxEnd for shards run again after a box fault (#94; the largest rerun's time on its faulted box):
+   *  the maxSec cut names them */
   givenBackSecs: number
   /** the tree the run tests, once the snapshot is made: HEAD, and the snapshot commit when the worktree had changes */
   tree?: { head: string; commit: string; dirty: boolean }
@@ -1146,13 +1149,14 @@ export class BoatRuns implements BoatSide, Runs {
     const why = await this.gate(o.repo)
     // the hosts are in use for this suite but have no room for every shard now: name both (#93)
     const sshOn = this.ssh.cfg.mode === 'on' && this.sshAllowed(o.cfg, o.suite)
-    if (why) return { why: sshOn ? this.noSshRoom(o.suite.boat!.shards.filter((s) => !viaSsh.some((p) => p.shard === s)), o.suite.boat!.shards, why) : why }
+    const both = (w: string) => ({ why: sshOn ? this.noSshRoom(o.suite.boat!.shards.filter((s) => !viaSsh.some((p) => p.shard === s)), o.suite.boat!.shards, w) : w })
+    if (why) return both(why)
     // read only: a peek makes no Boat call, so it reports the sign-in as the last call found it
     const signedOut = this.auth.why()
-    if (signedOut) return { why: signedOut }
+    if (signedOut) return both(signedOut)
     // read only: a peek never ends the pause (check() would, once it ran out)
     const out = this.outage.view()
-    if (out.paused) return { why: `Boat paused until ${new Date(out.until!).toISOString().slice(11, 16)} UTC: box starts kept failing (last: ${out.last})` }
+    if (out.paused) return both(`Boat paused until ${new Date(out.until!).toISOString().slice(11, 16)} UTC: box starts kept failing (last: ${out.last})`)
     const env = this.envOf(o.cfg)
     // read only: the pool's filter as the last real ask got it (poolGate may create or mark the environment and
     // delete unfit boxes, so a peek never calls it)
@@ -1488,6 +1492,7 @@ export class BoatRuns implements BoatSide, Runs {
     mkdirSync(dir, { recursive: true })
     const abortAll = (why: string) => {
       for (const s of run.shards) {
+        s.cut = !s.stop
         s.stop ??= why
         if (!s.ac.signal.aborted) {
           s.why = why
@@ -1928,10 +1933,13 @@ export class BoatRuns implements BoatSide, Runs {
       if (hung && !s.stop) this.pool.charge(from, `no output for ${silentSec}s (a hang)`)
       return { ...first, reason: `box fault on ${from}: ${fault}; no other box to run it again (${why}): run it again` }
     }
-    // its time on the faulted box does not come out of the suite's maxSec (#94): the rerun gets that time back
+    // its time on the faulted box does not come out of the suite's maxSec (#94): the rerun gets that time back. The
+    // deadline is the run's: two reruns at once get the larger time back, not the sum
     const back = Math.max(0, first.secs ?? 0)
-    run.maxEnd += back * 1000
-    run.givenBackSecs += back
+    if (back > run.givenBackSecs) {
+      run.maxEnd += (back - run.givenBackSecs) * 1000
+      run.givenBackSecs = back
+    }
     const say = `box fault on ${from} (${fault}); running the shard again on ${s.box}${back ? ` (its ${back}s on ${from} do not count toward the suite's maxSec)` : ''}`
     this.d.log(`run ${run.id}: ${name}: ${say}`)
     this.emit(run, { t: 'state', shard: name, state: 'retrying', message: say })
@@ -2355,7 +2363,7 @@ export class BoatRuns implements BoatSide, Runs {
           if (sig.aborted && code !== 255) await this.fetchArtifacts(run, s, id, o.cfg)
           // a run-wide kill (maxSec, the start deadline) ends the tests before their totals line (#94): the files that
           // finished, from this attempt's output
-          const cut = sig.aborted && s.stop && !s.hung ? (() => {
+          const cut = sig.aborted && s.cut && !s.hung ? (() => {
             try {
               return fileTotals.summary()
             } catch {

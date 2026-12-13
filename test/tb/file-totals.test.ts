@@ -12,7 +12,7 @@ test('file totals: vitest file lines (with a project, colors, a line split acros
   f.feed('s (46 tests | 2 failed) 34684ms\n     × the bit agrees 5259ms\n')
   f.feed(' ↓ src/c.test.tsx (2 tests | 1 skipped | 1 todo)\n')
   // a file printed again (a retry): its newest line counts
-  f.feed(' ✓ src/a.int.test.ts (6 tests) 300ms\n')
+  f.feed(' ✓ |isolated| src/a.int.test.ts (6 tests) 300ms\n')
   assert.deepEqual(f.result(), { files: 4, failedFiles: ['src/b.test.ts'], tests: { passed: 6 + 110 + 44, failed: 2, skipped: 39 + 2 } })
   assert.equal(f.summary(), '4 test file(s) finished before the cut: 2 failed, 160 passed, 41 skipped; failed in: src/b.test.ts. The files not yet finished did not run to the end')
 })
@@ -23,4 +23,12 @@ test('file totals: a line with no end yet is read at the end; many failed files 
   f.feed(' ✓ src/last.test.ts (2 tests) 5ms')
   const s = f.summary()!
   assert.match(s, /^13 test file\(s\) finished before the cut: 12 failed, 2 passed, 0 skipped; failed in: src\/f0\.test\.ts, .*src\/f9\.test\.ts, and 2 more\./)
+})
+
+test('file totals: a file that failed to load (no "k failed" part) is a failed file; a file in two projects counts twice', () => {
+  const f = new FileTotals()
+  f.feed(' ❯ src/broken.test.ts (0 test)\n')
+  f.feed(' ✓ |node| src/both.test.ts (2 tests) 5ms\n ✓ |browser| src/both.test.ts (2 tests) 9ms\n')
+  assert.deepEqual(f.result(), { files: 3, failedFiles: ['src/broken.test.ts'], tests: { passed: 4, failed: 0, skipped: 0 } })
+  assert.match(f.summary()!, /: 0 failed, 4 passed, 0 skipped; failed in: src\/broken\.test\.ts\./)
 })
