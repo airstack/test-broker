@@ -615,6 +615,12 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   test timeout in a commit that 2 worktrees share fails on every box, and must not quarantine them. `retire`
   does not drain a box for repeated timeouts alone. The daemon log's `box <name>: slow (…)` line gives the disk ratio, the IO pressure and the
   timeout count.
+  A shard that **failed with a timeout on a Boat box woken up for it** (resumed from stopped) gets a note (#95):
+  `test-broker: note: box <name> was woken up for this shard (resumed from stopped), so its disk was still loading
+  and tests ran slower; the timeout in its output (<line>) may be the cold box, not the code under test`. Its reason
+  ends with `box <name> was woken up for this shard (cold disk): the timeout may be the box`. It stays a test
+  failure: no charge and no rerun. Seen 2026-12-12: tests near a 5 s timeout ran 2.6x–3.7x slower on a just-woken
+  box and failed there only.
 - **OOM kills** (issue 18, `src/tb/oom.ts`): when a box runs out of memory, the kernel's OOM killer stops a process,
   often a test worker. vitest then reports a plain failure (`Worker exited unexpectedly`) that names no test file,
   and that worker's files never run. The wrapper reads the box's `oom_kill` count (`/proc/vmstat`) before and after

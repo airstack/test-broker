@@ -12,7 +12,7 @@ import { BoatPool, type BoxFilter, type Placed, type PoolCfg, type PoolResource 
 import type { BoxRow } from '../core/boxes-db.ts'
 import { allSlotsInstallResetCommand, artifactsCommand, killCommand, remoteCommand, seedProbeCommand, slotInstallResetCommand, type SlotShare } from '../core/boat-commands.ts'
 import { repoDir } from '../core/mirror.ts'
-import { summarize, type ShardResult } from '../core/summary.ts'
+import { failReason, summarize, type ShardResult } from '../core/summary.ts'
 import type { RunsDb, UsageRun, UsageShard } from './runs-db.ts'
 import { parseResources, shardPlanHours } from './usage.ts'
 import { gitInfo } from './broker.ts'
@@ -2487,6 +2487,16 @@ export class BoatRuns implements BoatSide, Runs {
         if (missing) await this.installFault(run, s, id, o.repo, missing)
         else if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault && !wrapKilled) this.installFaults.delete(installKey(s.box, s.slot, o.repo))
         if (code !== 0 && !s.boxFault) await this.fetchArtifacts(run, s, id, o.cfg)
+        // a Boat box woken up for this shard loads its disk on first use, so tests run slower there for a while (#95):
+        // a failure with a timeout may be the cold box. A note only: it stays a test failure
+        if (code !== 0 && !s.boxFault && timeoutLine && s.how === 'resumed' && !ssh) {
+          const note = `note: box ${s.box} was woken up for this shard (resumed from stopped), so its disk was still loading and tests ran slower; the timeout in its output (${timeoutLine}) may be the cold box, not the code under test`
+          this.d.log(`run ${run.id}: ${name}: ${note}`)
+          s.log += `\ntest-broker: ${note}\n`
+          this.emit(run, { t: 'log', shard: name, data: `test-broker: ${note}\n` })
+          const why = failReason({ name, code, log: s.log.replace(/\ntest-broker: note: box \S+ was woken up[^\n]*\n$/, '') })
+          return result(code, `${why ? `${why}; ` : ''}box ${s.box} was woken up for this shard (cold disk): the timeout may be the box`)
+        }
         return result(code)
       }
     } finally {
