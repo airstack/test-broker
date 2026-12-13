@@ -2806,3 +2806,27 @@ test('maxSec (#94): a shard cut at maxSec prints the totals of the test files th
   assert.match(r.out, new RegExp(`test-broker: ${said}`))
   assert.match(r.receipt, new RegExp(said))
 })
+
+// ---- a cold box (#95)
+
+test('cold box (#95): a failed shard with a timeout on a box woken up for it gets a note (still a test failure); on a running box it does not', async () => {
+  for (const state of ['stopped', 'ready']) {
+    const t = faultSetup(['x'])
+    const b = largeBox(t, state)
+    await t.runs.pool.reconcile()
+    fakeShards(t, () => ({ text: ` × the bit agrees 5259ms\nError: Test timed out in 5000ms.\n${stealLine(1)}`, code: 1 }))
+    const a = await t.ask()
+    assert.ok('run' in a, JSON.stringify(a))
+    const r = await runToEnd(t, a.run, 20_000)
+    assert.equal(r.code, 1, r.out + r.receipt)
+    const note = new RegExp(`test-broker: note: box ${b.name} was woken up for this shard \\(resumed from stopped\\), so its disk was still loading and tests ran slower; the timeout in its output \\(Error: Test timed out in 5000ms\\.\\) may be the cold box, not the code under test`)
+    if (state === 'stopped') {
+      assert.match(r.out, note)
+      assert.match(r.receipt, new RegExp(`box ${b.name} was woken up for this shard \\(cold disk\\): the timeout may be the box`))
+      assert.doesNotMatch(r.receipt, /ran again/, 'not a box fault: the shard does not run again')
+    } else {
+      assert.doesNotMatch(r.out, /woken up/)
+      assert.doesNotMatch(r.receipt, /woken up/)
+    }
+  }
+})
