@@ -34,7 +34,7 @@ case "$2" in
   fail) mkdir -p "$w/out"; echo "dev log" > "$w/out/dev.log"; echo boom; exit 1 ;;
   lose) [ "\${FAKE_SSH_HOST:-}" = h1 ] && exit 255 ;;
   nolfs) [ "\${FAKE_SSH_HOST:-}" = h1 ] && [ "$CIB_REPO" != ok/app ] && { echo "apt install failed"; exit 91; } ;;
-  broken) echo "apt install failed"; exit 91 ;;
+  broken) [ "$CIB_REPO" != ok/app ] && { echo "apt install failed"; exit 91; } ;;
   github) git -C "$c" fetch -q origin 2>&1 | tail -1; echo "fetch exit \${PIPESTATUS[0]}" ;;
 esac
 exit 0
@@ -1013,23 +1013,15 @@ test('infra exit codes (#100): a host blocked for 2 repos is quarantined (the ho
   assert.match(h.reason ?? '', /blocked for 2 repos \(me\/app, two\/app\): the host, not the repos/)
 })
 
-test('infra exit codes (#100): a repo whose infra codes fail on 2 boxes with no pass is at fault: no box charged or blocked, no rerun', async () => {
-  const t = await setup({ shards: [{ name: 'a', units: 1, args: ['broken'] }], repo: { infraExitCodes: [91] }, hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }], cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
-  const outs: string[] = []
-  for (let i = 0; i < 4; i++) {
-    const r = await t.run()
-    assert.notEqual(r.code, 0, r.out + r.receipt)
-    outs.push(r.out + r.receipt)
+test('infra exit codes (#100): a repo broken on every host blocks them for itself only: never quarantined, other repos still use them', async () => {
+  const t = await setup({ shards: [{ name: 'a', units: 1, args: ['broken'] }], repo: { infraExitCodes: [91] }, hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }], cfg: (c) => { c.boat.infraFailWindowSec = 0; c.boat.owners = ['me', 'ok'] } })
+  for (let i = 0; i < 4; i++) assert.notEqual((await t.run()).code, 0)
+  for (const h of ['ssh-h1', 'ssh-h2']) {
+    assert.notEqual(row(t, h)!.state, 'quarantined', h)
+    assert.equal(row(t, h)!.infraFails, 0, h)
+    assert.ok(t.runs.repoBlock(h, 'me/app'), `${h} blocked for me/app`)
   }
-  const all = outs.join('\n')
-  assert.match(all, /failed with one on 2 boxes in a row and passed on none: the repo's setup \(its remote script\), not the boxes; no box charged/)
-  assert.match(t.logs.join('\n'), /repo me\/app: infra exit codes on 2 boxes in a row with no pass/)
-  // the last run: no rerun, and its reason names the repo
-  assert.match(outs[3], /on 2 boxes in a row: the repo's setup/)
-  assert.doesNotMatch(outs[3], /running the shard again/)
-  for (const b of t.runs.pool.boxes()) {
-    assert.notEqual(b.state, 'quarantined', b.name)
-    assert.equal(b.infraFails, 0, b.name)
-    assert.equal(t.runs.repoBlock(b.name, 'me/app'), null, b.name)
-  }
+  const other = await runAs(t, 'ok/app')
+  assert.equal(other.code, 0, other.out + other.receipt)
+  assert.match(other.out, /on=h[12]/)
 })

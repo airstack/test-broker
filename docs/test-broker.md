@@ -555,20 +555,22 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   - an **ssh host is blocked for that repo**: it takes no more of the repo's shards (they go to another host or to
     Boat) and stays in use for every other repo. `box show` has a `blocked:` line, `box list` a `blocked for <repo>`
     note, and the ssh "no room" reason says `blocked for this repo`. The block ends after 24 h, at a pass of the repo
-    there, or with `box reset`. A host blocked for **2 repos** is quarantined: the host, not the repos.
+    there, or with `box reset`. A host blocked for **2 repos** is quarantined once nothing of ours runs on it (the
+    host, not the repos); a recheck that brings it back clears its blocks. A count with no new failure for 24 h
+    starts again from 0.
   - a **Boat box is quarantined**, as before: it comes from a plain image with sudo, and a new box takes its place.
 
   Seen 2026-12-14: llm-wiki-plugins' remote script exited 89 on the ssh host devops2 (its bootstrap's `sudo apt-get`
   for `git-lfs` and `rg`; the host has no sudo). The host was quarantined 4 times in 2 h and lost to airship too,
   which had run 3,128 shards there without a fault. A remote script should install with tools that need no root on
   an ssh host (Homebrew owned by the run user) and use `sudo -n` only where it must.
-- **A repo at fault (#100):** when a repo's infra exit codes fail on 2 different boxes in a row with no pass of the
-  repo on any box (most often: a shard and its rerun on another box), the fault is the repo's setup (its remote
-  script), not the boxes. From then on until the repo
+- **A repo at fault (#100):** when a repo's infra exit codes fail on 2 different **Boat** boxes in a row with no pass
+  of the repo on any box, the fault is the repo's setup (its remote script), not the boxes: Boat boxes all start from
+  one image. ssh hosts do not count here (one may lack a tool another has; a block there costs only that repo). From then on until the repo
   passes on a box, no box is charged for it and the shard does not run again: it fails with the code, its output
   says `… the repo's setup (its remote script), not the boxes; no box charged`, and the log says `repo <repo>: infra
-  exit codes on 2 boxes in a row with no pass`. The repo's counts on its boxes are cleared (a block stays). So a
-  broken remote script cannot quarantine Boat boxes one after another, or block every ssh host.
+  exit codes on 2 Boat boxes in a row with no pass`. The repo's counts on Boat boxes are cleared. So a broken remote
+  script cannot quarantine Boat boxes one after another; on ssh hosts it blocks them for itself only.
 - **Slow boxes**: a Boat box can run the same shards much slower than its peers for hours (a slow
   or crowded host under the VM; a resume does not move it; `tbx-…-4h8wm3` ran typecheck at about 1.6x its peers
   from 2026-11-26 20:40 UTC). Each box gets a **speed score** from `runs.db`: the median, over its newest 40 passing
