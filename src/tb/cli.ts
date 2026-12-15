@@ -19,7 +19,6 @@ export { Conn, describeReason, type Msg } from './cmd/common.ts'
 
 const json = { name: 'json', type: 'boolean', summary: 'print JSON (one object on stdout)' } as const
 const cpus = { name: 'cpus', type: 'string', value: 'n', summary: 'ask for N CPUs here (default: the suite\'s cpus)' } as const
-const noBoat = { name: 'no-boat', type: 'boolean', summary: 'run here only: no remote boxes' } as const
 const forceLoad = { name: 'force-load', type: 'boolean', summary: 'skip the load check (never a lock)' } as const
 
 /** usage's help: the standard part, then the schema text it had */
@@ -38,7 +37,6 @@ export const COMMANDS: Command[] = [
       { ...json, summary: 'print the answer as one JSON line on stdout first' },
       { name: 'result-file', type: 'string', value: 'path', summary: 'write the result there as JSON when run ends (test-broker-result/1); also TEST_BROKER_RESULT_FILE' },
       { name: 'follow', short: 'f', type: 'boolean', summary: 'accepted for old callers: run always follows a remote run to its end' },
-      { ...noBoat, hidden: true },
     ],
     examples: [
       { cmd: 'test-broker run test-changed -- pnpm test:changed', what: 'run the suite, here or on remote boxes' },
@@ -74,7 +72,6 @@ export const COMMANDS: Command[] = [
     flags: [
       { name: 'here', type: 'boolean', summary: 'what a run on this machine only would get: no remote boxes' },
       cpus, forceLoad, json,
-      { ...noBoat, hidden: true },
     ],
     exits: [
       { code: 0, what: 'the run would start now (remote, or here)' },

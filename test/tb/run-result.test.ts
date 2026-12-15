@@ -88,9 +88,9 @@ const local = (runId?: string) => ({ t: 'answer', answer: { decision: 'local', l
 const boat = (run: string) => ({ t: 'answer', answer: { decision: 'boat', boat: { run, shards: 1, follow: `test-broker logs ${run} -f` }, box } })
 const done = (run: string, code: number, receipt: string, notStarted = false) => ({ t: 'run', run, event: { t: 'done', code, receipt, ...(notStarted ? { notStarted: true } : {}) } })
 
-test('prescan: --here is --no-boat and --result-file is taken out, before the suite name only; after it, suite args', () => {
+test('prescan: --here is taken as the flag and --result-file is taken out, before the suite name only; after it, suite args', () => {
   const p = (argv: string[]) => parseFlags(runPrescan(argv)!)
-  assert.deepEqual(p(['--here', 'unit', '--', 'x']), { flags: { noBoat: true }, rest: ['unit'], cmd: ['x'] })
+  assert.deepEqual(p(['--here', 'unit', '--', 'x']), { flags: { here: true }, rest: ['unit'], cmd: ['x'] })
   assert.deepEqual(p(['unit', '--here', '--', 'x']), { flags: {}, rest: ['unit', '--here'], cmd: ['x'] })
   assert.deepEqual(runPrescanAll(['--result-file', 'r.json', '--cpus', '2', 'unit', '--', 'x']), { argv: ['--cpus', '2', 'unit', '--', 'x'], resultFile: 'r.json' })
   assert.deepEqual(runPrescanAll(['--result-file=r.json', 'unit', '--', 'x']), { argv: ['unit', '--', 'x'], resultFile: 'r.json' })
@@ -105,7 +105,7 @@ test('prescan: --here is --no-boat and --result-file is taken out, before the su
   assert.equal(runPrescanAll(['--result-file', '--help']).argv, null)
 })
 
-test('run --help: --here and --result-file shown, --no-boat hidden (it still works); the result file and signals', async () => {
+test('run --help: --here and --result-file shown, no --no-boat (removed, #102); the result file and signals', async () => {
   const h = await cliRun(['run', '--help'], { sock: '/nonexistent', env: { FORCE_COLOR: '', NO_COLOR: '1' } })
   assert.equal(h.code, 0)
   assert.match(h.out, /^ {6}--here {16}run on this machine only/m)
@@ -115,15 +115,15 @@ test('run --help: --here and --result-file shown, --no-boat hidden (it still wor
   assert.match(h.out, /128 \+ n: a signal/)
 })
 
-test('--here before the suite asks with noBoat; after it, it is a suite arg', async () => {
+test('--here before the suite asks with here; after it, it is a suite arg', async () => {
   const s = await fakeServer((r, send) => (r.op === 'ask' ? send(local()) : send({ t: 'ok' })))
   try {
     const a = await cliRun(['run', '--here', 'unit', '--', 'true'], { sock: s.sock })
     assert.equal(a.code, 0, a.err)
-    assert.deepEqual([s.reqs[0].flags, s.reqs[0].args], [{ noBoat: true }, []])
+    assert.deepEqual([s.reqs[0].flags, s.reqs[0].args], [{ here: true, noBoat: true }, []])
     const b = await cliRun(['run', 'unit', '--here', '--', 'true'], { sock: s.sock })
     assert.equal(b.code, 0, b.err)
-    assert.deepEqual([s.reqs[2].flags, s.reqs[2].args], [{ noBoat: false }, ['--here']])
+    assert.deepEqual([s.reqs[2].flags, s.reqs[2].args], [{ here: false }, ['--here']])
   } finally {
     await s.close()
   }

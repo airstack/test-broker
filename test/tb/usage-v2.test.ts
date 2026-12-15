@@ -134,6 +134,8 @@ test('usage v2: whereReason codes from the recorded text', () => {
   assert.equal(whereReason('advised', null), 'steered')
   assert.equal(whereReason('local', null), null)
   assert.equal(whereReason('local', 'suite runs local only'), 'suiteLocalOnly')
+  assert.equal(whereReason('local', '--here'), 'remoteOff')
+  // runs.db rows before v0.13.4 (#102)
   assert.equal(whereReason('local', '--no-boat'), 'remoteOff')
   // the texts of v0.13.0 (#69), and the old ones that runs.db rows of earlier versions hold
   assert.equal(whereReason('local', 'remote run 1234-ab not started'), 'remoteNotStarted')

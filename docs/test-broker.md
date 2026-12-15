@@ -37,14 +37,18 @@ run <id>` (see "Messages" below). A script reads the result file, not the text.
 - a heavy suite does not run here then: `test-broker: remote run <id> gave no test result (not started, or box faults
   only), and this heavy suite does not run here instead: not run. Ask again in about <n>s.` (exit 75).
 - a run here: `test-broker: running here with <n> CPU(s) (lease <id>)`, then `; remote: <why>` when the server says
-  why it is not remote (`suite runs local only`, `--no-boat`, `remote run <id> not started`, no box now, …). A busy
+  why it is not remote (`suite runs local only`, `--here`, `remote run <id> not started`, no box now, …). A busy
   answer has a line `  remote: <why>` too. `ask` says `(remote: <why>)`.
 - the server down: `test-brokerd is not running (no answer on <socket>); running the command directly`.
 
 Here or remote: a suite with remote shards (`remote` in `.test-broker.json`) runs on remote boxes (Boat sandboxes or
-ssh hosts) when one can take it, else here. `--here` keeps it on this machine. `--no-boat` is the old name of
-`--here`; it stays for good (a permanent alias) and is hidden in the help. `ask` takes `--here` the same way (before the suite name): what
-a run on this machine only would get.
+ssh hosts) when one can take it, else here. `--here` keeps it on this machine (off Boat and off the ssh hosts). `ask`
+takes `--here` the same way (before the suite name): what a run on this machine only would get.
+
+`--no-boat`, the old name of `--here`, was removed in v0.13.4 (#102): it is a usage error (exit 2) that names
+`--here`. A run here records the reason `--here` (runs.db rows before v0.13.4 say `--no-boat`; `usage` reads both as
+`remoteOff`). The server still reads the wire flag `noBoat` that clients before v0.13.4 send for their `--here` and
+their local fallback, so such a client's run stays here.
 
 Signals: while the command runs here, SIGINT, SIGTERM and SIGHUP go to it, and `run` exits with its code. While `run`
 waits for an answer or follows a remote run, a signal closes the connection (the server cancels the remote run), and
@@ -753,7 +757,7 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   fails before the deadline (this host sets 180).
 - A start that fails ends the run as **not started** (exit 3), not as a failure: `test-broker run` asks again without
   Boat (a light suite runs here). Before, it ended as a failure (exit 1), so callers saw failing tests during a Boat
-  outage (2026-11-23, 06:10-06:27 UTC) and wrote `--no-boat` into briefs. An upload to the box that fails still ends
+  outage (2026-11-23, 06:10-06:27 UTC) and wrote `--no-boat` (now `--here`) into briefs. An upload to the box that fails still ends
   the run as not started at once. A failed resume charges the box like a failed upload: after `infraFailLimit` (3)
   in a row it is quarantined, and the next shard gets another box.
 - **A resume that times out, or that Boat answers "not ready" (#31, #38),** is not a hard failure: Boat may still
@@ -784,7 +788,7 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
 - **Outage pause:** `boat.outageFails` (3) failed box starts within `boat.outageWindowMin` (5), on at least 2 boxes,
   pause Boat for `boat.outagePauseMin` (5): asks get "Boat paused until HH:MM UTC" and run here. Then the next ask
   tries Boat; if that start fails, the pause starts again at once; a start that works clears it. `test-broker status`
-  shows it (`boat.outage`). `outageFails: 0` turns it off. Never pass `--no-boat` for an outage: it outlives the
+  shows it (`boat.outage`). `outageFails: 0` turns it off. Never pass `--here` for an outage: it outlives the
   outage in agents' briefs.
 - **Signed out (#14):** when the `boat` CLI's session on this host ends, every Boat call gets a 401. The first 401
   marks Boat signed out: asks and peeks (`test-broker ask`) get "Boat signed out on this host since HH:MM UTC (401):
@@ -832,7 +836,7 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   hydrate wait, up to 120 s, can be longer than the deadline; the shard then has 20 s more); a seed upload may take
   600 s. When a remote run does not start in time, `test-broker run` runs the command here; runs.db records that
   run's reason as `remote run <id> not started` (`Boat run <id> not started` before v0.13.0; `usage` reads both as
-  `remoteNotStarted`), not `--no-boat` (that reason is only the caller's flag).
+  `remoteNotStarted`), not `--here` (that reason is only the caller's flag).
   State: `~/.local/state/test-broker/`. Socket: `$XDG_RUNTIME_DIR/test-broker.sock`.
 - Install or update: `scripts/install.sh` from an unpacked release tarball (`test-broker-vX.Y.Z.tar.gz` on the
   GitHub release; no git clone) or from a clean checkout (no root; a user systemd unit). From a tarball it first

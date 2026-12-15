@@ -36,7 +36,7 @@ export type RunPrescan = { argv: string[] | null; resultFile?: string; error?: s
 
 /**
  * `run`'s own look at the flags before the suite name (new in v1): `-h`/`--help` prints the help, `--no-color` is
- * taken out, `--here` is `--no-boat`, `--result-file <path>` is taken out. After the suite name they all stay suite
+ * taken out, `--here` stays (parseFlags takes it before the suite name), `--result-file <path>` is taken out. After the suite name they all stay suite
  * args, as before. `error`: a `--result-file` with no value (the run then exits 2).
  */
 export function runPrescanAll(argv: string[]): RunPrescan {
@@ -50,10 +50,6 @@ export function runPrescanAll(argv: string[]): RunPrescan {
     }
     if (a === '-h' || a === '--help') return { ...r, argv: null }
     if (a === '--no-color') continue
-    if (a === '--here') {
-      out.push('--no-boat')
-      continue
-    }
     if (a === '--result-file' || a.startsWith('--result-file=')) {
       const inline = a.startsWith('--result-file=')
       const v = inline ? a.slice('--result-file='.length) : argv[i + 1]
@@ -281,7 +277,7 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
   }
   if (!c) return direct(`test-brokerd is not running (no answer on ${socketPath()})`)
   st.conn = c
-  let noBoat = !!flags.noBoat
+  let onlyHere = !!flags.here
   // the caller's values of the repo's remote.passEnv names go to a remote run (#8); an unreadable config passes none (the
   // daemon reads it too, and says why)
   let env: Record<string, string> = {}
@@ -295,7 +291,8 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
   }
   for (;;) {
     const confirm = process.env.TEST_BROKER_CONFIRM?.trim() || undefined
-    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, noBoat, forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}), ...(notStartedRun ? { fallbackOf: notStartedRun } : {}), ...(process.env.TEST_BROKER_LOCAL_FALLBACK === '1' ? { allowLocal: true } : {}) }, pid: process.pid, hold: true })
+    // `noBoat`: the same as `here`, for a server before v0.13.4 not restarted yet (#102); drop it in a later release
+    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, here: onlyHere, ...(onlyHere ? { noBoat: true } : {}), forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}), ...(notStartedRun ? { fallbackOf: notStartedRun } : {}), ...(process.env.TEST_BROKER_LOCAL_FALLBACK === '1' ? { allowLocal: true } : {}) }, pid: process.pid, hold: true })
     // the daemon answers in about a second; a slow one must not hold the dev up (closing drops what it would grant)
     const answer = c.next()
     let m = await within(answer, SLOW_ANSWER_MS)
@@ -349,11 +346,11 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
       return here(result(code), { run: a.local.runId ?? null, leaseLost: lost })
     }
     warn(runningLine(a.boat))
-    const f = await followRun(c, a.boat.run, !noBoat, () => st.sig != null)
+    const f = await followRun(c, a.boat.run, !onlyHere, () => st.sig != null)
     if (st.sig != null) return interrupted('remote', a.boat.run)
-    if (f.notStarted && !noBoat) {
+    if (f.notStarted && !onlyHere) {
       warn('the remote run did not start in time; asking again to run here')
-      noBoat = true
+      onlyHere = true
       notStartedRun = a.boat.run
       continue
     }
@@ -367,17 +364,10 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
   }
 }
 
-/** `ask`'s argv for parseFlags: `--here` before the suite name is `--no-boat`, as for run (after it, a suite arg, so
- *  parseFlags' usage error) */
+/** `ask`'s argv for parseFlags: as given (parseFlags takes `--here` before the suite name, as for run; after it, a
+ *  suite arg, so parseFlags' usage error). Before v0.13.4 it rewrote `--here`; the export stays for the tests */
 export function askArgv(argv: string[]): string[] {
-  const out = [...argv]
-  for (let i = 0; i < out.length; i++) {
-    const a = out[i]
-    if (a === '--' || !a.startsWith('-')) break
-    if (a === '--here') out[i] = '--no-boat'
-    else if (a === '--cpus') i++
-  }
-  return out
+  return [...argv]
 }
 
 export async function cmdAsk(ctx: Ctx): Promise<number> {
@@ -385,7 +375,7 @@ export async function cmdAsk(ctx: Ctx): Promise<number> {
   if (rest.length !== 1) throw new UsageError('usage: test-broker ask <suite> [flags]')
   const c = await Conn.open()
   if (!c) return oldNotRunning()
-  c.send({ op: 'ask', root: worktreeRoot(), suite: rest[0], flags: { cpus: flags.cpus, noBoat: flags.noBoat, forceLoad: flags.forceLoad }, pid: process.pid, hold: false })
+  c.send({ op: 'ask', root: worktreeRoot(), suite: rest[0], flags: { cpus: flags.cpus, here: flags.here, ...(flags.here ? { noBoat: true } : {}), forceLoad: flags.forceLoad }, pid: process.pid, hold: false })
   const m = await c.next()
   c.close()
   if (!m || m.t !== 'answer') {

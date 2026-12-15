@@ -402,7 +402,7 @@ test('cli run: follows a Boat run to its exit code; a missed start deadline fall
     // #3: the Boat run's not-started receipt gives no RESULT line; the run here gives it, and names the Boat run
     assert.deepEqual(r2.out.match(/^RESULT: .*$/gm), [r2.out.match(/^RESULT: LOCAL-PASS \(local fallback; remote run (tb-\S+) not started\)$/m)![0]])
     assert.match(r2.out, /^remote run tb-\S+ not started: asking again to run here$/m)
-    // the local run is recorded as the Boat run's fallback, not as the caller's --no-boat
+    // the local run is recorded as the Boat run's fallback, not as the caller's --here
     const fb = usage.runsSince(0).filter((x) => x.whereRan === 'local')
     assert.deepEqual(fb.map((x) => x.boatWhy), [`remote run ${r2.out.match(/remote run (tb-\S+) not started\)/)![1]} not started`])
     // a local run that fails after the fallback still says FAIL

@@ -170,7 +170,7 @@ test('status: a lease shows its runs.db row, its branch, where it runs, and the 
   const usage = new RunsDb(':memory:')
   const broker = new Broker({ cfg: structuredClone(MACHINE_DEFAULTS), stateDir: join(root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', log: () => {}, usage })
   const a = await broker.ask({ root: work, suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
-  const b = await broker.ask({ root: work, suite: 'unit', flags: { noBoat: true, fallbackOf: 'tb-007-abcde', allowLocal: true }, pid: 2, args: [] }, 'c2')
+  const b = await broker.ask({ root: work, suite: 'unit', flags: { here: true, fallbackOf: 'tb-007-abcde', allowLocal: true }, pid: 2, args: [] }, 'c2')
   assert.equal(a.decision, 'local')
   assert.equal(b.decision, 'local')
   await until(() => broker.leaseViews().every((l) => l.branch), 'the branches')
@@ -457,4 +457,22 @@ test('broker: a repo config with the old key boat (#69) is a fatal error answer 
   const other = await mk({ suites: { unit: { local: { cpus: 'x' } } } }).ask({ root: join(root, 'w'), suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
   assert.equal(other.decision, 'error')
   assert.equal((other as { fatal?: boolean }).fatal, undefined, 'other config errors still fail open (the direct run)')
+})
+
+test('--here (#102): a run here with the reason --here, no remote try; `noBoat` from a client before v0.13.4 still keeps it here', async () => {
+  const t = setup()
+  writeFileSync(join(t.work, '.test-broker.json'), JSON.stringify({ remote: { remoteScript: 'r.sh' }, suites: { unit: { local: { cpus: 1 }, remote: { shards: [{ name: 'u', args: [] }] } } } }))
+  let tries = 0
+  t.broker.setBoat({ tryRun: async () => (tries++, { why: 'no' }) })
+  for (const [i, flags] of [{ here: true }, { noBoat: true }].entries()) {
+    const a = await t.broker.ask({ root: t.work, suite: 'unit', flags, pid: 1, args: [] }, `c${i}`)
+    assert.equal(a.decision, 'local')
+    assert.equal(a.decision === 'local' && a.boatWhy, '--here')
+    t.broker.release(`c${i}`)
+  }
+  // an old client's local fallback: noBoat with fallbackOf keeps its reason
+  const f = await t.broker.ask({ root: t.work, suite: 'unit', flags: { noBoat: true, fallbackOf: 'tb-009-abcde' }, pid: 1, args: [] }, 'c9')
+  assert.equal(f.decision === 'local' && f.boatWhy, 'remote run tb-009-abcde not started')
+  t.broker.release('c9')
+  assert.equal(tries, 0)
 })

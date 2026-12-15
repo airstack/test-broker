@@ -69,7 +69,8 @@ export class Conn {
   }
 }
 
-export type Flags = { cpus?: number; noBoat?: boolean; forceLoad?: boolean; json?: boolean; follow?: boolean }
+/** here: --here, before the suite name */
+export type Flags = { cpus?: number; here?: boolean; forceLoad?: boolean; json?: boolean; follow?: boolean }
 
 /** The lenient parser of run, ask, status, logs and cancel (spec §3.2): our flags anywhere before `--`; before the
  *  suite name an unknown flag is an error, after it anything else is a suite arg. */
@@ -87,7 +88,9 @@ export function parseFlags(argv: string[]): { flags: Flags; rest: string[]; cmd:
       const n = Number(argv[++i])
       if (!Number.isInteger(n) || n < 1) throw new UsageError('--cpus needs a whole number ≥ 1')
       flags.cpus = n
-    } else if (a === '--no-boat') flags.noBoat = true
+    } else if (a === '--here' && !rest.length) flags.here = true
+    // the old name of --here, removed in v0.13.4 (#102): an error that names the new one, also after the suite name
+    else if (a === '--no-boat') throw new UsageError('--no-boat was removed in v0.13.4: use --here (before the suite name)')
     else if (a === '--force-load') flags.forceLoad = true
     else if (a === '--json') flags.json = true
     else if (a === '-f' || a === '--follow') flags.follow = true
