@@ -170,7 +170,7 @@ test('status: a lease shows its runs.db row, its branch, where it runs, and the 
   const usage = new RunsDb(':memory:')
   const broker = new Broker({ cfg: structuredClone(MACHINE_DEFAULTS), stateDir: join(root, 'state'), box: () => ({ nproc: 8, load1: 0, memAvailGb: 16 }), repoOf: async () => 'me/app', log: () => {}, usage })
   const a = await broker.ask({ root: work, suite: 'unit', flags: {}, pid: 1, args: [] }, 'c1')
-  const b = await broker.ask({ root: work, suite: 'unit', flags: { noBoat: true, fallbackOf: 'tb-007-abcde', allowLocal: true }, pid: 2, args: [] }, 'c2')
+  const b = await broker.ask({ root: work, suite: 'unit', flags: { here: true, fallbackOf: 'tb-007-abcde', allowLocal: true }, pid: 2, args: [] }, 'c2')
   assert.equal(a.decision, 'local')
   assert.equal(b.decision, 'local')
   await until(() => broker.leaseViews().every((l) => l.branch), 'the branches')

@@ -336,7 +336,7 @@ test('run: a server with Boat off says boatOff: the two warn lines name the ssh 
     assert.equal(r.err, `test-broker: running on ssh hosts: ${run} (2 shard(s)); Ctrl-C cancels it\ntest-broker: the remote run did not start in time; asking again to run here\ntest-broker: running here with 2 CPU(s) (lease L-1)\n`)
     // the stdout lines, provider-neutral since Release B (#69)
     assert.equal(r.out, `\nFAIL a default 0s -\nremote run ${run} not started: asking again to run here\nhere\n\nRESULT: LOCAL-PASS (local fallback; remote run ${run} not started)\n`)
-    assert.deepEqual(s.reqs[1].flags, { noBoat: true, fallbackOf: run })
+    assert.deepEqual(s.reqs[1].flags, { here: true, fallbackOf: run })
   } finally {
     await s.close()
   }

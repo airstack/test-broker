@@ -261,7 +261,8 @@ export function whereReason(whereRan: string, why: string | null): string | null
   if (whereRan === 'advised') return 'steered'
   if (whereRan !== 'local' || !why) return null
   if (why === 'suite runs local only') return 'suiteLocalOnly'
-  if (why === '--no-boat') return 'remoteOff'
+  // --no-boat: the text of runs.db rows before v0.13.4 (#102)
+  if (why === '--here' || why === '--no-boat') return 'remoteOff'
   // the texts of v0.13.0 (#69), and the old ones (Boat …) that runs.db rows of earlier versions hold
   if (/^(?:remote|Boat) run \S+ not started/.test(why)) return 'remoteNotStarted'
   if (why === NOT_SET_UP || why === OLD_NOT_SET_UP) return 'remoteNotSetUp'

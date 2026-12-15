@@ -16,9 +16,10 @@ export type Lease = {
 
 export type Box = { nproc: number; load1: number; memAvailGb: number }
 /** confirm: the caller's reason to run a steered heavy run anyway (TEST_BROKER_CONFIRM) */
-/** fallbackOf: the Boat run that did not start, when the CLI asks again without Boat (not the user's --no-boat).
+/** fallbackOf: the Boat run that did not start, when the CLI asks again without Boat (not the user's --here).
  *  allowLocal: the caller allows a heavy suite to fall back to this machine (TEST_BROKER_LOCAL_FALLBACK=1; #31) */
-export type AskFlags = { cpus?: number; noBoat?: boolean; forceLoad?: boolean; confirm?: string; fallbackOf?: string; allowLocal?: boolean }
+/** here: run on this machine only (--here; the wire's `noBoat` before v0.13.4, #102) */
+export type AskFlags = { cpus?: number; here?: boolean; forceLoad?: boolean; confirm?: string; fallbackOf?: string; allowLocal?: boolean }
 
 export type BusyReason =
   | { kind: 'lock'; key: string; holder: string; since: string; etaSec: number | null }

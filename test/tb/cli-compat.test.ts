@@ -66,7 +66,7 @@ const box = { nproc: 8, load1: 7, leasedCpus: 0, freeCpus: 1, memAvailGb: 10 }
 
 test('run argv: flags before and after the suite; -f after it; a -x suite arg; -- in the command; --help after the suite', () => {
   const p = (argv: string[]) => parseFlags(runPrescan(argv)!)
-  assert.deepEqual(p(['--cpus', '2', '--no-boat', 'unit', '--', 'x']), { flags: { cpus: 2, noBoat: true }, rest: ['unit'], cmd: ['x'] })
+  assert.deepEqual(p(['--cpus', '2', '--here', 'unit', '--', 'x']), { flags: { cpus: 2, here: true }, rest: ['unit'], cmd: ['x'] })
   assert.deepEqual(p(['unit', '--cpus', '2', '--force-load', '--json', '--', 'x']), { flags: { cpus: 2, forceLoad: true, json: true }, rest: ['unit'], cmd: ['x'] })
   assert.deepEqual(p(['unit', '-f', '--follow', '--', 'x']), { flags: { follow: true }, rest: ['unit'], cmd: ['x'] })
   assert.deepEqual(p(['unit', '-x', '--grep=a', 'b', '--', 'x']), { flags: {}, rest: ['unit', '-x', '--grep=a', 'b'], cmd: ['x'] })
@@ -111,7 +111,7 @@ test('run frozen lines: busy (75), with --json the answer first on stdout; never
       'test-broker:   box: 8 CPUs, load 7, 0 leased, 1 free, 10 GB mem available',
       '',
     ].join('\n'))
-    assert.deepEqual(s.reqs[0].flags, { noBoat: false })
+    assert.deepEqual(s.reqs[0].flags, { here: false })
   } finally {
     await s.close()
   }
@@ -173,7 +173,7 @@ test('run frozen lines: a remote run not started runs here: the receipt\'s RESUL
       assert.equal(r.code, code)
       assert.equal(r.out, `[a] one\n[a] \x1b[32mgreen\x1b[0m\n[b] b1\n[a] two parts\n[a] last-no-newline\n\nFAIL a default 0s -\nremote run tb-2-xyz not started: asking again to run here\nhere cpus=2 lease=L-1\n\nRESULT: LOCAL-${word} (local fallback; remote run tb-2-xyz not started)\n`)
       assert.equal(r.err, 'test-broker: running on remote boxes: tb-2-xyz (2 shard(s)); Ctrl-C cancels it\ntest-broker: [a] running\ntest-broker: the remote run did not start in time; asking again to run here\ntest-broker: running here with 2 CPU(s) (lease L-1)\n')
-      assert.deepEqual(s.reqs[1].flags, { noBoat: true, fallbackOf: 'tb-2-xyz' })
+      assert.deepEqual(s.reqs[1].flags, { here: true, fallbackOf: 'tb-2-xyz' })
       assert.deepEqual(s.reqs[2], { op: 'done', lease: 'L-1', code })
     } finally {
       await s.close()
@@ -227,19 +227,14 @@ test('ask --json: the answer object, unchanged, as the first stdout line; ask an
   }
 })
 
-test('ask --here (#78): before the suite name it is --no-boat, as for run; after it, a suite arg (ask takes one suite: exit 2); the help shows --here, not --no-boat', async () => {
-  assert.deepEqual(askArgv(['--here', 'unit']), ['--no-boat', 'unit'])
-  assert.deepEqual(askArgv(['--cpus', '2', '--here', 'unit', '--json']), ['--cpus', '2', '--no-boat', 'unit', '--json'])
-  assert.deepEqual(askArgv(['unit', '--here']), ['unit', '--here'])
+test('ask --here (#78): before the suite name it is the flag, as for run; after it, a suite arg (ask takes one suite: exit 2); the help shows --here, not --no-boat', async () => {
+  assert.deepEqual(askArgv(['--cpus', '2', '--here', 'unit', '--json']), ['--cpus', '2', '--here', 'unit', '--json'])
   const answer = { decision: 'local', local: { lease: 'peek', cpus: 2, locks: [] }, box }
   const s = await fakeServer((r, send) => r.op === 'ask' && send({ t: 'answer', answer }))
   try {
     const r = await cliRun(['ask', '--here', 'unit', '--json'], { sock: s.sock })
     assert.deepEqual([r.code, r.out], [0, `${JSON.stringify(answer)}\n`])
-    assert.equal((s.reqs.at(-1)!.flags as { noBoat?: boolean }).noBoat, true)
-    const old = await cliRun(['ask', 'unit', '--no-boat'], { sock: s.sock })
-    assert.equal(old.code, 0)
-    assert.equal((s.reqs.at(-1)!.flags as { noBoat?: boolean }).noBoat, true, '--no-boat still works')
+    assert.deepEqual(s.reqs.at(-1)!.flags, { here: true })
     const after = await cliRun(['ask', 'unit', '--here'], { sock: s.sock })
     assert.deepEqual([after.code, after.err], [2, 'test-broker: usage: test-broker ask <suite> [flags]\n'])
   } finally {
@@ -252,7 +247,7 @@ test('ask --here (#78): before the suite name it is --no-boat, as for run; after
   assert.doesNotMatch(h.out, /--no-boat/)
 })
 
-test('run\'s help lists -f/--follow (#78), and still hides --no-boat', async () => {
+test('run\'s help lists -f/--follow (#78), and no --no-boat', async () => {
   const h = await cliRun(['help', 'run'], { sock: '/nonexistent', env: { FORCE_COLOR: '', NO_COLOR: '1' } })
   assert.equal(h.code, 0)
   assert.match(h.out, /^ {2}-f, --follow +accepted for old callers/m)
@@ -621,4 +616,17 @@ test('status text: the server, leases, runs and boxes by state, each box that is
   assert.equal(L[17], '  tbx-a-large-aaaa  paused by you: bad disk')
   assert.equal(L[18], '  ssh-devops2  quarantined; down: no route')
   assert.ok(L.length <= 40)
+})
+
+test('--no-boat was removed (#102): run and ask exit 2 with an error that names --here, before or after the suite name; nothing is asked', async () => {
+  const s = await fakeServer((_r, send) => send({ t: 'ok' }))
+  try {
+    for (const argv of [['run', '--no-boat', 'unit', '--', 'true'], ['run', 'unit', '--no-boat', '--', 'true'], ['ask', '--no-boat', 'unit'], ['ask', 'unit', '--no-boat']]) {
+      const r = await cliRun(argv, { sock: s.sock })
+      assert.deepEqual([r.code, r.err], [2, 'test-broker: --no-boat was removed in v0.13.4: use --here (before the suite name)\n'], argv.join(' '))
+    }
+    assert.deepEqual(s.reqs.filter((r) => r.op === 'ask'), [])
+  } finally {
+    await s.close()
+  }
 })

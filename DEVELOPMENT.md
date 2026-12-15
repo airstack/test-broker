@@ -33,7 +33,7 @@ it. test-broker admits a run by load, and sends the full suite to remote boxes w
 - **Exit 75** means busy: nothing ran. Do other work, then try again later (the message says when).
 - **Exit 76** means advised against: nothing ran. Read the advice it prints. It usually names an earlier pass of the
   same code, or tells you to run only the files you changed.
-- Never pass `--here` (or `--no-boat`) to get past a busy answer. Never use `TEST_BROKER_OFF` for it either.
+- Never pass `--here` to get past a busy answer. Never use `TEST_BROKER_OFF` for it either.
 - Any other code is the tests' own: 0 passed.
 - Run `npm test` (or `node --test` directly) only in CI, or when the broker is down. `scripts/test.sh` runs the
   direct command by itself when `test-broker` is not on the `PATH`, or when `CI` or `TEST_BROKER_OFF` is set.
