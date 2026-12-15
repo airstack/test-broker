@@ -140,6 +140,8 @@ export const IO_FAULT_RE = /Input\/output error|\bEIO\b|Read-only file system|\b
  */
 type Waiter = {
   box: string; units: number; memMb: number; holder: string; etaSec: number; startCost: number; limitSec: number
+  /** the claim's repo: a box one failure short of a quarantine for it is not served (#100) */
+  repo: string
   /** the pool's box filter when the claim was made: the box must still pass it to be served */
   only: BoxFilter
   slot: number | null; done: boolean; timer: NodeJS.Timeout | null
@@ -855,7 +857,12 @@ export class BoatRuns implements BoatSide, Runs {
         if (!isSshRow(b) || !this.sshClean.has(b.name) || exclude.has(b.name) || (b.state !== 'idle' && b.state !== 'busy')) continue
         if (!usable(b, this.boxCtx()) || this.stealHigh(b.name) || (strict && this.isSlow(b.name))) continue
         if (b.state === 'busy' && b.infraFails >= Math.max(1, failLimit - 1)) continue
-        if (this.repoBlock(b.name, repo) || this.repoBlocks(b.name).length >= 2 || (b.state === 'busy' && this.repoFails(b.name, repo) >= Math.max(1, failLimit - 1))) continue
+        if (this.repoBlocks(b.name).length >= 2) {
+          // blocked for 2 repos and left idle (a restart, or picks given back): quarantined now
+          if (!dry) this.quarantineIfBlocked(b.name)
+          continue
+        }
+        if (this.repoBlock(b.name, repo) || (b.state === 'busy' && this.repoFails(b.name, repo) >= Math.max(1, failLimit - 1))) continue
         const cap = this.ssh.cap(b.name)
         if (!cap || s.units > cap.units || s.memMb > cap.memMb) continue
         // a host that shrank (a reload) below the units in use takes no shard until its use fits
@@ -920,7 +927,10 @@ export class BoatRuns implements BoatSide, Runs {
   /** Give back ssh picks no shard started on: their units, and the host when nothing else holds it. */
   private undoSsh(picks: Pick[], repo: string) {
     for (const p of picks) this.occupy(p.box, p.slot, p.shard.units, null)
-    for (const box of new Set(picks.map((p) => p.box))) if (!this.occ.has(box) && this.pool.d.db.box(box)?.state === 'busy') this.pool.release(box, repo)
+    for (const box of new Set(picks.map((p) => p.box))) {
+      if (!this.occ.has(box) && this.pool.d.db.box(box)?.state === 'busy') this.pool.release(box, repo)
+      this.quarantineIfBlocked(box)
+    }
   }
 
   /** where a run runs, for `status` (#41): `ssh` with its hosts when every shard is on an ssh host, else `boat` with
@@ -1045,7 +1055,7 @@ export class BoatRuns implements BoatSide, Runs {
     let resolve!: (slot: number | null) => void
     const promise = new Promise<number | null>((r) => (resolve = r))
     const limitSec = Math.min(max, best.t + Math.max(15, best.t * 0.5))
-    const wt: Waiter = { only, box: best.box, units: s.units, memMb: s.memMb, holder: `pending-wait-${++this.packs}/${s.name}`, etaSec: best.t, startCost, limitSec, slot: null, done: false, timer: null, promise, resolve }
+    const wt: Waiter = { only, repo: w.key(s).repo, box: best.box, units: s.units, memMb: s.memMb, holder: `pending-wait-${++this.packs}/${s.name}`, etaSec: best.t, startCost, limitSec, slot: null, done: false, timer: null, promise, resolve }
     wt.timer = setTimeout(() => this.giveUp(wt, `not free within ${Math.round(limitSec)}s`), limitSec * 1000)
     wt.timer.unref?.()
     this.claims.set(best.box, wt)
@@ -1080,7 +1090,7 @@ export class BoatRuns implements BoatSide, Runs {
     const failLimit = poolConfig(this.d.cfg).cfg.infraFailLimit
     // fit: the claim's own filter (the suite's box rules) and nothing keeps the box out (usable)
     const fit = (x: BoxRow) => w.only.allow(x) && usable(x, this.boxCtx(), { byState: false })
-    if (!b || b.state !== 'busy' || b.infraFails >= Math.max(1, failLimit - 1) || !fit(b)) return this.giveUp(w, `box ${box} is ${b ? (b.state !== 'busy' ? b.state : !fit(b) ? 'no longer fit for the pool' : 'failing') : 'gone'}`)
+    if (!b || b.state !== 'busy' || b.infraFails >= Math.max(1, failLimit - 1) || this.repoFails(box, w.repo) >= Math.max(1, failLimit - 1) || !fit(b)) return this.giveUp(w, `box ${box} is ${b ? (b.state !== 'busy' ? b.state : !fit(b) ? 'no longer fit for the pool' : 'failing') : 'gone'}`)
     const cap = this.capOf(box).units
     const slot = freeSlot(this.occ.get(box) ?? new Array<string | null>(cap).fill(null), w.units)
     if (slot < 0 || this.memFree(box) < w.memMb) return
@@ -3162,7 +3172,8 @@ export class BoatRuns implements BoatSide, Runs {
       // a block that ended goes here (repoBlock)
       this.repoBlock(box, r)
       const m = this.flags.repoMark(box, r)
-      if (!m) return []
+      // a count with no failure for 24 h counts as 0 (repoFails): not shown
+      if (!m || (m.blockedAt == null && this.repoFails(box, r) === 0)) return []
       const end = m.blockedAt != null ? m.blockedAt + REPO_BLOCK_MS : null
       return [{ repo: r, fails: m.fails, reason: m.reason, at: m.at, blockedAt: m.blockedAt ?? null, endsMin: end != null ? Math.max(0, Math.ceil((end - now) / 60_000)) : null }]
     })

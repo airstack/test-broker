@@ -1025,3 +1025,15 @@ test('infra exit codes (#100): a repo broken on every host blocks them for itsel
   assert.equal(other.code, 0, other.out + other.receipt)
   assert.match(other.out, /on=h[12]/)
 })
+
+test('infra exit codes (#100): a host left idle with 2 blocks (a restart before its shard left) is quarantined at the next placement', async () => {
+  const t = await setup({ repo: { infraExitCodes: [91] } })
+  const now = Date.now()
+  for (const r of ['a/app', 'b/app']) t.runs.flags.setRepoMark('ssh-h1', r, { fails: 3, at: now, reason: 'exit 91', blockedAt: now })
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  const r = await t.run()
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.out, /on=boat/)
+  assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
+  assert.match(row(t, 'ssh-h1')!.reason ?? '', /blocked for 2 repos \(a\/app, b\/app\): the host, not the repos/)
+})
