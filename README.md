@@ -192,7 +192,7 @@ Boxes
   box show <box>              one box in detail, with its recent events
   box pause <box>             take it out of rotation (--for 2h, --reason)
   box resume <box>            put it back in rotation
-  box reset <box> | --all     clear a quarantine and fail counts (--drain: an automatic drain)
+  box reset <box> | --all     clear a quarantine, fail counts and repo blocks (--drain: an automatic drain)
   box probe <box>             run a speed and health check now
   box add ssh <name>          add an ssh host (--host, --cpus, --mem-gb)
   box remove <box>            take an ssh host out of the config

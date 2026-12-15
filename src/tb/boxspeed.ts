@@ -152,8 +152,17 @@ export class TimeoutFails {
 export type Drain = { at: number; reason: string; by: 'operator' | 'retire' | 'install' | 'hang'; repo?: string }
 /** an operator's pause (`box pause`): no new shards, probes or rechecks until `until` (null: until `box resume`) */
 export type Pause = { at: number; until: number | null; reason: string | null }
-/** scoreFrom: the speed score counts only shards and probes from this time (an ssh host back from an automatic drain) */
-type FlagsEntry = { drain?: Drain; slowSince?: number; pause?: Pause; scoreFrom?: number }
+/**
+ * One repo's infra exit codes on one box (#100), counted apart from the box's own fails: a pass of that repo there
+ * clears it, a pass of another repo does not. blockedAt: the box takes no more shards of the repo (an ssh host at
+ * infraFailLimit in a row; other repos still use it), until REPO_BLOCK_MS later or a `box reset`.
+ */
+export type RepoMark = { fails: number; at: number; reason: string; blockedAt?: number }
+/** a block of a box for one repo ends after this long: the host or the repo may be fixed by then */
+export const REPO_BLOCK_MS = 24 * 3_600_000
+/** scoreFrom: the speed score counts only shards and probes from this time (an ssh host back from an automatic drain);
+ *  repos: repo infra fails and blocks, by repo (lower case) */
+type FlagsEntry = { drain?: Drain; slowSince?: number; pause?: Pause; scoreFrom?: number; repos?: Record<string, RepoMark> }
 type FlagsDoc = { boxes: Record<string, FlagsEntry>; retired: number[] }
 
 /** test-broker's own marks on boxes (boxes.db is shared with ci-brokerd): drains, pauses and when each box turned slow */
@@ -215,6 +224,35 @@ export class BoxFlags {
     this.doc.boxes[box] = { ...this.doc.boxes[box], scoreFrom: t }
     this.save()
   }
+  /** the box's repo marks (#100), by repo in lower case */
+  repoMarks(box: string): Record<string, RepoMark> {
+    return { ...(this.doc.boxes[box]?.repos ?? {}) }
+  }
+  repoMark(box: string, repo: string): RepoMark | null {
+    return this.doc.boxes[box]?.repos?.[repo.toLowerCase()] ?? null
+  }
+  /** set one repo's mark on a box; null removes it */
+  setRepoMark(box: string, repo: string, m: RepoMark | null) {
+    const key = repo.toLowerCase()
+    const e = this.doc.boxes[box] ?? {}
+    const repos = { ...(e.repos ?? {}) }
+    if (m) repos[key] = m
+    else if (key in repos) delete repos[key]
+    else return
+    if (Object.keys(repos).length) e.repos = repos
+    else delete e.repos
+    this.doc.boxes[box] = e
+    this.save()
+  }
+  /** remove every repo mark of a box; the marks it had */
+  clearRepos(box: string): Record<string, RepoMark> {
+    const e = this.doc.boxes[box]
+    const had = e?.repos ?? {}
+    if (!e?.repos) return {}
+    delete e.repos
+    this.save()
+    return had
+  }
   undrain(box: string): boolean {
     const e = this.doc.boxes[box]
     if (!e?.drain) return false
@@ -245,7 +283,7 @@ export class BoxFlags {
   prune(alive: Set<string>, now: number) {
     let changed = false
     for (const b of Object.keys(this.doc.boxes))
-      if (!alive.has(b) || (!this.doc.boxes[b].drain && this.doc.boxes[b].slowSince == null && !this.doc.boxes[b].pause && this.doc.boxes[b].scoreFrom == null)) {
+      if (!alive.has(b) || (!this.doc.boxes[b].drain && this.doc.boxes[b].slowSince == null && !this.doc.boxes[b].pause && this.doc.boxes[b].scoreFrom == null && !this.doc.boxes[b].repos)) {
         delete this.doc.boxes[b]
         changed = true
       }

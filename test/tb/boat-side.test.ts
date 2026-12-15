@@ -1201,10 +1201,12 @@ test('queue: a waiter that gives up and finds no box ends the run as not started
 })
 
 test('infra exit codes: a box whose shards exit with one is charged and quarantined after 3 in a row; a test failure is not charged', async () => {
-  const remote = `#!/usr/bin/env bash\n[ "$2" = broken ] && { echo "cannot fetch"; exit 91; }\n[ "$2" = fail ] && exit 1\nexit 0\n`
+  // broken: the first box the script runs on is broken (it has no git, say); the rerun on another box passes, so the
+  // repo is not at fault (#100)
+  const remote = `#!/usr/bin/env bash\nif [ "$2" = broken ]; then [ -f "$3" ] || echo "$HOME" > "$3"; [ "$(cat "$3")" = "$HOME" ] && { echo "cannot fetch"; exit 91; }; fi\n[ "$2" = fail ] && exit 1\nexit 0\n`
   for (const mode of ['broken', 'fail']) {
     // infraFailWindowSec 0: each of the three quick runs counts (#38)
-    const t = setup({ remote, shards: [{ name: 'a', args: [mode] }], cfg: (c) => { c.boat.infraExitCodes = { 'me/app': [91] }; c.boat.infraFailWindowSec = 0 } })
+    const t = setup({ remote, shards: [{ name: 'a', args: [mode, join(tmp('tb-infra-'), 'first')] }], cfg: (c) => { c.boat.infraExitCodes = { 'me/app': [91] }; c.boat.infraFailWindowSec = 0 } })
     poolBox(t)
     await t.runs.pool.reconcile()
     const [box] = t.runs.pool.boxes().map((b) => b.name)
@@ -1212,8 +1214,8 @@ test('infra exit codes: a box whose shards exit with one is charged and quaranti
       const a = await t.ask()
       assert.ok('run' in a, JSON.stringify(a))
       const r = await runToEnd(t, a.run)
-      assert.notEqual(r.code, 0)
       if (mode === 'broken') assert.match(r.out, /exit 91 is an infra code of this repo/)
+      else assert.notEqual(r.code, 0)
       if (i < 2 || mode === 'fail') assert.equal(t.runs.pool.boxes().find((b) => b.name === box)!.state, 'idle', `after run ${i + 1}`)
     }
     const row = t.runs.pool.boxes().find((b) => b.name === box)!
