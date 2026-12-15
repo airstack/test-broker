@@ -458,3 +458,17 @@ test('broker: a repo config with the old key boat (#69) is a fatal error answer 
   assert.equal(other.decision, 'error')
   assert.equal((other as { fatal?: boolean }).fatal, undefined, 'other config errors still fail open (the direct run)')
 })
+
+test('--here (#102): a run here with the reason --here, no remote try; `noBoat` from a client before v0.13.4 still keeps it here', async () => {
+  const t = setup()
+  writeFileSync(join(t.work, '.test-broker.json'), JSON.stringify({ remote: { remoteScript: 'r.sh' }, suites: { unit: { local: { cpus: 1 }, remote: { shards: [{ name: 'u', args: [] }] } } } }))
+  let tries = 0
+  t.broker.setBoat({ tryRun: async () => (tries++, { why: 'no' }) })
+  for (const [i, flags] of [{ here: true }, { noBoat: true }].entries()) {
+    const a = await t.broker.ask({ root: t.work, suite: 'unit', flags, pid: 1, args: [] }, `c${i}`)
+    assert.equal(a.decision, 'local')
+    assert.equal(a.decision === 'local' && a.boatWhy, '--here')
+    t.broker.release(`c${i}`)
+  }
+  assert.equal(tries, 0)
+})

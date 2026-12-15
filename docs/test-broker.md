@@ -47,7 +47,8 @@ takes `--here` the same way (before the suite name): what a run on this machine 
 
 `--no-boat`, the old name of `--here`, was removed in v0.13.4 (#102): it is a usage error (exit 2) that names
 `--here`. A run here records the reason `--here` (runs.db rows before v0.13.4 say `--no-boat`; `usage` reads both as
-`remoteOff`).
+`remoteOff`). The server still reads the wire flag `noBoat` that clients before v0.13.4 send for their `--here` and
+their local fallback, so such a client's run stays here.
 
 Signals: while the command runs here, SIGINT, SIGTERM and SIGHUP go to it, and `run` exits with its code. While `run`
 waits for an answer or follows a remote run, a signal closes the connection (the server cancels the remote run), and
