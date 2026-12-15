@@ -33,6 +33,8 @@ echo "checked out $(git -C "$w" rev-parse HEAD)"
 case "$2" in
   fail) mkdir -p "$w/out"; echo "dev log" > "$w/out/dev.log"; echo boom; exit 1 ;;
   lose) [ "\${FAKE_SSH_HOST:-}" = h1 ] && exit 255 ;;
+  nolfs) [ "\${FAKE_SSH_HOST:-}" = h1 ] && [ "$CIB_REPO" != ok/app ] && { echo "apt install failed"; exit 91; } ;;
+  broken) [ "$CIB_REPO" != ok/app ] && { echo "apt install failed"; exit 91; } ;;
   github) git -C "$c" fetch -q origin 2>&1 | tail -1; echo "fetch exit \${PIPESTATUS[0]}" ;;
 esac
 exit 0
@@ -942,4 +944,96 @@ test('retire recheck: a probe score at or above clearAt against its Boat peers k
   // its probe score counts only probes from its return on: none yet
   assert.equal(t.runs.flags.scoreFrom('ssh-h1'), clk.t)
   assert.equal(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.probe, null)
+})
+
+// ---- a repo's infra exit codes block a host for that repo only (#100)
+
+/** a run of the suite for another repo (the same checkout and config) */
+async function runAs(t: Awaited<ReturnType<typeof setup>>, repo: string) {
+  const a = await t.runs.tryRun({ repo, cfg: t.cfg, suite: t.cfg.suites.all, args: [], owner: 'c1' })
+  assert.ok('run' in a, JSON.stringify(a))
+  const ev: RunEvent[] = []
+  t.runs.follow(a.run, (e) => ev.push(e))
+  await until(() => ev.some((e) => e.t === 'done'), 'the run to end', 60_000)
+  await t.runs.idle()
+  const done = ev.find((e) => e.t === 'done')!
+  return { code: done.t === 'done' ? done.code : -1, receipt: done.t === 'done' ? done.receipt : '', out: ev.filter((e) => e.t === 'log').map((e) => (e.t === 'log' ? e.data : '')).join('') }
+}
+
+test('infra exit codes (#100): 3 in a row of one repo block the host for that repo only; other repos still use it; box reset clears the block', async () => {
+  const t = await setup({ shards: [{ name: 'a', units: 1, args: ['nolfs'] }], repo: { infraExitCodes: [91] }, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  for (let i = 0; i < 3; i++) {
+    const r = await t.run()
+    // each time: the host fails for this repo, and the shard passes on Boat
+    assert.equal(r.code, 0, r.out + r.receipt)
+    assert.match(r.out, /exit 91 is an infra code of this repo: the box failed for this repo/)
+    assert.match(r.receipt, /ran again on .* after a box fault on ssh-h1: exit 91/)
+  }
+  const h = row(t, 'ssh-h1')!
+  assert.deepEqual([h.state, h.infraFails], ['idle', 0], 'never charged to the host itself')
+  assert.match(t.logs.join('\n'), /box ssh-h1: blocked for me\/app: 3 infra failures in a row; last: exit 91 \(an infra code of me\/app\)\. Other repos still use it/)
+  // the next run of the repo goes to Boat at once
+  const r4 = await t.run()
+  assert.equal(r4.code, 0, r4.out + r4.receipt)
+  assert.doesNotMatch(r4.out, /on=h1/)
+  assert.match(r4.out, /on=boat/)
+  // another repo still runs on the host
+  const other = await runAs(t, 'ok/app')
+  assert.equal(other.code, 0, other.out + other.receipt)
+  assert.match(other.out, /on=h1/)
+  // the views say so
+  const d = t.runs.boxDetail('h1') as { repos: { repo: string; fails: number; blockedAt: number | null; endsMin: number | null }[] }
+  assert.deepEqual(d.repos.map((m) => [m.repo, m.fails, m.blockedAt != null]), [['me/app', 3, true]])
+  assert.ok(d.repos[0].endsMin! > 23 * 60)
+  assert.deepEqual(t.runs.boxesView().boxes.find((b) => b.name === 'ssh-h1')!.blocked, ['me/app'])
+  // box reset ends the block
+  assert.deepEqual(t.runs.resetBox('h1'), { box: 'ssh-h1', cleared: ['repo blocks'] })
+  assert.equal(t.runs.repoBlock('ssh-h1', 'me/app'), null)
+})
+
+test('infra exit codes (#100): a pass of another repo does not clear a repo\'s count; a block ends after 24 h', async () => {
+  const clk = { t: Date.now() }
+  const t = await setup({ now: () => clk.t, shards: [{ name: 'a', units: 1, args: ['nolfs'] }], repo: { infraExitCodes: [91] }, cfg: (c) => { c.boat.infraFailWindowSec = 0 } })
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await t.run()).code, 0)
+    // a pass of another repo on the host between them
+    if (i < 2) assert.match((await runAs(t, 'ok/app')).out, /on=h1/)
+  }
+  assert.ok(t.runs.repoBlock('ssh-h1', 'me/app'), 'blocked: the other repo\'s passes did not clear its count')
+  clk.t += 24 * 3_600_000 + 1000
+  assert.equal(t.runs.repoBlock('ssh-h1', 'me/app'), null)
+  assert.match(t.logs.join('\n'), /box ssh-h1: no longer blocked for me\/app: the block ended after 24 h/)
+})
+
+test('infra exit codes (#100): a host blocked for 2 repos is quarantined (the host, not the repos)', async () => {
+  const t = await setup({ shards: [{ name: 'a', units: 1, args: ['nolfs'] }], repo: { infraExitCodes: [91] }, cfg: (c) => { c.boat.infraFailWindowSec = 0; c.boat.owners = ['me', 'two'] } })
+  for (const repo of ['me/app', 'two/app']) for (let i = 0; i < 3; i++) { const r = await runAs(t, repo); assert.equal(r.code, 0, repo + i + r.out + r.receipt) }
+  const h = row(t, 'ssh-h1')!
+  assert.equal(h.state, 'quarantined')
+  assert.match(h.reason ?? '', /blocked for 2 repos \(me\/app, two\/app\): the host, not the repos/)
+})
+
+test('infra exit codes (#100): a repo broken on every host blocks them for itself only: never quarantined, other repos still use them', async () => {
+  const t = await setup({ shards: [{ name: 'a', units: 1, args: ['broken'] }], repo: { infraExitCodes: [91] }, hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8 }, { name: 'h2', host: 'h2', cpus: 4, memGb: 8 }], cfg: (c) => { c.boat.infraFailWindowSec = 0; c.boat.owners = ['me', 'ok'] } })
+  for (let i = 0; i < 4; i++) assert.notEqual((await t.run()).code, 0)
+  for (const h of ['ssh-h1', 'ssh-h2']) {
+    assert.notEqual(row(t, h)!.state, 'quarantined', h)
+    assert.equal(row(t, h)!.infraFails, 0, h)
+    assert.ok(t.runs.repoBlock(h, 'me/app'), `${h} blocked for me/app`)
+  }
+  const other = await runAs(t, 'ok/app')
+  assert.equal(other.code, 0, other.out + other.receipt)
+  assert.match(other.out, /on=h[12]/)
+})
+
+test('infra exit codes (#100): a host left idle with 2 blocks (a restart before its shard left) is quarantined at the next placement', async () => {
+  const t = await setup({ repo: { infraExitCodes: [91] } })
+  const now = Date.now()
+  for (const r of ['a/app', 'b/app']) t.runs.flags.setRepoMark('ssh-h1', r, { fails: 3, at: now, reason: 'exit 91', blockedAt: now })
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  const r = await t.run()
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.out, /on=boat/)
+  assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
+  assert.match(row(t, 'ssh-h1')!.reason ?? '', /blocked for 2 repos \(a\/app, b\/app\): the host, not the repos/)
 })

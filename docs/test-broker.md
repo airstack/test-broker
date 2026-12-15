@@ -100,9 +100,9 @@ test-broker box list [--json]           # every box: the state you see, speed, a
 test-broker box show <box> [--json]     # one box in detail, with its last 20 events
 test-broker box pause <box> [--for 2h] [--reason "<why>"] [--json]   # no new shards until resumed (or --for ends)
 test-broker box resume <box> [--json]   # back in rotation
-test-broker box reset <box> [--json]    # one box: its quarantine, fail counts, hold (ssh: down mark, recheck counts)
+test-broker box reset <box> [--json]    # one box: its quarantine, fail counts, repo blocks, hold (ssh: down mark, recheck counts)
 test-broker box reset <box> --drain     # the same, and its automatic drain (retire, hang, install)
-test-broker box reset --all [--json]    # every quarantined box back, fail counts and recheck counts cleared
+test-broker box reset --all [--json]    # every quarantined box back, fail counts, repo blocks and recheck counts cleared
 test-broker box probe <box> [--json]    # a speed and health check of an idle box now (also a paused one)
 test-broker box add ssh <name> --host <alias> --cpus N --mem-gb N [--user U] [--slots N] [--provider P]
                     [--no-fsync] [--no-pin] [--enable] [--dry-run] [--no-check] [--json]
@@ -130,7 +130,7 @@ pause ended (paused for <n> min: <reason>)`); pausing a paused box sets its end 
 box that is not paused says so and exits 0. Pauses are in `state/box-flags.json` and survive a restart. `box resume` also ends an operator drain (made with `box drain` before v0.13.0); it never removes an automatic drain.
 
 **Reset.** `box reset <box>` clears one box's quarantine (a Boat box comes back as stopped, an ssh host as idle), its
-fail counts and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start
+fail counts, its repo fail counts and repo blocks (#100), and a resume hold; for an ssh host also its down mark and its recheck counts (so automatic rechecks start
 again). Nothing to clear: a note, exit 0. It does not end a pause; without `--drain` it does not remove an automatic
 drain. `box reset --all` is today's reset of every quarantined box.
 
@@ -546,10 +546,31 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   peak.
 - Infra exit codes: `.test-broker.json` `remote.infraExitCodes` (else the machine config's `boat.infraExitCodes`, a map
   of `owner/name` to codes) lists the remote script's exit codes that mean the box failed, not the code under test
-  (for example 89 bootstrap, 90 no repo, 91 fetch, 92 checkout, 96 disk; not a code that a branch can cause, such as a failed install). Such an
-  exit charges the box and does not clear its failures: after `infraFailLimit` (3) in a row it is quarantined and a
-  new box takes its place. The shard still fails (its output says to run it again). Before this, a box with `git`
-  gone failed 153 of its 156 shards with exit 91 and was never quarantined (2026-11-20).
+  (for example 89 bootstrap, 90 no repo, 91 fetch, 92 checkout, 96 disk; not a code that a branch can cause, such as a failed install).
+  Before this, a box with `git` gone failed 153 of its 156 shards with exit 91 and was never quarantined (2026-11-20).
+- **Infra exit codes count per repo (#100).** Such an exit is counted for **that repo on that box**, not in the box's
+  own fail count. A pass of the same repo there (setup got through: the tests passed or failed) clears it; a pass of
+  another repo does not. Failures within `infraFailWindowSec` of the last one counted count as one (#38). After
+  `infraFailLimit` (3) in a row:
+  - an **ssh host is blocked for that repo**: it takes no more of the repo's shards (they go to another host or to
+    Boat) and stays in use for every other repo. `box show` has a `blocked:` line, `box list` a `blocked for <repo>`
+    note, and the ssh "no room" reason says `blocked for this repo`. The block ends after 24 h, at a pass of the repo
+    there, or with `box reset`. A host blocked for **2 repos** is quarantined once nothing of ours runs on it (the
+    host, not the repos); a recheck that brings it back clears its blocks. A count with no new failure for 24 h
+    starts again from 0.
+  - a **Boat box is quarantined**, as before: it comes from a plain image with sudo, and a new box takes its place.
+
+  Seen 2026-12-14: llm-wiki-plugins' remote script exited 89 on the ssh host devops2 (its bootstrap's `sudo apt-get`
+  for `git-lfs` and `rg`; the host has no sudo). The host was quarantined 4 times in 2 h and lost to airship too,
+  which had run 3,128 shards there without a fault. A remote script should install with tools that need no root on
+  an ssh host (Homebrew owned by the run user) and use `sudo -n` only where it must.
+- **A repo at fault (#100):** when a repo's infra exit codes fail on 2 different **Boat** boxes in a row with no pass
+  of the repo on any box, the fault is the repo's setup (its remote script), not the boxes: Boat boxes all start from
+  one image. ssh hosts do not count here (one may lack a tool another has; a block there costs only that repo). From then on until the repo
+  passes on a box, no box is charged for it and the shard does not run again: it fails with the code, its output
+  says `… the repo's setup (its remote script), not the boxes; no box charged`, and the log says `repo <repo>: infra
+  exit codes on 2 Boat boxes in a row with no pass`. The repo's counts on Boat boxes are cleared. So a broken remote
+  script cannot quarantine Boat boxes one after another; on ssh hosts it blocks them for itself only.
 - **Slow boxes**: a Boat box can run the same shards much slower than its peers for hours (a slow
   or crowded host under the VM; a resume does not move it; `tbx-…-4h8wm3` ran typecheck at about 1.6x its peers
   from 2026-11-26 20:40 UTC). Each box gets a **speed score** from `runs.db`: the median, over its newest 40 passing
@@ -713,7 +734,7 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
 - **Box faults in a run**: a shard that fails with an I/O fault in its output (`Input/output error`, `EIO`,
   `Read-only file system`, `No space left on device`; a passing shard's output never counts) or with one of the
   repo's infra exit codes ran on a box that failed under it. An I/O fault quarantines the box at once (once its other
-  shards end); an infra code charges it as before. The shard then runs once more on another box (no wait; idle,
+  shards end); an infra code is counted for the repo on the box (above). The shard then runs once more on another box (no wait; idle,
   stopped or new), and its time counts from there. The receipt names the cause: `ran again on <box> after a box fault
   on <box>: …` on a pass; `box fault on <box>: …; no other box to run it again` when none was free; and when the
   second box fails the same way, `… it may be the tests, not the boxes`.
@@ -916,8 +937,9 @@ and `ssh.scpBin` need a restart).
   ssh-<name>: ssh host down, not charged (…)` and then `ssh host answers again after <n> min`. `test-broker box list`
   shows `down for <n> min`. A host down 3 times in 60 min accepts a login but fails the work (dropped sessions, a
   broken login): it is quarantined, and the recheck below takes over. Seen 2026-12-10 14:06 UTC: the provider powered devops2 off and on (about 7 min); 3
-  shards failed their slot prep over ssh within 65 s, and the host stayed quarantined until a manual reset. Infra exit codes, I/O faults, OOM kills, hangs, stale trees and
-  incomplete installs work as on a Boat box. Charges follow the same rules (`infraFailLimit` 3 in a row,
+  shards failed their slot prep over ssh within 65 s, and the host stayed quarantined until a manual reset. I/O faults, OOM kills, hangs, stale trees and
+  incomplete installs work as on a Boat box. A repo's infra exit codes **block the host for that repo only** (#100:
+  "Infra exit codes count per repo" above); a host blocked for 2 repos is quarantined. Charges follow the same rules (`infraFailLimit` 3 in a row,
   `boat.infraFailWindowSec`). A test command that exits 255 itself looks like a lost connection: it runs once more
   elsewhere, then the receipt says `it may be the tests, not the boxes`.
 - **Quarantine** takes a host out of use. It is never stopped or deleted. `test-broker box reset ssh-<name>` (or

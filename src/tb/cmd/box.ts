@@ -32,7 +32,7 @@ export type BoxesView = {
   hiddenBoatRows?: number
   speed: { mode: string; slowAt: number; clearAt: number; retireAfterMin: number; maxRetirePerDay: number; minSamples: number; stealSlowPct?: number }
   retiredToday: number
-  boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null; kind?: 'ssh'; host?: string; unitsUsed?: number; units?: number; down?: { min: number; why: string } | null; recheck?: { inMin: number } | { stopped: true } | null }[]
+  boxes: { name: string; size: string; state: string; score: number | null; samples: number; slow: boolean; slowMin: number | null; drain: { by: string; reason: string } | null; infraFails: number; blocked?: string[]; probe?: { score: number; disk: number; probes: number } | null; probedMin?: number | null; probing?: boolean; steal?: { pct: number; src: string; min: number } | null; kind?: 'ssh'; host?: string; unitsUsed?: number; units?: number; down?: { min: number; why: string } | null; recheck?: { inMin: number } | { stopped: true } | null }[]
 }
 
 /** `box probe <box>` without --json: the probe's text (an old command: the server down is exit 2, as before v1) */
@@ -79,6 +79,7 @@ export function boxListText(v: BoxesView, now: number, color: boolean): string {
       ...view.out.map((o) => outNote(o, b, now)),
       b.slow ? `slow${b.slowMin != null ? ` for ${b.slowMin} min` : ''}` : '',
       b.infraFails ? `${b.infraFails} infra fail(s)` : '',
+      b.blocked?.length ? `blocked for ${b.blocked.join(', ')}` : '',
       b.recheck ? ('stopped' in b.recheck ? 'no more automatic rechecks (test-broker box reset --all)' : b.recheck.inMin ? `recheck in ${b.recheck.inMin} min` : 'recheck due') : '',
       b.probing ? 'probing now' : '',
     ].filter(Boolean).join('; ')
@@ -199,6 +200,8 @@ export type BoxDetail = {
   steal: { pct: number; src: string; min: number } | null
   infraFails: number
   reason: string | null
+  /** repo infra fails and blocks on the box (#100); absent from an older server */
+  repos?: { repo: string; fails: number; reason: string; at: number; blockedAt: number | null; endsMin: number | null }[]
   drain: { at: number; by: string; reason: string; repo?: string } | null
   pause: { at: number; until: number | null; reason: string | null } | null
   down: { min: number; why: string } | null
@@ -221,6 +224,10 @@ export function boxShowText(d: BoxDetail, now: number, color: boolean): string {
   kv('probe', `${d.probe ? `${d.probe.score.toFixed(2)}x (disk ${d.probe.disk.toFixed(2)}x, IO pressure ${d.probe.io}%) over ${d.probe.probes} probe(s)` : 'no probe score'}${d.probedMin != null ? `; last ${d.probedMin} min ago` : ''}${d.probing ? '; probing now' : ''}`)
   kv('steal', d.steal ? `${Math.round(d.steal.pct)}% (${d.steal.src}, ${d.steal.min} min ago)` : '-')
   kv('fails', `${d.infraFails} infra fail(s) in a row${d.reason ? `; last: ${d.reason}` : ''}${r.holdUntil != null && r.holdUntil > now ? `; no resume for ${ago(r.holdUntil - now)}` : ''}`)
+  for (const m of d.repos ?? []) {
+    if (m.blockedAt != null) kv('blocked', `for ${m.repo} since ${utc(m.blockedAt)} (${m.fails} infra fails in a row; last: ${m.reason}); other repos still use it; ends in ${ago((m.endsMin ?? 0) * 60_000)} or with test-broker box reset ${d.box}`)
+    else kv('repo', `${m.repo}: ${m.fails} infra fail(s) in a row (last: ${m.reason}, ${utc(m.at)})`)
+  }
   if (d.pause) kv('pause', `since ${utc(d.pause.at)}, ${d.pause.until != null ? `until ${utc(d.pause.until)} (${ago(d.pause.until - now)} left)` : 'until resumed'}${d.pause.reason ? `: ${d.pause.reason}` : ''}`)
   if (d.drain) kv('drain', `${d.drain.by === 'operator' ? 'by you (an operator drain)' : `${d.drain.by} (automatic)`} since ${utc(d.drain.at)}: ${d.drain.reason}${d.drain.repo ? ` [${d.drain.repo}]` : ''}`)
   if (d.down) kv('down', `for ${d.down.min} min: ${d.down.why}`)

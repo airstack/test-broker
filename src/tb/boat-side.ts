@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { CliBoat, isNotReady, offBoat, type Boat } from '../core/boat.ts'
 import { BoxesDb } from '../core/boxes-db.ts'
-import { BoatPool, type BoxFilter, type Placed, type PoolCfg, type PoolResource } from '../core/boatpool.ts'
+import { BoatPool, INFRA_FAIL_WINDOW_SEC, type BoxFilter, type Placed, type PoolCfg, type PoolResource } from '../core/boatpool.ts'
 import type { BoxRow } from '../core/boxes-db.ts'
 import { allSlotsInstallResetCommand, artifactsCommand, killCommand, remoteCommand, seedProbeCommand, slotInstallResetCommand, type SlotShare } from '../core/boat-commands.ts'
 import { repoDir } from '../core/mirror.ts'
@@ -34,7 +34,7 @@ import { StealTracker, parseStealLine, timeoutLine as findTimeout } from './stea
 import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
 import { FileTotals } from './file-totals.ts'
-import { BoxFlags, boxScores, TimeoutFails, type BoxScore, type Drain, type Pause } from './boxspeed.ts'
+import { BoxFlags, boxScores, REPO_BLOCK_MS, TimeoutFails, type BoxScore, type Drain, type Pause, type RepoMark } from './boxspeed.ts'
 import { parseProbe, probeCommand, probeFaults, probeKillCommand, probeScores, type ProbeResult, type ProbeScore } from './probe.ts'
 import { boatSetting, NOT_SET_UP, type BoatSetting, type BoatState, type RemoteProviders } from './providers.ts'
 import { SSH_SIZE, SshHosts, dropRow, login, isSshRow, sshBoxName, sshHostName, sshKillAllCommand, sshSlotPrepCommand, type SshReconfig } from './ssh-hosts.ts'
@@ -140,6 +140,8 @@ export const IO_FAULT_RE = /Input\/output error|\bEIO\b|Read-only file system|\b
  */
 type Waiter = {
   box: string; units: number; memMb: number; holder: string; etaSec: number; startCost: number; limitSec: number
+  /** the claim's repo: a box one failure short of a quarantine for it is not served (#100) */
+  repo: string
   /** the pool's box filter when the claim was made: the box must still pass it to be served */
   only: BoxFilter
   slot: number | null; done: boolean; timer: NodeJS.Timeout | null
@@ -550,7 +552,7 @@ export class BoatRuns implements BoatSide, Runs {
       gateChecked = true
     }
     if (!this.boatOn) gateWhy = boatOff = this.boatOffWhy(sshOk, useSsh)
-    else if (useSsh && this.placeSsh(o.suite.boat!.shards, o.suite.boat!.avoidSlow, new Set(), true).length === o.suite.boat!.shards.length) gateChecked = false
+    else if (useSsh && this.placeSsh(o.repo, o.suite.boat!.shards, o.suite.boat!.avoidSlow, new Set(), true).length === o.suite.boat!.shards.length) gateChecked = false
     else await askGate()
     // no shard may go to Boat, and none to the ssh hosts: the run goes here
     if (boatOff && !useSsh) {
@@ -722,12 +724,12 @@ export class BoatRuns implements BoatSide, Runs {
     // ssh hosts first (#42): the shards that fit there; the rest go to Boat
     const all = o.suite.boat!.shards
     const useSsh = o.useSsh
-    const sshPicks = useSsh ? this.placeSsh(all, o.suite.boat!.avoidSlow, new Set()) : []
+    const sshPicks = useSsh ? this.placeSsh(o.repo, all, o.suite.boat!.avoidSlow, new Set()) : []
     const rest = all.filter((s) => !sshPicks.some((p) => p.shard === s))
     // Boat off: a run is all on ssh hosts or not remote at all (#72); the why names what kept the rest off them
     if (rest.length && !this.boatOn) {
       // the hosts as this run's picks left them (busy), before the picks go back
-      const why = this.noSshRoom(rest, all)
+      const why = this.noSshRoom(o.repo, rest, all)
       this.undoSsh(sshPicks, o.repo)
       return { why }
     }
@@ -739,7 +741,7 @@ export class BoatRuns implements BoatSide, Runs {
     // Boat refuses the run (the repo gate, sign-in, the outage pause) and the hosts have no room for the rest: the why
     // names both, so a full host is not read as a setup problem (#93)
     if (rest.length && useSsh && o.boatOff) {
-      const why = this.noSshRoom(rest, all, o.boatOff)
+      const why = this.noSshRoom(o.repo, rest, all, o.boatOff)
       this.undoSsh(sshPicks, o.repo)
       return { why }
     }
@@ -838,10 +840,11 @@ export class BoatRuns implements BoatSide, Runs {
    * Place what fits on ssh hosts now (#42): the biggest shards first, each on the host where it leaves the fewest
    * units spare (a host that is not slow first). A host takes a shard while it has the shard's units in a row, its RAM
    * and a free slot (`slots`). Never a drained host, one under high CPU steal, a slow one for an avoidSlow suite, one
-   * in `exclude`, or a busy one failing for another shard. Synchronous: the units are claimed and an idle host is busy
-   * before it returns. Shards that fit nowhere are left out (Boat takes them). `dry` (a peek): nothing is claimed.
+   * in `exclude`, a busy one failing for another shard, or one blocked for the repo (#100; a busy one one failure short
+   * of it too). Synchronous: the units are claimed and an idle host is busy before it returns. Shards that fit nowhere
+   * are left out (Boat takes them). `dry` (a peek): nothing is claimed.
    */
-  private placeSsh(shards: BoatShard[], strict: boolean, exclude: Set<string>, dry = false): Pick[] {
+  private placeSsh(repo: string, shards: BoatShard[], strict: boolean, exclude: Set<string>, dry = false): Pick[] {
     const picks: Pick[] = []
     const pending = dry ? 'peek' : `pending-ssh-${++this.packs}`
     // a peek marks its picks in a copy
@@ -854,6 +857,12 @@ export class BoatRuns implements BoatSide, Runs {
         if (!isSshRow(b) || !this.sshClean.has(b.name) || exclude.has(b.name) || (b.state !== 'idle' && b.state !== 'busy')) continue
         if (!usable(b, this.boxCtx()) || this.stealHigh(b.name) || (strict && this.isSlow(b.name))) continue
         if (b.state === 'busy' && b.infraFails >= Math.max(1, failLimit - 1)) continue
+        if (this.repoBlocks(b.name).length >= 2) {
+          // blocked for 2 repos and left idle (a restart, or picks given back): quarantined now
+          if (!dry) this.quarantineIfBlocked(b.name)
+          continue
+        }
+        if (this.repoBlock(b.name, repo) || (b.state === 'busy' && this.repoFails(b.name, repo) >= Math.max(1, failLimit - 1))) continue
         const cap = this.ssh.cap(b.name)
         if (!cap || s.units > cap.units || s.memMb > cap.memMb) continue
         // a host that shrank (a reload) below the units in use takes no shard until its use fits
@@ -891,7 +900,12 @@ export class BoatRuns implements BoatSide, Runs {
    * hold; else a run the hosts together can never hold at once (their slots, units or RAM in all, against the run's
    * shards: a run is all on ssh hosts or not remote); else the hosts as they are now (boxView).
    */
-  private noSshRoom(rest: BoatShard[], all: BoatShard[], boat = 'Boat is off on this machine'): string {
+  private noSshRoom(repo: string, rest: BoatShard[], all: BoatShard[], boat = 'Boat is off on this machine'): string {
+    const why = this.noSshRoomWhy(repo, rest, all, boat)
+    const blocked = this.pool.boxes().filter((b) => isSshRow(b) && this.repoBlock(b.name, repo)).map((b) => sshHostName(b.name))
+    return blocked.length && !/blocked for this repo/.test(why) ? `${why} (blocked for this repo: ${blocked.join(', ')})` : why
+  }
+  private noSshRoomWhy(repo: string, rest: BoatShard[], all: BoatShard[], boat: string): string {
     const caps = this.ssh.cfg.hosts.map((h) => this.ssh.cap(sshBoxName(h.name))).filter((c) => c != null)
     const never = rest.find((s) => !caps.some((c) => s.units <= c.units && s.memMb <= c.memMb))
     if (never) return `ssh: no host holds ${never.name} (${never.units} unit(s), ${never.memMb} MB); ${boat}`
@@ -906,14 +920,17 @@ export class BoatRuns implements BoatSide, Runs {
     const slotsShort = has.slots < all.length
     if (short.length) return `ssh: the hosts can never hold the ${all.length} shard(s) of this run at once (${short.join('; ')}): add a host${slotsShort ? ', or give one more slots (ssh.hosts[].slots)' : ''}; ${boat}`
     const ctx = this.boxCtx()
-    const hosts = this.pool.boxes().filter(isSshRow).map((b) => `${sshHostName(b.name)} ${boxView(b, ctx).shown}`)
+    const hosts = this.pool.boxes().filter(isSshRow).map((b) => `${sshHostName(b.name)} ${boxView(b, ctx).shown}${this.repoBlock(b.name, repo) ? ', blocked for this repo' : ''}`)
     return `ssh: no room now for ${rest.length} of ${all.length} shard(s)${hosts.length ? ` (${hosts.join(', ')})` : ''}; ${boat}`
   }
 
   /** Give back ssh picks no shard started on: their units, and the host when nothing else holds it. */
   private undoSsh(picks: Pick[], repo: string) {
     for (const p of picks) this.occupy(p.box, p.slot, p.shard.units, null)
-    for (const box of new Set(picks.map((p) => p.box))) if (!this.occ.has(box) && this.pool.d.db.box(box)?.state === 'busy') this.pool.release(box, repo)
+    for (const box of new Set(picks.map((p) => p.box))) {
+      if (!this.occ.has(box) && this.pool.d.db.box(box)?.state === 'busy') this.pool.release(box, repo)
+      this.quarantineIfBlocked(box)
+    }
   }
 
   /** where a run runs, for `status` (#41): `ssh` with its hosts when every shard is on an ssh host, else `boat` with
@@ -1021,7 +1038,7 @@ export class BoatRuns implements BoatSide, Runs {
     let best: { box: string; t: number } | null = null
     for (const b of this.pool.boxes()) {
       if (b.env !== env || b.state !== 'busy' || !this.occ.has(b.name) || this.claims.has(b.name)) continue
-      if (!only.allow(b) || !sizes.includes(b.size) || b.infraFails >= Math.max(1, failLimit - 1)) continue
+      if (!only.allow(b) || !sizes.includes(b.size) || b.infraFails >= Math.max(1, failLimit - 1) || this.repoFails(b.name, w.key(s).repo) >= Math.max(1, failLimit - 1)) continue
       // a slow box is no box to wait for: a start (or a slow idle box) is placed instead
       if (this.isSlow(b.name)) continue
       const t = this.freeAt(b.name, s)
@@ -1038,7 +1055,7 @@ export class BoatRuns implements BoatSide, Runs {
     let resolve!: (slot: number | null) => void
     const promise = new Promise<number | null>((r) => (resolve = r))
     const limitSec = Math.min(max, best.t + Math.max(15, best.t * 0.5))
-    const wt: Waiter = { only, box: best.box, units: s.units, memMb: s.memMb, holder: `pending-wait-${++this.packs}/${s.name}`, etaSec: best.t, startCost, limitSec, slot: null, done: false, timer: null, promise, resolve }
+    const wt: Waiter = { only, repo: w.key(s).repo, box: best.box, units: s.units, memMb: s.memMb, holder: `pending-wait-${++this.packs}/${s.name}`, etaSec: best.t, startCost, limitSec, slot: null, done: false, timer: null, promise, resolve }
     wt.timer = setTimeout(() => this.giveUp(wt, `not free within ${Math.round(limitSec)}s`), limitSec * 1000)
     wt.timer.unref?.()
     this.claims.set(best.box, wt)
@@ -1073,7 +1090,7 @@ export class BoatRuns implements BoatSide, Runs {
     const failLimit = poolConfig(this.d.cfg).cfg.infraFailLimit
     // fit: the claim's own filter (the suite's box rules) and nothing keeps the box out (usable)
     const fit = (x: BoxRow) => w.only.allow(x) && usable(x, this.boxCtx(), { byState: false })
-    if (!b || b.state !== 'busy' || b.infraFails >= Math.max(1, failLimit - 1) || !fit(b)) return this.giveUp(w, `box ${box} is ${b ? (b.state !== 'busy' ? b.state : !fit(b) ? 'no longer fit for the pool' : 'failing') : 'gone'}`)
+    if (!b || b.state !== 'busy' || b.infraFails >= Math.max(1, failLimit - 1) || this.repoFails(box, w.repo) >= Math.max(1, failLimit - 1) || !fit(b)) return this.giveUp(w, `box ${box} is ${b ? (b.state !== 'busy' ? b.state : !fit(b) ? 'no longer fit for the pool' : 'failing') : 'gone'}`)
     const cap = this.capOf(box).units
     const slot = freeSlot(this.occ.get(box) ?? new Array<string | null>(cap).fill(null), w.units)
     if (slot < 0 || this.memFree(box) < w.memMb) return
@@ -1123,7 +1140,7 @@ export class BoatRuns implements BoatSide, Runs {
   async peek(o: { repo: string; cfg: RepoConfig; suite: Suite; args: string[] }): Promise<BoatPeek | { why: string }> {
     if (!this.hasProviders()) return { why: NOT_SET_UP }
     // ssh hosts first (#42): with ssh.mode on (a trial run is picked only at the ask), the shards that fit there now
-    const viaSsh = this.ssh.cfg.mode === 'on' && this.sshAllowed(o.cfg, o.suite) ? this.placeSsh(o.suite.boat!.shards, o.suite.boat!.avoidSlow, new Set(), true) : []
+    const viaSsh = this.ssh.cfg.mode === 'on' && this.sshAllowed(o.cfg, o.suite) ? this.placeSsh(o.repo, o.suite.boat!.shards, o.suite.boat!.avoidSlow, new Set(), true) : []
     const key = (s: BoatShard): EtaKey => ({ repo: o.repo, suite: o.suite.name, shape: o.args.length ? 'narrowed' : 'whole', shard: s.name, argsKey: s.passArgs ? argsKey(o.args) : '-' })
     const p75Of = (s: BoatShard) => ((e) => (e ? Math.round(e.p75) : null))(this.eta.estimate(key(s)))
     if (viaSsh.length && viaSsh.length === o.suite.boat!.shards.length) {
@@ -1149,7 +1166,7 @@ export class BoatRuns implements BoatSide, Runs {
     const why = await this.gate(o.repo)
     // the hosts are in use for this suite but have no room for every shard now: name both (#93)
     const sshOn = this.ssh.cfg.mode === 'on' && this.sshAllowed(o.cfg, o.suite)
-    const both = (w: string) => ({ why: sshOn ? this.noSshRoom(o.suite.boat!.shards.filter((s) => !viaSsh.some((p) => p.shard === s)), o.suite.boat!.shards, w) : w })
+    const both = (w: string) => ({ why: sshOn ? this.noSshRoom(o.repo, o.suite.boat!.shards.filter((s) => !viaSsh.some((p) => p.shard === s)), o.suite.boat!.shards, w) : w })
     if (why) return both(why)
     // read only: a peek makes no Boat call, so it reports the sign-in as the last call found it
     const signedOut = this.auth.why()
@@ -1308,8 +1325,9 @@ export class BoatRuns implements BoatSide, Runs {
         if (!['busy', 'resuming', 'creating'].includes(b.state)) continue
         // a box with a claim on it: its next free units are the claim's
         if (this.claims.has(b.name)) continue
-        // a box failing for one shard gets no new ones (it is quarantined when its last shard ends)
-        if (b.infraFails >= Math.max(1, failLimit - 1)) continue
+        // a box failing for one shard gets no new ones (it is quarantined when its last shard ends); nor one a failure
+        // short of it for this repo (#100)
+        if (b.infraFails >= Math.max(1, failLimit - 1) || this.repoFails(b.name, repo) >= Math.max(1, failLimit - 1)) continue
         // a slow box gets new shards only as the last choice (step 2)
         if (this.isSlow(b.name)) continue
         const units = unitsOf(b.name)
@@ -1991,6 +2009,118 @@ export class BoatRuns implements BoatSide, Runs {
     return `placed again: box ${from} did not start (${fault})`
   }
 
+  /** a repo whose infra exit codes failed on this many Boat boxes in a row, with no pass of it on any box, is at fault
+   *  (#100). Boat boxes only: they all start from one image, so two that fail the same way point at the repo. ssh hosts
+   *  differ (one may lack a tool another has), and a block there costs only the repo itself */
+  static readonly REPO_FAULT_BOXES = 2
+  /** per repo (lower case): the Boat boxes its infra exit codes failed on since it last got through its setup anywhere */
+  private repoFaults = new Map<string, Set<string>>()
+
+  /**
+   * A repo's infra exit code on a box (#100): the number of boxes it failed on in a row when that reaches
+   * REPO_FAULT_BOXES (the repo's setup is the fault: no box is charged, and the repo's counts on its boxes go; a
+   * block stays), else null.
+   */
+  private repoFault(repo: string, box: string): number | null {
+    const key = repo.toLowerCase()
+    const boxes = this.repoFaults.get(key) ?? new Set<string>()
+    boxes.add(box)
+    this.repoFaults.set(key, boxes)
+    if (boxes.size < BoatRuns.REPO_FAULT_BOXES) return null
+    for (const b of this.pool.boxes()) {
+      const m = this.flags.repoMark(b.name, key)
+      if (m && m.blockedAt == null && !isSshRow(b)) this.flags.setRepoMark(b.name, key, null)
+    }
+    return boxes.size
+  }
+
+  /** the repo got through its setup on the box (a pass or a test failure): its count and block there go, and its
+   *  streak of infra faults (#100) */
+  private repoPass(box: string, repo: string) {
+    this.repoFaults.delete(repo.toLowerCase())
+    const m = this.flags.repoMark(box, repo)
+    if (!m) return
+    this.flags.setRepoMark(box, repo, null)
+    if (m.blockedAt != null) this.d.log(`box ${box}: no longer blocked for ${repo}: it got through its setup there`)
+  }
+
+  /** the box's block for the repo (#100), or null; one older than REPO_BLOCK_MS ends here */
+  repoBlock(box: string, repo: string): RepoMark | null {
+    const m = this.flags.repoMark(box, repo)
+    if (!m || m.blockedAt == null) return null
+    if (this.d.now() - m.blockedAt < REPO_BLOCK_MS) return m
+    this.flags.setRepoMark(box, repo, null)
+    this.d.log(`box ${box}: no longer blocked for ${repo}: the block ended after ${REPO_BLOCK_MS / 3_600_000} h (it gets the repo's shards again)`)
+    return null
+  }
+
+  /** the repo's infra fails in a row on the box (#100); a count whose last failure is older than REPO_BLOCK_MS is 0 */
+  private repoFails(box: string, repo: string): number {
+    const m = this.flags.repoMark(box, repo)
+    if (!m) return 0
+    if (m.blockedAt == null && this.d.now() - m.at >= REPO_BLOCK_MS) return 0
+    return m.fails
+  }
+
+  /** an ssh host blocked for 2 repos or more is at fault, not the repos (#100): quarantined once nothing of ours runs
+   *  on it (charge-and-release would lose it when another repo's shard passes there first) */
+  private quarantineIfBlocked(box: string) {
+    const b = this.pool.d.db.box(box)
+    if (!b || !isSshRow(b) || b.state === 'quarantined' || this.occ.has(box) || b.state === 'busy') return
+    const blocked = this.repoBlocks(box)
+    if (blocked.length < 2) return
+    this.pool.quarantine(box, `blocked for ${blocked.length} repos (${blocked.map(([r]) => r).join(', ')}): the host, not the repos`)
+  }
+
+  /** the repos a box is blocked for now (#100), with their marks */
+  private repoBlocks(box: string): [string, RepoMark][] {
+    return Object.keys(this.flags.repoMarks(box)).map((r) => [r, this.repoBlock(box, r)] as const).filter((x): x is [string, RepoMark] => x[1] != null)
+  }
+
+  /**
+   * One repo's infra exit code charged to a box (#100): counted for that repo on that box only (a pass of the repo
+   * there clears it, a pass of another repo does not), never in the box's own fails. Failures within
+   * infraFailWindowSec of the last one counted count as one (#38). At infraFailLimit in a row an ssh host is blocked
+   * for the repo and stays in use for the others (blocked for 2 repos: the host is at fault, it is quarantined); a
+   * Boat box is quarantined, as before (it comes from a plain image with sudo, and a new one takes its place).
+   */
+  private repoCharge(box: string, repo: string, why: string) {
+    const pc = poolConfig(this.d.cfg).cfg
+    const lim = pc.infraFailLimit
+    const win = (pc.infraFailWindowSec ?? INFRA_FAIL_WINDOW_SEC) * 1000
+    const now = this.d.now()
+    // a late shard on a box already blocked for the repo: nothing more to count
+    if (this.repoBlock(box, repo)) return
+    const row = this.pool.d.db.box(box)
+    if (!row) return
+    // a Boat box is not charged while Boat is signed out (as BoatPool.charge)
+    const off = isSshRow(row) ? null : this.pool.d.noCharge?.()
+    if (off) {
+      this.d.log(`box ${box}: not charged (${off.slice(0, 80)}): ${why.slice(0, 200)}`)
+      return
+    }
+    const m = this.flags.repoMark(box, repo)
+    if (m && m.fails > 0 && now - m.at < win) {
+      this.d.log(`box ${box}: infra failure of ${repo} within ${win / 1000}s of the last one counted: one failure with it (${why.slice(0, 200)})`)
+      return
+    }
+    const n = this.repoFails(box, repo) + 1
+    if (n < lim) {
+      this.flags.setRepoMark(box, repo, { fails: n, at: now, reason: why })
+      this.d.log(`box ${box}: infra failure ${n}/${lim} for ${repo} (${why}); other repos are not affected`)
+      return
+    }
+    if (!isSshRow(row)) {
+      this.flags.setRepoMark(box, repo, null)
+      this.pool.chargeHard(box, why)
+      return
+    }
+    this.flags.setRepoMark(box, repo, { fails: n, at: now, reason: why, blockedAt: now })
+    this.d.log(`box ${box}: blocked for ${repo}: ${n} infra failures in a row; last: ${why}. Other repos still use it; the block ends in ${REPO_BLOCK_MS / 3_600_000} h or with test-broker box reset ${box}`)
+    if (this.repoBlocks(box).length >= 2) this.d.log(`box ${box}: blocked for 2 repos or more: quarantined once nothing of ours runs on it`)
+    this.quarantineIfBlocked(box)
+  }
+
   /**
    * A hang's verdict (#22), once the shard ran again on another box. It hung there too: the tests, and neither box is
    * charged. It ended there with an exit code: the first box hung where another did not. That box is drained (no new
@@ -2031,7 +2161,7 @@ export class BoatRuns implements BoatSide, Runs {
     const suite = o.cfg.suites[run.suite]
     // a run on ssh hosts: another host first (#42), then Boat
     if (run.ssh && suite && this.sshAllowed(o.cfg, suite)) {
-      const [p] = this.placeSsh([s.shard], !!suite.boat?.avoidSlow, new Set([from, ...run.badStarts]))
+      const [p] = this.placeSsh(o.repo, [s.shard], !!suite.boat?.avoidSlow, new Set([from, ...run.badStarts]))
       if (p && s.ac.signal.aborted) {
         this.undoSsh([p], o.repo)
         return s.why ?? 'cancelled'
@@ -2439,12 +2569,27 @@ export class BoatRuns implements BoatSide, Runs {
         }
         // a run that got through the remote script's setup (pass or test failure) clears the box's failures, only when
         // no other shard shares it (theirs may be failing there)
+        // the repo got through its setup here: its count on this box, any block of it here, and its streak of repo
+        // faults go (#100)
+        if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault && !wrapKilled && !missing) this.repoPass(s.box, o.repo)
         if (!boxFailed && !ioFault && !staleTree && !stealFault && !diskFault && !oomBoxFault && !wrapKilled && !missing && (!this.packed(s.box) || (this.occ.get(s.box) ?? []).every((x) => x === null || x === `${run.id}/${name}`))) this.pool.resetFails(s.box)
+        // a repo's infra code is counted for that repo on the box, never against the box for every repo (#100); one
+        // that failed on REPO_FAULT_BOXES boxes with no pass of the repo between is the repo's setup: no charge, no rerun
+        const repoFault = boxFailed && !ssh ? this.repoFault(o.repo, s.box) : null
+        if (boxFailed && repoFault) {
+          const say = `test-broker: exit ${code} is an infra code of this repo, but it failed with one on ${repoFault} Boat boxes in a row and passed on none: the repo's setup (its remote script), not the boxes; no box charged, and the shard does not run again\n`
+          s.log += `\n${say}`
+          this.emit(run, { t: 'log', shard: name, data: say })
+          if (repoFault === BoatRuns.REPO_FAULT_BOXES) this.d.log(`repo ${o.repo}: infra exit codes on ${repoFault} Boat boxes in a row with no pass: the repo's setup, not the boxes; its Boat boxes are not charged until it passes on one`)
+          // its files help with the remote script
+          await this.fetchArtifacts(run, s, id, o.cfg)
+          return result(code, `exit ${code}, an infra code of ${o.repo}, on ${repoFault} Boat boxes in a row: the repo's setup (its remote script), not the boxes`)
+        }
         if (boxFailed) {
-          this.pool.charge(s.box, `exit ${code} (an infra code of ${o.repo})`)
+          this.repoCharge(s.box, o.repo, `exit ${code} (an infra code of ${o.repo})`)
           s.boxFault = `exit ${code}, an infra code of ${o.repo}`
-          s.log += `\ntest-broker: exit ${code} is an infra code of this repo: the box failed, not the code under test\n`
-          this.emit(run, { t: 'log', shard: name, data: `test-broker: exit ${code} is an infra code of this repo: the box failed, not the code under test\n` })
+          s.log += `\ntest-broker: exit ${code} is an infra code of this repo: the box failed for this repo, not the code under test\n`
+          this.emit(run, { t: 'log', shard: name, data: `test-broker: exit ${code} is an infra code of this repo: the box failed for this repo, not the code under test\n` })
         }
         if (ioFault) {
           // the box's disk or filesystem failed: one is enough to quarantine it (once its other shards end)
@@ -2637,6 +2782,7 @@ export class BoatRuns implements BoatSide, Runs {
     const st = this.pool.d.db.box(s.box)?.state
     if (st === 'busy') this.pool.release(s.box, repo)
     else if (st === 'resuming' && !ran) this.pool.setState(s.box, 'stopped')
+    this.quarantineIfBlocked(s.box)
   }
 
   follow(id: string, fn: (e: RunEvent) => void): (() => void) | null {
@@ -2665,6 +2811,9 @@ export class BoatRuns implements BoatSide, Runs {
 
   resetQuarantine(): number {
     const n = this.pool.reset()
+    // every box's repo blocks and counts (#100), and the repos' fault streaks
+    for (const b of this.pool.boxes()) this.flags.clearRepos(b.name)
+    this.repoFaults.clear()
     // the operator's call: a host's automatic returns start again from none
     this.sshRecheck.clear()
     this.sshReturns.clear()
@@ -2960,6 +3109,10 @@ export class BoatRuns implements BoatSide, Runs {
   /** what `box reset <box>` clears on one box; returns what it cleared */
   private resetOne(b: BoxRow): string[] {
     const cleared = this.pool.resetBox(b.name)
+    const marks = Object.values(this.flags.clearRepos(b.name))
+    for (const boxes of this.repoFaults.values()) boxes.delete(b.name)
+    if (marks.some((m) => m.blockedAt != null)) cleared.push('repo blocks')
+    if (marks.some((m) => m.blockedAt == null)) cleared.push('repo fail counts')
     if (isSshRow(b)) {
       if (this.sshDown.delete(b.name)) cleared.push('down mark')
       this.sshDownTimes.delete(b.name)
@@ -3004,11 +3157,26 @@ export class BoatRuns implements BoatSide, Runs {
       probing: this.probing.has(b.name),
       steal: ((st) => (st ? { pct: st.pct, src: st.src, min: Math.round((now - st.t) / 60_000) } : null))(this.steal.latest(b.name, now, c)),
       infraFails: b.infraFails, reason: b.reason,
+      repos: this.repoView(b.name),
       drain: this.flags.drain(b.name), pause: this.flags.pause(b.name),
       down: ((d) => (d ? { min: Math.round((now - d.since) / 60_000), why: d.why } : null))(this.sshDown.get(b.name)),
       recheck: r ? (r.stopped ? { stopped: true } : { at: r.at, inMin: Math.max(0, Math.ceil((r.at - now) / 60_000)), stepMin: r.stepMin }) : null,
       events,
     }
+  }
+
+  /** a box's repo marks for `box show` (#100): each repo's infra fails in a row there, and its block (endsMin: when it ends) */
+  private repoView(box: string): { repo: string; fails: number; reason: string; at: number; blockedAt: number | null; endsMin: number | null }[] {
+    const now = this.d.now()
+    return Object.keys(this.flags.repoMarks(box)).flatMap((r) => {
+      // a block that ended goes here (repoBlock)
+      this.repoBlock(box, r)
+      const m = this.flags.repoMark(box, r)
+      // a count with no failure for 24 h counts as 0 (repoFails): not shown
+      if (!m || (m.blockedAt == null && this.repoFails(box, r) === 0)) return []
+      const end = m.blockedAt != null ? m.blockedAt + REPO_BLOCK_MS : null
+      return [{ repo: r, fails: m.fails, reason: m.reason, at: m.at, blockedAt: m.blockedAt ?? null, endsMin: end != null ? Math.max(0, Math.ceil((end - now) / 60_000)) : null }]
+    })
   }
 
   /** every box with its speed and drain, slowest first (test-broker boxes) */
@@ -3024,6 +3192,7 @@ export class BoatRuns implements BoatSide, Runs {
         score: sc?.score ?? null, samples: sc?.samples ?? 0, slow: this.isSlow(b.name),
         probe: this.probeScores.get(b.name) ?? null, probedMin: this.probedAt.has(b.name) ? Math.round((now - this.probedAt.get(b.name)!) / 60_000) : null, probing: this.probing.has(b.name),
         slowMin: since != null ? Math.round((now - since) / 60_000) : null, drain: this.flags.drain(b.name), infraFails: b.infraFails,
+        blocked: this.repoBlocks(b.name).map(([r]) => r),
         steal: ((st) => (st ? { pct: st.pct, src: st.src, min: Math.round((now - st.t) / 60_000) } : null))(this.steal.latest(b.name, now, c)),
         ...this.sshView(b),
         view: boxView(b, ctx),
@@ -3627,6 +3796,8 @@ export class BoatRuns implements BoatSide, Runs {
         this.sshDown.delete(name)
         this.sshReturns.set(name, [...(this.sshReturns.get(name) ?? []), now])
         if (k.q != null) this.d.log(`box ${name}: back from quarantine: a recheck passed ${Math.round((now - k.q) / 60_000)} min after it (was: ${was ?? 'infra failures'})`)
+        // its repo blocks go too (#100): each repo gets infraFailLimit more tries there (else 2 blocks quarantine it again)
+        if (k.q != null && Object.keys(this.flags.clearRepos(name)).length) this.d.log(`box ${name}: recheck: its repo blocks and repo fail counts cleared`)
         if (k.drain) {
           // the drain goes, the slow mark with it (undrain), and its speed counts only what it does from now on: old
           // samples would retire it again at once

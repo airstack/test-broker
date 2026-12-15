@@ -3,7 +3,7 @@ import '../tmp-root.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { BoatRuns } from '../../src/tb/boat-side.ts'
 import { RunsDb } from '../../src/tb/runs-db.ts'
@@ -1201,19 +1201,23 @@ test('queue: a waiter that gives up and finds no box ends the run as not started
 })
 
 test('infra exit codes: a box whose shards exit with one is charged and quarantined after 3 in a row; a test failure is not charged', async () => {
-  const remote = `#!/usr/bin/env bash\n[ "$2" = broken ] && { echo "cannot fetch"; exit 91; }\n[ "$2" = fail ] && exit 1\nexit 0\n`
+  // broken: the first box the script runs on is broken (it has no git, say); the rerun on another box passes, so the
+  // repo is not at fault (#100)
+  const remote = `#!/usr/bin/env bash\nif [ "$2" = broken ]; then [ -f "$3" ] || echo "$HOME" > "$3"; [ "$(cat "$3")" = "$HOME" ] && { echo "cannot fetch"; exit 91; }; fi\n[ "$2" = fail ] && exit 1\nexit 0\n`
   for (const mode of ['broken', 'fail']) {
     // infraFailWindowSec 0: each of the three quick runs counts (#38)
-    const t = setup({ remote, shards: [{ name: 'a', args: [mode] }], cfg: (c) => { c.boat.infraExitCodes = { 'me/app': [91] }; c.boat.infraFailWindowSec = 0 } })
+    const t = setup({ remote, shards: [{ name: 'a', args: [mode, join(tmp('tb-infra-'), 'first')] }], cfg: (c) => { c.boat.infraExitCodes = { 'me/app': [91] }; c.boat.infraFailWindowSec = 0 } })
     poolBox(t)
     await t.runs.pool.reconcile()
     const [box] = t.runs.pool.boxes().map((b) => b.name)
     for (let i = 0; i < 3; i++) {
+      // every other box paused: the run goes to the first box (its rerun to a new one)
+      for (const b of t.runs.pool.boxes()) if (b.name !== box) t.runs.flags.setPause(b.name, { at: Date.now(), until: null, reason: 'test' })
       const a = await t.ask()
       assert.ok('run' in a, JSON.stringify(a))
       const r = await runToEnd(t, a.run)
-      assert.notEqual(r.code, 0)
-      if (mode === 'broken') assert.match(r.out, /exit 91 is an infra code of this repo/)
+      if (mode === 'broken') assert.match(r.out, /exit 91 is an infra code of this repo/, t.logs.join("\n"))
+      else assert.notEqual(r.code, 0)
       if (i < 2 || mode === 'fail') assert.equal(t.runs.pool.boxes().find((b) => b.name === box)!.state, 'idle', `after run ${i + 1}`)
     }
     const row = t.runs.pool.boxes().find((b) => b.name === box)!
@@ -1885,6 +1889,39 @@ test('box fault: no other box to run it again: the shard fails with the cause', 
   const r = await runToEnd(t, a.run)
   assert.equal(r.code, 1)
   assert.match(r.receipt, /box fault on \S+: I\/O fault: cat: data\/x\.db: Input\/output error; no other box to run it again/)
+})
+
+test('repo at fault (#100): its infra code on 2 Boat boxes in a row with no pass charges neither box; the next shard is not run again; a pass clears it', async () => {
+  const flag = join(tmp('tb-rf-'), 'broken')
+  writeFileSync(flag, '')
+  // broken while the flag file is there: every box fails the same way (the repo's setup, not a box)
+  const remote = `#!/usr/bin/env bash\n[ -f "${flag}" ] && { echo "apt install failed"; exit 91; }\nexit 0\n`
+  const t = setup({ remote, shards: [{ name: 'a', units: 2, args: ['x'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large']; c.boat.infraExitCodes = { 'me/app': [91] }; c.boat.infraFailWindowSec = 0 } })
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  const one = await t.ask()
+  assert.ok('run' in one, JSON.stringify(one))
+  const r1 = await runToEnd(t, one.run)
+  assert.notEqual(r1.code, 0)
+  assert.match(r1.out, /failed with one on 2 Boat boxes in a row and passed on none: the repo's setup \(its remote script\), not the boxes; no box charged/)
+  assert.match(t.logs.join('\n'), /repo me\/app: infra exit codes on 2 Boat boxes in a row with no pass/)
+  const two = await t.ask()
+  assert.ok('run' in two, JSON.stringify(two))
+  const r2 = await runToEnd(t, two.run)
+  assert.match(r2.receipt, /on 2 Boat boxes in a row: the repo's setup/)
+  assert.doesNotMatch(r2.out, /running the shard again/)
+  for (const b of t.runs.pool.boxes()) assert.deepEqual([b.state, b.infraFails, t.runs.flags.repoMark(b.name, 'me/app')], ['idle', 0, null], b.name)
+  // fixed: a pass clears the streak, so the next infra code is a box's again
+  rmSync(flag)
+  const three = await t.ask()
+  assert.ok('run' in three, JSON.stringify(three))
+  assert.equal((await runToEnd(t, three.run)).code, 0)
+  writeFileSync(flag, '')
+  const four = await t.ask()
+  assert.ok('run' in four, JSON.stringify(four))
+  const r4 = await runToEnd(t, four.run)
+  assert.match(r4.out, /test-broker: box fault on .*running the shard again on/)
 })
 
 test('box fault: exit 98 (the wrapper found a stale checkout, #10) runs the shard again on another box in any repo', async () => {
