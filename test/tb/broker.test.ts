@@ -470,5 +470,9 @@ test('--here (#102): a run here with the reason --here, no remote try; `noBoat` 
     assert.equal(a.decision === 'local' && a.boatWhy, '--here')
     t.broker.release(`c${i}`)
   }
+  // an old client's local fallback: noBoat with fallbackOf keeps its reason
+  const f = await t.broker.ask({ root: t.work, suite: 'unit', flags: { noBoat: true, fallbackOf: 'tb-009-abcde' }, pid: 1, args: [] }, 'c9')
+  assert.equal(f.decision === 'local' && f.boatWhy, 'remote run tb-009-abcde not started')
+  t.broker.release('c9')
   assert.equal(tries, 0)
 })

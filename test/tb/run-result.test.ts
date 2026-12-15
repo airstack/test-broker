@@ -120,7 +120,7 @@ test('--here before the suite asks with here; after it, it is a suite arg', asyn
   try {
     const a = await cliRun(['run', '--here', 'unit', '--', 'true'], { sock: s.sock })
     assert.equal(a.code, 0, a.err)
-    assert.deepEqual([s.reqs[0].flags, s.reqs[0].args], [{ here: true }, []])
+    assert.deepEqual([s.reqs[0].flags, s.reqs[0].args], [{ here: true, noBoat: true }, []])
     const b = await cliRun(['run', 'unit', '--here', '--', 'true'], { sock: s.sock })
     assert.equal(b.code, 0, b.err)
     assert.deepEqual([s.reqs[2].flags, s.reqs[2].args], [{ here: false }, ['--here']])

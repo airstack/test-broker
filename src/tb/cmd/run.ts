@@ -50,10 +50,6 @@ export function runPrescanAll(argv: string[]): RunPrescan {
     }
     if (a === '-h' || a === '--help') return { ...r, argv: null }
     if (a === '--no-color') continue
-    if (a === '--here') {
-      out.push('--here')
-      continue
-    }
     if (a === '--result-file' || a.startsWith('--result-file=')) {
       const inline = a.startsWith('--result-file=')
       const v = inline ? a.slice('--result-file='.length) : argv[i + 1]
@@ -295,7 +291,8 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
   }
   for (;;) {
     const confirm = process.env.TEST_BROKER_CONFIRM?.trim() || undefined
-    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, here: onlyHere, forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}), ...(notStartedRun ? { fallbackOf: notStartedRun } : {}), ...(process.env.TEST_BROKER_LOCAL_FALLBACK === '1' ? { allowLocal: true } : {}) }, pid: process.pid, hold: true })
+    // `noBoat`: the same as `here`, for a server before v0.13.4 not restarted yet (#102); drop it in a later release
+    c.send({ op: 'ask', root, suite, args, env, flags: { cpus: flags.cpus, here: onlyHere, ...(onlyHere ? { noBoat: true } : {}), forceLoad: flags.forceLoad, ...(confirm ? { confirm } : {}), ...(notStartedRun ? { fallbackOf: notStartedRun } : {}), ...(process.env.TEST_BROKER_LOCAL_FALLBACK === '1' ? { allowLocal: true } : {}) }, pid: process.pid, hold: true })
     // the daemon answers in about a second; a slow one must not hold the dev up (closing drops what it would grant)
     const answer = c.next()
     let m = await within(answer, SLOW_ANSWER_MS)
@@ -368,7 +365,7 @@ async function runInner(argv: string[], baseEnv: NodeJS.ProcessEnv, r: RunResult
 }
 
 /** `ask`'s argv for parseFlags: as given (parseFlags takes `--here` before the suite name, as for run; after it, a
- *  suite arg, so parseFlags' usage error). Kept for callers of v0.13 */
+ *  suite arg, so parseFlags' usage error). Before v0.13.4 it rewrote `--here`; the export stays for the tests */
 export function askArgv(argv: string[]): string[] {
   return [...argv]
 }
@@ -378,7 +375,7 @@ export async function cmdAsk(ctx: Ctx): Promise<number> {
   if (rest.length !== 1) throw new UsageError('usage: test-broker ask <suite> [flags]')
   const c = await Conn.open()
   if (!c) return oldNotRunning()
-  c.send({ op: 'ask', root: worktreeRoot(), suite: rest[0], flags: { cpus: flags.cpus, here: flags.here, forceLoad: flags.forceLoad }, pid: process.pid, hold: false })
+  c.send({ op: 'ask', root: worktreeRoot(), suite: rest[0], flags: { cpus: flags.cpus, here: flags.here, ...(flags.here ? { noBoat: true } : {}), forceLoad: flags.forceLoad }, pid: process.pid, hold: false })
   const m = await c.next()
   c.close()
   if (!m || m.t !== 'answer') {

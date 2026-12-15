@@ -173,7 +173,7 @@ test('run frozen lines: a remote run not started runs here: the receipt\'s RESUL
       assert.equal(r.code, code)
       assert.equal(r.out, `[a] one\n[a] \x1b[32mgreen\x1b[0m\n[b] b1\n[a] two parts\n[a] last-no-newline\n\nFAIL a default 0s -\nremote run tb-2-xyz not started: asking again to run here\nhere cpus=2 lease=L-1\n\nRESULT: LOCAL-${word} (local fallback; remote run tb-2-xyz not started)\n`)
       assert.equal(r.err, 'test-broker: running on remote boxes: tb-2-xyz (2 shard(s)); Ctrl-C cancels it\ntest-broker: [a] running\ntest-broker: the remote run did not start in time; asking again to run here\ntest-broker: running here with 2 CPU(s) (lease L-1)\n')
-      assert.deepEqual(s.reqs[1].flags, { here: true, fallbackOf: 'tb-2-xyz' })
+      assert.deepEqual(s.reqs[1].flags, { here: true, noBoat: true, fallbackOf: 'tb-2-xyz' })
       assert.deepEqual(s.reqs[2], { op: 'done', lease: 'L-1', code })
     } finally {
       await s.close()
@@ -234,7 +234,7 @@ test('ask --here (#78): before the suite name it is the flag, as for run; after 
   try {
     const r = await cliRun(['ask', '--here', 'unit', '--json'], { sock: s.sock })
     assert.deepEqual([r.code, r.out], [0, `${JSON.stringify(answer)}\n`])
-    assert.deepEqual(s.reqs.at(-1)!.flags, { here: true })
+    assert.deepEqual(s.reqs.at(-1)!.flags, { here: true, noBoat: true })
     const after = await cliRun(['ask', 'unit', '--here'], { sock: s.sock })
     assert.deepEqual([after.code, after.err], [2, 'test-broker: usage: test-broker ask <suite> [flags]\n'])
   } finally {
