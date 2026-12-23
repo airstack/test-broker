@@ -1592,6 +1592,8 @@ export class BoatRuns implements BoatSide, Runs {
       for (let i = free(size, ['idle', 'stopped', 'creating']); i < n; i++) {
         this.track(
           this.serial(async () => {
+            // the daemon is stopping: no box starts
+            if (this.stopping) return
             // another ask may have queued the same creates, or boxes freed up: only fill what is still missing
             if (free(size, ['idle', 'stopped', 'creating']) >= n) return
             if (!this.makeRoom(env, [size])) return void this.d.log(`replenish ${env} ${size}: at maxBoxes (${poolConfig(this.d.cfg).resource.maxBoxes ?? 0}) and every other box is busy`)
@@ -1603,6 +1605,7 @@ export class BoatRuns implements BoatSide, Runs {
               this.pool.setState(p.box, p.how === 'resumed' ? 'stopped' : 'idle')
               return
             }
+            if (this.stopping) return void this.undoPicks([p])
             this.track(this.pool.start(p.box).then(() => this.pool.release(p.box, repo), (e) => this.d.log(`replenish ${p.box}: ${(e as Error).message}`)))
           }),
         )
