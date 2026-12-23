@@ -18,6 +18,8 @@ const KEEP_ALL = 60
 const MIN_SAMPLES = 5
 /** the fewest args keys that ran on both sides for a speed ratio (ratioTo) */
 const MIN_RATIO_KEYS = 3
+/** all args of a shard are a guide for any of them when their p90 is at most this many times their p25 (known) */
+const TIGHT = 2
 export type Estimate = { p75: number; p90: number }
 /** what a box start costs a shard with no history (measured 2026-11-19: about 40 s) */
 export const DEFAULT_START_COST_SEC = 40
@@ -65,6 +67,19 @@ export class EtaModel {
   own(k: EtaKey): Estimate | null {
     const a = this.byKey.get(EtaModel.full(k))
     return a?.length ? { p75: q(a, 0.75), p90: q(a, 0.9) } : null
+  }
+
+  /**
+   * A time good enough to decide a wait on: the key's own args, else all args of the shard when their times are close
+   * together (5 passes or more, p90 at most TIGHT x p25); null: not known. airship's test-changed gets new args in
+   * almost every run and takes about as long each time; test-int-pkg takes 13 s or 500 s by its args.
+   */
+  known(k: EtaKey): Estimate | null {
+    const own = this.own(k)
+    if (own) return own
+    const a = this.byShard.get(EtaModel.shardOf(k))
+    if (!a || a.length < MIN_SAMPLES || q(a, 0.9) > TIGHT * q(a, 0.25)) return null
+    return { p75: q(a, 0.75), p90: q(a, 0.9) }
   }
 
   /**

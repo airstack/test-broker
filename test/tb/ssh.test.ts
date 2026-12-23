@@ -1595,9 +1595,24 @@ test('ssh wait (#82): times go by the same args: another args\' long runs do not
   assert.deepEqual([Math.round(w.t), w.runSecs], [15, 100], 'known on Boat only: half of it on the host')
   host('v', 60)
   assert.equal(Math.round(ask('v')!.boatSecs), 120 + 40, 'known on the host only: twice that on Boat, and a box start')
+  // args that never ran: all args are a guide only while their times are close together (15 s and 500 s here are not)
+  for (const a of ['s1', 's2', 's3', 's4']) { host(a, 15); boat(a, 30) }
   assert.equal(ask('never-ran'), null)
   // a holder whose args never passed: when it ends is not known
   x.runs.set('r1', { shards: [{ shard: { name: 'a' }, box: 'ssh-h1', etaKey: key('new'), t0: Date.now(), left: false }] })
   assert.equal(ask('w'), null)
+  x.runs.delete('r1')
+})
+
+test('ssh wait (#82): args that never ran wait too when the shard takes about as long with any args', async () => {
+  const t = await waitSetup({ host: null, boat: null, maxWait: 300 })
+  const x = t.runs as unknown as { bestSshWait(r: string, su: unknown, s: unknown, k: object, env: string): { t: number; boatSecs: number; runSecs: number } | null; runs: Map<string, unknown> }
+  const key = (argsKey: string) => ({ repo: 'me/app', suite: 'all', shape: 'narrowed', shard: 'a', argsKey })
+  for (const [i, s] of [200, 210, 190, 205, 195].entries()) { inside(t).etaOf('ssh-h1').add(key(`h${i}`), s, 'reused'); t.runs.eta.add(key(`b${i}`), s * 2, 'reused') }
+  x.runs.set('r1', { shards: [{ shard: { name: 'a' }, box: 'ssh-h1', etaKey: key('new1'), t0: Date.now() - 100_000, left: false }] })
+  t.runs.pool.setState('ssh-h1', 'busy')
+  inside(t).occupy('ssh-h1', 0, 2, 'r1/a', 8 * 1024)
+  const w = x.bestSshWait('me/app', t.cfg.suites.all, t.cfg.suites.all.boat!.shards[0], key('new2'), 'tbx-h1-shared')!
+  assert.deepEqual([Math.round(w.t), w.runSecs, w.boatSecs], [105, 205, 410 + 40])
   x.runs.delete('r1')
 })
