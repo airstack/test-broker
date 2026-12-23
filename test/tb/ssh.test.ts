@@ -1056,6 +1056,8 @@ async function stealSetup(o: { steal: number[]; cfg?: (c: MachineConfig) => void
   const ids: string[] = []
   const checks: number[] = []
   const reads = { n: 0 }
+  /** box → ends the script that runs there */
+  const running = new Map<string, (code: number) => void>()
   const ticks = new Map<string, { busy: number; steal: number }>()
   t.boat.onCommand = (id, cmd, x) => {
     if (cmd.includes('cib-ticks')) {
@@ -1071,15 +1073,26 @@ async function stealSetup(o: { steal: number[]; cfg?: (c: MachineConfig) => void
       ticks.set(id, k)
       return { code: 0, out: `cib-ticks ${k.busy} ${k.steal}\n` }
     }
-    if (!cmd.includes('cib-wrap.sh" ') || cmd.includes('--kill')) return undefined
+    if (cmd.includes('cib-wrap.sh" --kill')) {
+      // as the wrapper: it stops a running script and prints its steal; with none it prints nothing
+      const end = running.get(id)
+      running.delete(id)
+      end?.(143)
+      return { code: 0, out: end ? 'cib-wrap: cpu steal 66.0% of the CPU time the box wanted over 40s (steal 2640 of 4000 ticks)\n' : '' }
+    }
+    if (!cmd.includes('cib-wrap.sh" ')) return undefined
     const n = ids.push(id) - 1
     checks.push(0)
     x.onData?.('started\n')
-    const killed = new Promise<number>((res) => (x.signal?.aborted ? res(143) : x.signal?.addEventListener('abort', () => res(143), { once: true })))
+    const killed = new Promise<number>((res) => {
+      running.set(id, res)
+      if (x.signal?.aborted) res(143)
+      else x.signal?.addEventListener('abort', () => res(143), { once: true })
+    })
     const own = o.boatRun?.(n, () => checks[n])
     return own ? Promise.race([killed, own.then((r) => (x.onData?.(r.text), r.code))]) : killed
   }
-  return { ...t, usage, free, ids, checks, reads, held: () => inner.occ.has('ssh-h1'), shard: () => usage.runsSince(0)[0].shards![0] }
+  return { ...t, usage, free, ids, checks, reads, running, held: () => inner.occ.has('ssh-h1'), shard: () => usage.runsSince(0)[0].shards![0] }
 }
 /** resolves once `n` steal checks were answered */
 const after = async (checks: () => number, n: number, r: { text: string; code: number }) => {
@@ -1101,6 +1114,7 @@ test('steal while it runs (#99): high in 2 checks, no room on the host: it stays
   const sh = t.shard()
   assert.deepEqual([sh.box, sh.rerun?.box], ['ssh-h1', from.name])
   assert.match(sh.rerun!.reason, /^CPU steal 55% and 55%/)
+  assert.equal(sh.rerun!.steal, 66, 'the steal of the whole try, from the kill')
   assert.equal(from.infraFails, 0, 'the box is not charged')
   assert.equal(t.runs.stealHigh(from.name), true, 'but it gets no new shards')
   assert.equal(t.boat.startsUsed, 1, 'no Boat start for the move')
@@ -1224,4 +1238,29 @@ test('steal while it runs (#99): a retry after a lost connection does not start 
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.equal(new Set(t.ids).size, 1)
   assert.equal(t.shard().rerun, undefined)
+})
+
+test('steal while it runs (#99): the script ended just before the stop reached the box: its failure counts, and the claimed place goes back', async () => {
+  let end!: (r: { text: string; code: number }) => void
+  const t = await stealSetup({ steal: [80], boatRun: () => new Promise((r) => (end = r)) })
+  const inner = t.boat.onCommand!
+  let kills = 0
+  t.boat.onCommand = (id, cmd, x) => {
+    if (cmd.includes('--kill') && ++kills === 1) {
+      assert.equal(t.held(), true, 'claimed first')
+      // the script has ended: the kill finds nothing to stop; the wrapper's exec returns a little later
+      t.running.delete(id)
+      setTimeout(() => end({ text: 'expected 1 to be 2\n', code: 1 }), 100)
+    }
+    return inner(id, cmd, x)
+  }
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  const r = await done
+  assert.ok(kills >= 1, 'a stop was tried')
+  assert.equal(r.code, 1, r.out + r.receipt)
+  assert.match(r.out, /expected 1 to be 2/)
+  assert.doesNotMatch(r.out + r.receipt, /stopped on box|box fault/)
+  assert.deepEqual([t.shard().rerun, t.ids.length, t.held(), row(t, 'ssh-h1')!.state], [undefined, 1, false, 'idle'])
 })

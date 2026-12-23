@@ -420,8 +420,9 @@ exec 7>&-
 watcher=$!
 wait "$child"
 rc=$?
-ticks1=$(cpu_ticks)
+# first: from here a --kill prints no steal line, which tells the broker that the script had ended by itself (#99)
 rm -f "$here/run.ticks"
+ticks1=$(cpu_ticks)
 oom1=$(oom_count)
 kill "$watcher" 2>/dev/null
 wait "$watcher" 2>/dev/null

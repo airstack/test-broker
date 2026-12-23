@@ -627,7 +627,8 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   **While a shard runs on a Boat box** (issue 99) the broker reads the box's ticks every `stealCheckSec` (60) s, with
   an exec of its own (the shard's output and its hang timer are not touched). At `stealMovePct` (40) % or more in 2
   checks in a row, in the shard's first `stealMoveWithinMin` (10) min, and with room for it on an ssh host that is not
-  slow, the broker claims that place, stops the shard and runs it again there. It never starts or uses a Boat box for
+  slow, the broker claims that place, stops the shard and runs it again there. A shard whose script had already ended
+  when the stop reached the box keeps its result. It never starts or uses a Boat box for
   this, moves a shard at most once (not one that already ran again), and gives the time on the first box back to the
   suite's `maxSec`. With no room it checks again until the time is over. The box is not charged, but gets no new
   shards while its steal is high. The receipt and `usage --runs --json` (`rerun`) say why. `stealMovePct` `0` turns
@@ -720,7 +721,8 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   vitest's line per file (` ✓ |project| src/a.test.ts (12 tests | 1 skipped) 345ms`); other runners give no such line.
   To say how many files did **not** run, the repo's remote script prints the shard's number of test files on a line of
   its own before the tests start (#97): `cib: test files: <n>`. The text is then `<k> test file(s) finished before the
-  cut (of <n>; <n-k> not run): …`. The newest such line counts. With no line, or a total under `<k>`, that part is left
+  cut (of <n>; <n-k> not run): …`. A test file that runs in two vitest projects is
+  two files in `<n>` (`vitest list --filesOnly` lists it once per project). The newest such line counts. With no line, or a total under `<k>`, that part is left
   out.
 - **Pauses and drains:** to keep a box out, pause it: `test-broker box pause <box> [--for 2h] [--reason "<why>"]`
   (see CLI, Pause); `test-broker box resume <box>` puts it back. A pause never deletes a box. The automatic drains

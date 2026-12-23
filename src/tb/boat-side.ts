@@ -125,6 +125,9 @@ type ShardRun = {
   stealMove: Pick | null
 }
 
+/** a running shard's steal watch: `settled` is set while (and after) it stops the shard, `pct` the kill's steal (%) */
+type StealStop = { end: () => void; settled: Promise<void> | null; pct: number | null }
+
 /** how long a killed shard waits for its first kill's output (the steal line), once the second kill has answered */
 const KILL_OUT_MS = 5_000
 
@@ -2188,21 +2191,30 @@ export class BoatRuns implements BoatSide, Runs {
    * tests timed out (852 s, then 198 s on another box). The box's ticks are read every stealCheckSec with an exec of
    * its own, so the shard's output, and with it the hang timer, is not touched. Two checks in a row at or above
    * stealMovePct in the shard's first stealMoveWithinMin: its place on an ssh host is claimed, then the shard is
-   * stopped and runs again there (shard()). With no free host that is not slow it stays, and is checked again. Never a
+   * stopped and runs again there (shard()). The stop is a kill on the box first, with the exec left open: the kill
+   * prints a steal line only when the script still ran. With no line the script had ended by itself, so its result
+   * counts (a test failure is never thrown away) and the place goes back. With no free host that is not slow it stays, and is checked again. Never a
    * Boat box: that could start one. Once per shard: not one that already ran again.
    * t0: when the shard began on this box (a retry after a lost connection does not start the time again). Returns the end of the watch.
    */
-  private watchSteal(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, id: string, t0: number): () => void {
+  private watchSteal(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, id: string, t0: number, kill: string): StealStop {
     const suite = o.cfg.suites[run.suite]
     const on = () => {
       const c = this.d.cfg.boat.speed
       return c.mode !== 'off' && c.stealMovePct > 0
     }
-    if (!on() || this.isSsh(s.box) || s.rerun || !run.ssh || !suite || !this.sshAllowed(o.cfg, suite)) return () => {}
+    if (!on() || this.isSsh(s.box) || s.rerun || !run.ssh || !suite || !this.sshAllowed(o.cfg, suite)) return { end: () => {}, settled: null, pct: null }
     const from = s.box
     const w = new StealWatch()
     let timer: NodeJS.Timeout | null = null
     let ended = false
+    const stop: StealStop = {
+      end: () => {
+        ended = true
+        if (timer) clearTimeout(timer)
+      },
+      settled: null, pct: null,
+    }
     const over = () => ended || s.ac.signal.aborted || !on() || Date.now() - t0 > this.d.cfg.boat.speed.stealMoveWithinMin * 60_000
     const check = async () => {
       if (over()) return
@@ -2217,8 +2229,21 @@ export class BoatRuns implements BoatSide, Runs {
           s.stealMove = p
           // the box gets no new shards until a newer sample clears it
           this.steal.record(from, { pct, ticks: w.ticks, t: this.d.now(), src: 'shard' }, c)
-          s.why = `CPU steal ${w.high.slice(-2).map((x) => `${x}%`).join(' and ')} in 2 checks in a row while the shard ran (${c.stealMovePct}% or more), and ${sshHostName(p.box)} was free`
-          s.ac.abort()
+          const why = `CPU steal ${w.high.slice(-2).map((x) => `${x}%`).join(' and ')} in 2 checks in a row while the shard ran (${c.stealMovePct}% or more), and ${sshHostName(p.box)} was free`
+          stop.settled = this.d.boat.exec(id, kill, { timeoutSec: 60 }).catch(() => null).then((k) => {
+            // a cancel meanwhile gave the place back
+            if (s.stealMove !== p) return
+            stop.pct = parseStealLine(k?.out ?? '')?.pct ?? null
+            if (k?.code === 0 && stop.pct == null) {
+              s.stealMove = null
+              this.undoSsh([p], o.repo)
+              return
+            }
+            // stopped (or the kill got no answer: the box may have stopped it, so its result would say nothing)
+            s.why = why
+            s.ac.abort()
+          })
+          await stop.settled
           return
         }
       }
@@ -2229,10 +2254,7 @@ export class BoatRuns implements BoatSide, Runs {
       timer.unref?.()
     }
     void check().catch((e) => this.d.log(`run ${run.id}: ${s.shard.name}: steal check: ${(e as Error).message}`))
-    return () => {
-      ended = true
-      if (timer) clearTimeout(timer)
-    }
+    return stop
   }
 
   /** Place a shard again on a box other than `from` (and none that did not start for this run); with `wait` (packing),
@@ -2451,8 +2473,8 @@ export class BoatRuns implements BoatSide, Runs {
         const arm = () => {
           if (silent) clearTimeout(silent)
           silent = setTimeout(() => {
-            // already killed (a cancel, a stop for steal): not a hang
-            if (sig.aborted) return
+            // already killed (a cancel), or being stopped for steal: not a hang
+            if (sig.aborted || s.stealMove) return
             s.why = `no output for ${silentSec}s`
             s.hung = true
             s.ac.abort()
@@ -2498,7 +2520,7 @@ export class BoatRuns implements BoatSide, Runs {
         let signedOut = false
         // Boat's error that the sandbox is not ready (updating, #26)
         let unready: string | undefined
-        const endWatch = this.watchSteal(run, s, o, boxId, ranFrom)
+        const watch = this.watchSteal(run, s, o, boxId, ranFrom, kill)
         try {
           const ex = await this.d.boat.exec(id, cmd, {
             signal: sig,
@@ -2527,7 +2549,7 @@ export class BoatRuns implements BoatSide, Runs {
                 timeoutLine ??= findTimeout(lines)
                 st = parseStealLine(lines) ?? st
                 // the wrapper's line: the script has ended, and its result counts (no stop while the wrapper cleans up)
-                if (st) endWatch()
+                if (st) watch.end()
                 oomLines.feed(lines)
                 installLines.feed(lines)
               }
@@ -2544,10 +2566,12 @@ export class BoatRuns implements BoatSide, Runs {
           code = null
           s.why ??= `exec failed: ${(e as Error).message}`
         } finally {
-          endWatch()
+          watch.end()
           if (silent) clearTimeout(silent)
           sig.removeEventListener('abort', onAbort)
         }
+        // a stop for steal under way: whether it stopped the script or came too late, before the result is read
+        if (!sig.aborted && watch.settled) await watch.settled
         if (sig.aborted || code === null || code === 255) {
           // its exec may still reach the box: every later attempt on this slot fences it first (the kill below may be
           // lost too)
@@ -2561,7 +2585,7 @@ export class BoatRuns implements BoatSide, Runs {
           let seen = parseStealLine(killed?.out ?? '')
           if (!seen && sig.aborted && killOut) seen = parseStealLine(await Promise.race([killOut as Promise<string>, new Promise<string>((r) => setTimeout(r, KILL_OUT_MS, '').unref())]))
           seen ??= st as ReturnType<typeof parseStealLine>
-          s.steal = seen?.pct ?? null
+          s.steal = seen?.pct ?? watch.pct
           if (!sig.aborted && !signedOut && unready) return notReady(unready)
           if (!sig.aborted) this.pool.charge(s.box, code === 255 ? 'connection lost (exit 255)' : 'no exit status')
           // an ssh host's connection went (ssh's exit 255): a box fault, so the shard runs again on another host or on

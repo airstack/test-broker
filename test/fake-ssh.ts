@@ -24,7 +24,8 @@ export function makeFakeSsh(root: string): FakeSsh {
   mkdirSync(join(root, 'hosts'), { recursive: true })
   const log = join(root, 'calls.log')
   const R = JSON.stringify(root)
-  const record = `{ printf '%s\\x1f' "$(basename "$0")" "$@"; printf '\\x1e'; } >> ${JSON.stringify(log)}`
+  // one write a record: calls run at the same time (doctor's checks), and two writes could mix with another call's
+  const record = `rec=$(printf '%s\\x1f' "$(basename "$0")" "$@"); printf '%s\\x1e' "$rec" >> ${JSON.stringify(log)}`
   writeFileSync(
     join(bin, 'ssh'),
     `#!/usr/bin/env bash

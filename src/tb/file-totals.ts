@@ -3,7 +3,8 @@
 // Today it reads vitest's one line per file: ` ✓ |project| src/a.test.ts (12 tests | 1 skipped) 345ms`,
 // ` ❯ src/b.test.ts (46 tests | 2 failed) 34684ms`, ` ↓ src/c.test.ts (3 tests | 3 skipped)`.
 // The shard's number of files is known only when the repo's remote script prints it before the tests:
-// `cib: test files: <n>` (#97; the newest line counts).
+// `cib: test files: <n>` (#97; the newest line counts). A file
+// in two vitest projects is two files, in the total as in vitest's output.
 
 // eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g
@@ -77,7 +78,7 @@ export class FileTotals {
     const r = this.result()
     const total = this.total
     if (!r) return total ? `0 test file(s) finished before the cut (of ${total}; ${total} not run). The files not yet finished did not run to the end` : null
-    // more files than the script said (a file in two projects counts twice): its total is not ours, so it is left out
+    // more files than the script said: its total is not this shard's, so it is left out
     const of = total != null && total >= r.files ? ` (of ${total}; ${total - r.files} not run)` : ''
     const { passed, failed, skipped } = r.tests
     const names = r.failedFiles.slice(0, MAX_FAILED_FILES).join(', ') + (r.failedFiles.length > MAX_FAILED_FILES ? `, and ${r.failedFiles.length - MAX_FAILED_FILES} more` : '')
