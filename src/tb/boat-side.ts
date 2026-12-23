@@ -1007,7 +1007,7 @@ export class BoatRuns implements BoatSide, Runs {
     const gate = this.lastGate.get(env)
     const idle = this.pool.boxes().some((b) => b.env === env && b.state === 'idle' && sizes.includes(b.size) && (!gate || gate.allow(b)) && (SIZE_UNITS[b.size] ?? 0) >= boxUnits(s) && usable(b, this.boxCtx()) && !this.isNotReady(b.name) && !this.stealHigh(b.name) && !this.isSlow(b.name))
     const start = idle ? 0 : this.eta.startCost(key)
-    let best: { box: string; t: number; end: number; boatSecs: number } | null = null
+    let best: { box: string; t: number; end: number; boatSecs: number; runSecs: number } | null = null
     for (const b of this.pool.boxes()) {
       if (!isSshRow(b) || b.state !== 'busy' || !this.occ.has(b.name) || this.claims.has(b.name) || taken.has(b.name)) continue
       // a slow host is no host to wait for
@@ -1017,9 +1017,9 @@ export class BoatRuns implements BoatSide, Runs {
       const t = this.freeAt(b.name, s)
       if (!est || boat == null || t == null || t > max) continue
       const end = t + est.p75
-      if (end <= boat + start && (!best || end < best.end)) best = { box: b.name, t, end, boatSecs: boat + start }
+      if (end <= boat + start && (!best || end < best.end)) best = { box: b.name, t, end, boatSecs: boat + start, runSecs: est.p75 }
     }
-    return best && { box: best.box, t: best.t, boatSecs: best.boatSecs, runSecs: best.end - best.t }
+    return best && { box: best.box, t: best.t, boatSecs: best.boatSecs, runSecs: best.runSecs }
   }
 
   /** A pick that waits for an ssh host, with a claim on it (bestSshWait); null: no wait. */
