@@ -1512,6 +1512,17 @@ test('ssh wait (#82): an idle Boat box too small for the shard does not count as
     t.boat.addBox(boxName('tb', 'tbx-h1-shared', size, `abc${size.slice(0, 3)}`, 'h1'), 'ready', size, { environment: 'tbx-h1-shared', environmentVersion: 1 })
     await t.runs.pool.reconcile()
   }
+  // an idle box of a size that is off here, and one the pool's gate refuses, are not free either
+  t.mc.boat.sizes = ['default']
+  await add('large')
+  assert.ok(ask(), 'large is off on this machine')
+  t.mc.boat.sizes = ['small', 'default', 'large']
+  const gates = (t.runs as unknown as { lastGate: Map<string, object> }).lastGate
+  gates.set('tbx-h1-shared', { repo: '', allow: () => false, envs: new Set(), max: 9 })
+  assert.ok(ask(), 'the gate refuses it')
+  gates.clear()
+  assert.equal(ask(), null)
+  t.mc.boat.sizes = ['small', 'default']
   await add('small')
   assert.ok(ask(), 'a small box holds 1 unit, the shard needs 2')
   await add('default')
@@ -1528,4 +1539,39 @@ test('ssh wait (#82): an idle Boat box too small for the shard does not count as
   x.flags.setScoreFrom('ssh-h1', Date.now())
   x.loadSshEta(db, 0)
   assert.equal(x.etaOf('ssh-h1').estimate(key), null)
+})
+
+test('ssh wait (#82): a server that stops while Boat places a run\'s other shard starts nothing and gives every place back', async () => {
+  const t = await setup({
+    shards: [{ name: 'a', units: 2, args: ['ok'] }, { name: 'b', units: 2, args: ['ok'] }],
+    cfg: (c) => { c.boat.packing = true },
+  })
+  const x = t.runs as unknown as { reserveBoat(...a: unknown[]): Promise<unknown>; occ: Map<string, unknown> }
+  const inner = x.reserveBoat.bind(t.runs)
+  let stopped: Promise<void> | null = null
+  x.reserveBoat = async (...a) => {
+    const r = await inner(...a)
+    stopped = t.runs.stop()
+    return r
+  }
+  const a = await t.ask()
+  assert.ok('why' in a && /stopping/.test(a.why), JSON.stringify(a))
+  await stopped
+  assert.deepEqual([x.occ.size, row(t, 'ssh-h1')!.state, t.boat.startsUsed], [0, 'idle', 0])
+  assert.ok(!t.runs.pool.boxes().some((b) => b.state === 'creating' || b.state === 'busy'), JSON.stringify(t.runs.pool.boxes()))
+  assert.ok('why' in (await t.ask()), 'nothing new after the stop')
+})
+
+test('ssh wait (#82): a wait that gives up when no Boat size holds the shard any more ends the run as not started', async () => {
+  const t = await waitSetup({ arg: 'long', maxWait: 6 })
+  const one = t.run()
+  await until(() => row(t, 'ssh-h1')?.state === 'busy', 'the first run on the host')
+  const two = t.run()
+  await until(() => inside(t).claims.size === 1, 'the wait')
+  t.mc.boat.sizes = ['small']
+  const r = await two
+  assert.equal(r.code, 3, r.out + r.receipt)
+  assert.match(r.receipt + r.out, /no box/)
+  assert.equal(t.boat.startsUsed, 0)
+  assert.equal((await one).code, 0)
 })

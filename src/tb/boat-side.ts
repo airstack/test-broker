@@ -582,11 +582,15 @@ export class BoatRuns implements BoatSide, Runs {
     let t2 = t1
     let t3 = t1
     try {
-      const place = () =>
-        this.serial(() => {
+      const place = () => {
+        const p = this.serial(() => {
           t2 = Date.now()
           return this.reserve({ ...o, useSsh, boatOff, gateWhy, gateChecked })
         })
+        // stop() waits for it: a placement under way gives its boxes back
+        this.track(p.then(() => {}, () => {}))
+        return p
+      }
       let t = await place()
       // the hosts filled while the ask waited in the queue (another ask took the slot), and the gate was not asked:
       // ask it now, outside serial(), and place once more, so Boat may take the shards the hosts no longer hold. One
@@ -774,6 +778,13 @@ export class BoatRuns implements BoatSide, Runs {
       this.undoSsh(sshPicks, o.repo)
       return { why: sshPicks.length ? `${placed.why} (${sshPicks.length} of ${all.length} shard(s) had an ssh slot)` : placed.why }
     }
+    // the daemon began to stop while Boat placed it, and stop() did not see this run: nothing starts
+    if (this.stopping) {
+      this.undoPlaced(placed.picks, o.repo)
+      for (const p of sshWaits) this.dropWait(p.wait!, o.repo)
+      this.undoSsh(sshPicks, o.repo)
+      return { why: 'test-brokerd is stopping' }
+    }
     const shards = all.map((s) => sshPicks.find((p) => p.shard === s) ?? sshWaits.find((p) => p.shard === s) ?? placed.picks.find((p) => p.shard === s)!)
     const id =`tb-${(++this.n).toString().padStart(3, '0')}-${this.d.now().toString(36).slice(-5)}`
     const run: Run = {
@@ -813,8 +824,6 @@ export class BoatRuns implements BoatSide, Runs {
       this.record(() => this.d.usage!.setGit(id, g))
     })
     this.track(this.execute(run, o))
-    // the daemon began to stop while Boat placed it: stop() did not see this run
-    if (this.stopping) this.cancel(id, 'cancelled: test-brokerd is stopping')
     return { run: id, shards: shards.length, sshShards: sshPicks.length + sshWaits.length }
   }
 
@@ -975,9 +984,11 @@ export class BoatRuns implements BoatSide, Runs {
     // a wait that gives up is placed by pack(): boat.packing only
     if (max <= 0 || !this.boatOn || !this.d.cfg.boat.packing) return null
     const boat = this.eta.estimate(key)
-    if (!boat || !sizeFor(boxUnits(s), this.d.cfg.boat.sizes as string[])) return null
-    // an idle box Boat could really use for it
-    const idle = this.pool.boxes().some((b) => b.env === env && b.state === 'idle' && (SIZE_UNITS[b.size] ?? 0) >= boxUnits(s) && usable(b, this.boxCtx()) && !this.isNotReady(b.name) && !this.stealHigh(b.name) && !this.isSlow(b.name))
+    const sizes = this.d.cfg.boat.sizes as string[]
+    if (!boat || !sizeFor(boxUnits(s), sizes)) return null
+    // an idle box Boat could really use for it (the pool's filter as the last ask got it)
+    const gate = this.lastGate.get(env)
+    const idle = this.pool.boxes().some((b) => b.env === env && b.state === 'idle' && sizes.includes(b.size) && (!gate || gate.allow(b)) && (SIZE_UNITS[b.size] ?? 0) >= boxUnits(s) && usable(b, this.boxCtx()) && !this.isNotReady(b.name) && !this.stealHigh(b.name) && !this.isSlow(b.name))
     const boatSecs = boat.p75 + (idle ? 0 : this.eta.startCost(key))
     let best: { box: string; t: number; end: number } | null = null
     for (const b of this.pool.boxes()) {
@@ -1398,6 +1409,19 @@ export class BoatRuns implements BoatSide, Runs {
     }
   }
 
+  /** Give back Boat picks (pack, placeEach) no shard started on: claims, units, then the boxes nothing else holds. */
+  private undoPlaced(picks: Pick[], repo: string) {
+    for (const p of picks) if (p.wait) this.dropWait(p.wait, repo)
+    const mine = picks.filter((p) => !p.wait)
+    if (this.d.cfg.boat.packing) for (const p of mine) this.occupy(p.box, p.slot, p.shard.units, null)
+    for (const box of new Set(mine.map((p) => p.box))) {
+      if (this.occ.has(box)) continue
+      const own = mine.find((p) => p.box === box && p.how !== 'shared')
+      if (own) this.undoPicks([own])
+      else if (this.pool.d.db.box(box)?.state === 'busy') this.pool.release(box, repo)
+    }
+  }
+
   /** One box per shard (boat.packing off). */
   private async placeEach(env: string, repo: string, shards: { shard: BoatShard; size: string }[], only: BoxFilter): Promise<{ picks: Pick[] } | { why: string }> {
     const fit = (b: BoxRow) => only.allow(b)
@@ -1434,6 +1458,10 @@ export class BoatRuns implements BoatSide, Runs {
    */
   private async pack(env: string, repo: string, shards: BoatShard[], only: BoxFilter, wait: WaitCtx | null = null): Promise<{ picks: Pick[] } | { why: string }> {
     const sizes = (this.d.cfg.boat.sizes as string[]).filter((z) => SIZE_UNITS[z]).sort((a, b) => SIZE_UNITS[a] - SIZE_UNITS[b])
+    // checked here too, inside serial(): a shard that waited for an ssh host was never checked, and a reload may have
+    // changed the sizes since
+    const noFit = shards.find((s) => !sizeFor(boxUnits(s), sizes))
+    if (noFit) return { why: `Boat: no box size on this machine (boat.sizes) holds ${noFit.name}` }
     const maxCap = SIZE_UNITS[sizes[sizes.length - 1]]
     // units are claimed in this.occ as each pick is made (a pending holder), so no other run's leave() can hand a box
     // back to the pool while place() awaits; the undo frees them
@@ -1746,7 +1774,8 @@ export class BoatRuns implements BoatSide, Runs {
       argsKey: s.etaKey.argsKey, ...(s.waitedSecs != null ? { waitSecs: s.waitedSecs } : {}), ...(s.waitGaveUp ? { waitGaveUp: true } : {}),
       ...(r && s.started ? { log: summary(s.sum) } : {}),
       ...(s.steal != null ? { steal: s.steal } : {}), ...(s.rerun ? { rerun: s.rerun } : {}),
-      ...(this.isSsh(s.box) ? { kind: 'ssh' as const, host: sshHostName(s.box)! } : {}),
+      // by the size: the row of a host taken out of the config may be gone by now
+      ...(s.size === SSH_SIZE ? { kind: 'ssh' as const, host: sshHostName(s.box)! } : {}),
     }
   }
   /** the run's cost: each shard that started, its CPUs for its seconds (a shard that never started costs its box's up
@@ -2975,11 +3004,6 @@ export class BoatRuns implements BoatSide, Runs {
       if ('none' in gate) {
         run.notStart?.(`${s.shard.name} has no box after its wait`)
         return `no box after the wait: ${gate.none}`
-      }
-      // a shard that waited for an ssh host was not checked against Boat's sizes (reserveBoat); a reload may change them
-      if (!sizeFor(boxUnits(s.shard), this.d.cfg.boat.sizes as string[])) {
-        run.notStart?.(`${s.shard.name} has no box after its wait`)
-        return `no box after the wait: Boat: no box size on this machine (boat.sizes) holds ${s.shard.name}`
       }
       // the suite's box rules too (usable: never a paused or drained box)
       const suite = o.cfg.suites[run.suite]
