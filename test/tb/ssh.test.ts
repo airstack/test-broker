@@ -10,6 +10,8 @@ import { BoatRuns } from '../../src/tb/boat-side.ts'
 import { RunsDb } from '../../src/tb/runs-db.ts'
 import { MACHINE_DEFAULTS, MachineConfigError, parseMachineConfig, type MachineConfig, type SshHostConfig } from '../../src/tb/machine-config.ts'
 import { parseRepoConfig } from '../../src/tb/repo-config.ts'
+import { hostRuns } from '../../src/tb/ssh-hosts.ts'
+import { boxName } from '../../src/core/boatpool.ts'
 import type { RunEvent } from '../../src/tb/server.ts'
 import { boxHours, usageReport } from '../../src/tb/usage.ts'
 import { FakeBoat } from '../fake-boat.ts'
@@ -35,6 +37,8 @@ case "$2" in
   lose) [ "\${FAKE_SSH_HOST:-}" = h1 ] && exit 255 ;;
   nolfs) [ "\${FAKE_SSH_HOST:-}" = h1 ] && [ "$CIB_REPO" != ok/app ] && { echo "apt install failed"; exit 91; } ;;
   broken) [ "$CIB_REPO" != ok/app ] && { echo "apt install failed"; exit 91; } ;;
+  nap) sleep 3 ;;
+  long) sleep 9 ;;
   github) git -C "$c" fetch -q origin 2>&1 | tail -1; echo "fetch exit \${PIPESTATUS[0]}" ;;
 esac
 exit 0
@@ -1313,4 +1317,138 @@ test('steal while it runs (#99): silence that runs out during a stop that change
   assert.equal(stops, 1)
   assert.match(r.receipt, /no output for 4s \(a hang\)/)
   assert.equal(r.code, 0, r.out + r.receipt)
+})
+
+// ---- the wait for a busy ssh host (#82), and hosts that are not alike
+
+type T = Awaited<ReturnType<typeof setup>>
+const inside = (t: T) => t.runs as unknown as {
+  etaOf(box: string): import('../../src/tb/eta.ts').EtaModel; claims: Map<string, unknown>; occ: Map<string, unknown>
+  occupy(box: string, slot: number, units: number, who: string | null, memMb?: number): void
+  placeSsh(repo: string, suite: unknown, shards: unknown[], strict: boolean, exclude: Set<string>, opt?: { dry?: boolean; noSlower?: boolean }): { box: string }[]
+  freeAt(box: string, s: { units: number; memMb: number }, plus?: { units: number; memMb: number }): number | null
+  claimKept(box: string, s: { units: number; memMb: number }): boolean
+  slowJudge(box: string): { slow: boolean }
+  probeScores: Map<string, unknown>
+}
+/** one host with room for one shard, which passes in `host` s there and in `boat` s on Boat, by history (null: none) */
+async function waitSetup(o: { arg?: string; host?: number | null; boat?: number | null; maxWait?: number }) {
+  const usage = new RunsDb(':memory:')
+  const t = await setup({ usage, shards: [{ name: 'a', units: 2, args: [o.arg ?? 'nap'] }], cfg: (c) => { c.boat.packing = true; c.ssh.maxWaitSec = o.maxWait ?? 60 } })
+  const key = { repo: 'me/app', suite: 'all', shape: 'whole', shard: 'a', argsKey: '-' }
+  for (let i = 0; i < 5; i++) {
+    if (o.host !== null) inside(t).etaOf('ssh-h1').add(key, o.host ?? 3, 'reused')
+    if (o.boat !== null) t.runs.eta.add(key, o.boat ?? 100, 'reused')
+  }
+  const shardOf = (id: string) => usage.runsSince(0).find((r) => r.id === id)!.shards![0]
+  return { ...t, usage, shardOf }
+}
+
+test('ssh wait (#82): a shard with no room waits for the busy host when that ends before Boat would; no Boat box starts', async () => {
+  const t = await waitSetup({})
+  const one = t.run()
+  await until(() => row(t, 'ssh-h1')?.state === 'busy', 'the first run on the host')
+  const p = await t.runs.peek({ repo: 'me/app', cfg: t.cfg, suite: t.cfg.suites.all, args: [] })
+  assert.ok('why' in p || p.shards[0].how === 'wait')
+  const two = await t.run()
+  assert.equal((await one).code, 0)
+  assert.equal(two.code, 0, two.out + two.receipt)
+  assert.match(two.out, /on=h1/)
+  assert.ok(two.ev.some((e) => e.t === 'state' && e.state === 'waiting for box' && /ssh-h1 \(about \d+s; Boat would take about/.test(e.message ?? '')))
+  assert.equal(t.boat.startsUsed, 0)
+  const s = t.shardOf(two.id)
+  assert.deepEqual([s.box, s.waitGaveUp ?? false], ['ssh-h1', false])
+  assert.ok(s.waitSecs! >= 0)
+  assert.deepEqual([inside(t).claims.size, inside(t).occ.size, row(t, 'ssh-h1')!.state], [0, 0, 'idle'])
+})
+
+test('ssh wait (#82): no wait when Boat would end it first, with no history, or with maxWaitSec 0', async () => {
+  // each case has its own machine: side by side
+  await Promise.all([{ boat: 6 }, { boat: null }, { host: null }, { maxWait: 0 }].map(async (o) => {
+    const t = await waitSetup(o)
+    // Boat has an idle box, so no start is added to its time
+    t.boat.addBox(boxName('tb', 'tbx-h1-shared', 'default', 'abc123', 'h1'), 'ready', 'default', { environment: 'tbx-h1-shared', environmentVersion: 1 })
+    await t.runs.pool.reconcile()
+    const one = t.run()
+    await until(() => row(t, 'ssh-h1')?.state === 'busy', 'the first run on the host')
+    const two = await t.run()
+    await one
+    assert.equal(two.code, 0, JSON.stringify(o) + two.out + two.receipt)
+    assert.match(two.out, /on=boat/, JSON.stringify(o))
+    assert.ok(!two.ev.some((e) => e.t === 'state' && e.state === 'waiting for box'), JSON.stringify(o))
+  }))
+})
+
+test('ssh wait (#82): a holder slower than its estimate: the wait gives up at maxWaitSec and the shard runs on Boat', async () => {
+  const t = await waitSetup({ arg: 'long', maxWait: 6 })
+  const one = t.run()
+  await until(() => row(t, 'ssh-h1')?.state === 'busy', 'the first run on the host')
+  const two = await t.run()
+  assert.equal(two.code, 0, two.out + two.receipt)
+  assert.match(two.out, /on=boat/)
+  assert.equal(t.shardOf(two.id).waitGaveUp, true)
+  assert.equal((await one).code, 0)
+  assert.deepEqual([inside(t).claims.size, row(t, 'ssh-h1')!.state], [0, 'idle'])
+})
+
+test('ssh wait (#82): a cancel while it waits drops the claim; the host goes back to idle', async () => {
+  const t = await waitSetup({})
+  const one = t.run()
+  await until(() => row(t, 'ssh-h1')?.state === 'busy', 'the first run on the host')
+  const a = await t.ask()
+  assert.ok('run' in a)
+  assert.equal(inside(t).claims.size, 1)
+  t.runs.cancel(a.run, 'cancelled')
+  assert.equal((await one).code, 0)
+  await t.runs.idle()
+  assert.deepEqual([inside(t).claims.size, inside(t).occ.size, row(t, 'ssh-h1')!.state], [0, 0, 'idle'])
+})
+
+test('ssh wait (#82): another shard starts beside a waiting one only when that one gets its place as soon', async () => {
+  const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 16, memGb: 14, slots: 2 }] })
+  const x = inside(t)
+  const gb = (n: number) => ({ units: 2, memMb: n * 1024 })
+  const runs = (t.runs as unknown as { runs: Map<string, unknown> }).runs
+  // a holder of 6 GB that is done in about 50 s
+  const key = { repo: 'me/app', suite: 'all', shape: 'whole', shard: 'a', argsKey: '-' }
+  for (let i = 0; i < 5; i++) x.etaOf('ssh-h1').add(key, 50, 'reused')
+  runs.set('r1', { shards: [{ shard: { name: 'a' }, box: 'ssh-h1', etaKey: key, t0: Date.now(), left: false }] })
+  t.runs.pool.setState('ssh-h1', 'busy')
+  x.occupy('ssh-h1', 0, 2, 'r1/a', 6 * 1024)
+  assert.equal(Math.round(x.freeAt('ssh-h1', gb(9))! / 10), 5)
+  assert.equal(x.claimKept('ssh-h1', gb(6)), true, 'none waits')
+  x.claims.set('ssh-h1', gb(9))
+  assert.equal(x.claimKept('ssh-h1', gb(3)), true, '3 + 9 GB fit once the holder is gone')
+  assert.equal(x.claimKept('ssh-h1', gb(6)), false, '6 + 9 GB do not')
+  // both slots in use: free only when a holder leaves, whatever the RAM
+  x.claims.clear()
+  x.occupy('ssh-h1', 2, 2, 'other/y', 1024)
+  assert.equal(Math.round(x.freeAt('ssh-h1', gb(1))! / 10), 5)
+  runs.delete('r1')
+})
+
+test('ssh hosts that are not alike: the lowest slowBy first, `only` limits the suites, noSlower leaves the slow ones out', async () => {
+  const host = (name: string, o: object = {}) => ({ name, host: name, cpus: 4, memGb: 8, ...o })
+  const t = await setup({ hosts: [host('h1', { slowBy: 2.5 }), host('h2'), host('h3', { slowBy: 0.5, only: ['me/other', 'me/app:e2e'] })] })
+  const x = inside(t)
+  const sh = [{ name: 'a', units: 1, memMb: 1024, args: [] }]
+  const pick = (suite: string, ex: string[] = [], opt = {}) => x.placeSsh('me/app', { name: suite }, sh, false, new Set(ex), { dry: true, ...opt })[0]?.box
+  assert.equal(pick('all'), 'ssh-h2')
+  assert.equal(pick('all', ['ssh-h2']), 'ssh-h1')
+  assert.equal(pick('all', ['ssh-h2'], { noSlower: true }), undefined)
+  assert.equal(pick('e2e'), 'ssh-h3')
+  // a probe score of 3 is slow for h2, and as expected for h1 (1.4 x 2.5)
+  for (const b of ['ssh-h1', 'ssh-h2']) x.probeScores.set(b, { score: 3, cpu: 3, disk: 1, diskLast: 1, io: 0, probes: 3, last: Date.now() })
+  assert.deepEqual([x.slowJudge('ssh-h1').slow, x.slowJudge('ssh-h2').slow], [false, true])
+})
+
+test('ssh config: maxWaitSec, hosts[].slowBy and hosts[].only are checked; `only` matches a repo in any case', () => {
+  const parse = (o: object, top: object = {}) => parseMachineConfig({ ssh: { ...top, hosts: [{ name: 'h1', host: 'h1', cpus: 4, memGb: 8, ...o }] } }).ssh
+  assert.equal(parse({}).maxWaitSec, 0)
+  assert.equal(parse({}, { maxWaitSec: 300 }).maxWaitSec, 300)
+  assert.deepEqual([parse({ slowBy: 2.5 }).hosts[0].slowBy, parse({ only: ['a/b', 'a/c:unit'] }).hosts[0].only], [2.5, ['a/b', 'a/c:unit']])
+  for (const bad of [{ slowBy: 0 }, { only: [] }, { only: ['app'] }, { only: 'a/b' }]) assert.throws(() => parse(bad), /slowBy|only/)
+  assert.throws(() => parse({}, { maxWaitSec: -1 }), /maxWaitSec/)
+  const only = ['Me/App:unit', 'me/lib']
+  assert.deepEqual([hostRuns({ only }, 'me/app', 'unit'), hostRuns({ only }, 'me/app', 'e2e'), hostRuns({ only }, 'ME/lib', 'x'), hostRuns({}, 'a/b', 'c')], [true, false, true, true])
 })

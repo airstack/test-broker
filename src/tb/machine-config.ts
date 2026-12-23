@@ -105,14 +105,20 @@ export type BoatEnabled = 'auto' | boolean
  *  (default: as many as fit with boat.packing on, else 1); fsync: false runs shards with fsync off (CIB_NOFSYNC=1,
  *  eatmydata), for a host whose disk flushes slowly (default true: fsync on); pin: false lets a slot's shard use every
  *  CPU of the host (no taskset; units still count for placement), for shards that wait more than they compute
- *  (default true: each slot on its own CPUs); provider: the bill it is on, for the usage report (default: its name) */
-export type SshHostConfig = { name: string; host: string; user?: string; cpus: number; memGb: number; slots?: number; fsync?: boolean; pin?: boolean; provider?: string }
+ *  (default true: each slot on its own CPUs); provider: the bill it is on, for the usage report (default: its name);
+ *  slowBy: how long a shard is expected to take there against a Boat box (default 1; 1.5: half as long again): hosts
+ *  with a lower one are used first, and above 1 the host is judged slow only past that; only: the repos
+ *  (`owner/name`) and suites (`owner/name:suite`) it runs (default: all) */
+export type SshHostConfig = { name: string; host: string; user?: string; cpus: number; memGb: number; slots?: number; fsync?: boolean; pin?: boolean; provider?: string; slowBy?: number; only?: string[] }
 export type SshConfig = {
   mode: SshMode
   /** trial: the share of runs (0-1) that use the hosts */
   trialShare: number
   /** a shard does not start on a host with less free disk than this (GB): it goes to another host or Boat */
   minFreeGb: number
+  /** a shard with no room on the hosts waits up to this long for one, when the host should still end it before Boat
+   *  would (#82); 0: it goes to Boat at once */
+  maxWaitSec: number
   /** a host quarantined by its infra failures, or with an automatic drain (retire, hang, install; never a pause or an
    *  operator drain), is rechecked this many minutes after it, then after twice as long each time, up to
    *  recheckMaxMin, then every recheckMaxMin; a recheck that passes brings it back. 0: no recheck (only
@@ -169,7 +175,7 @@ export const MACHINE_DEFAULTS: MachineConfig = {
   keepDays: 14,
   compressAfterHours: 24,
   steer: { mode: 'log', checks: {}, heavyCpuMin: 15, heavyRuns: 8, sameTreeHours: 12, heavyPerWorktreePerHour: 2, sameCodeRuns: 2, sameCodeHours: 1, softAt: 0.7, fairWindowHours: 3, reserveHours: 0 },
-  ssh: { mode: 'off', trialShare: 0.2, minFreeGb: 10, recheckFirstMin: 2, recheckMaxMin: 30, recheckMaxReturns: 3, sshBin: 'ssh', scpBin: 'scp', hosts: [] },
+  ssh: { mode: 'off', trialShare: 0.2, minFreeGb: 10, maxWaitSec: 0, recheckFirstMin: 2, recheckMaxMin: 30, recheckMaxReturns: 3, sshBin: 'ssh', scpBin: 'scp', hosts: [] },
   providers: {},
 }
 
@@ -398,6 +404,7 @@ function parseSsh(v: unknown, where: string): SshConfig {
       c.mode = x as SshMode
     } else if (k === 'trialShare') c.trialShare = num(x, `${where}.trialShare`, 0, 1)
     else if (k === 'minFreeGb') c.minFreeGb = num(x, `${where}.minFreeGb`, 0, 10000)
+    else if (k === 'maxWaitSec') c.maxWaitSec = num(x, `${where}.maxWaitSec`, 0, 3600)
     else if (k === 'recheckFirstMin' || k === 'recheckMaxMin') c[k] = num(x, `${where}.${k}`, 0, 24 * 60)
     else if (k === 'recheckMaxReturns') {
       c[k] = num(x, `${where}.${k}`, 0, 1000)
@@ -416,7 +423,7 @@ function parseSsh(v: unknown, where: string): SshConfig {
         const w = `${where}.hosts[${i}]`
         if (!h || typeof h !== 'object' || Array.isArray(h)) throw new MachineConfigError(`${w}: must be an object with name, host, cpus, memGb`)
         const o = h as Record<string, unknown>
-        for (const hk of Object.keys(o)) if (!['name', 'host', 'user', 'cpus', 'memGb', 'slots', 'fsync', 'pin', 'provider'].includes(hk)) throw new MachineConfigError(`${w}: unknown key "${hk}"`)
+        for (const hk of Object.keys(o)) if (!['name', 'host', 'user', 'cpus', 'memGb', 'slots', 'fsync', 'pin', 'provider', 'slowBy', 'only'].includes(hk)) throw new MachineConfigError(`${w}: unknown key "${hk}"`)
         if (typeof o.name !== 'string' || !SSH_NAME_RE.test(o.name)) throw new MachineConfigError(`${w}.name: must be 1-31 lowercase letters, digits or -`)
         if (names.has(o.name)) throw new MachineConfigError(`${w}.name: ${o.name} is named twice`)
         names.add(o.name)
@@ -444,6 +451,11 @@ function parseSsh(v: unknown, where: string): SshConfig {
           const n = num(o.slots, `${w}.slots`, 1, 64)
           if (!Number.isInteger(n)) throw new MachineConfigError(`${w}.slots: must be a whole number`)
           out.slots = n
+        }
+        if (o.slowBy !== undefined) out.slowBy = num(o.slowBy, `${w}.slowBy`, 0.1, 10)
+        if (o.only !== undefined) {
+          if (!Array.isArray(o.only) || !o.only.length || !o.only.every((x) => typeof x === 'string' && /^[\w.-]+\/[\w.-]+(:[\w.-]+)?$/.test(x))) throw new MachineConfigError(`${w}.only: must be a list of owner/name or owner/name:suite`)
+          out.only = [...o.only] as string[]
         }
         return out
       })

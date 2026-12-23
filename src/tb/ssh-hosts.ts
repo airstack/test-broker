@@ -32,6 +32,16 @@ export function hostCap(h: SshHostConfig, packing: boolean): SshCap {
   return { units, memMb: Math.floor(h.memGb * 1024), slots: h.slots ?? (packing ? units : 1) }
 }
 
+/** may this host run the repo's suite (`hosts[].only`)? The repo's name in any case, as GitHub has it */
+export function hostRuns(h: Pick<SshHostConfig, 'only'>, repo: string, suite: string): boolean {
+  if (!h.only) return true
+  const r = repo.toLowerCase()
+  return h.only.some((x) => {
+    const [name, s] = x.split(':')
+    return name.toLowerCase() === r && (s === undefined || s === suite)
+  })
+}
+
 /** `user@host`, or the host alone */
 export const login = (h: Pick<SshHostConfig, 'host' | 'user'>) => `${h.user ? `${h.user}@` : ''}${h.host}`
 
@@ -107,7 +117,8 @@ export class SshHosts {
    * A reload's new ssh config (inside the Boat side's serial(), in one synchronous step). A host taken out (or every
    * host, with mode off) is removing: its old config and connection stay until finish(). A host whose host or user
    * changed is removing too, with the new config as `next`. A host added gets its connection now. One re-added while
-   * removing with the same host and user stays as it was. Other fields (cpus, memGb, slots, fsync, pin, provider)
+   * removing with the same host and user stays as it was. Other fields (cpus, memGb, slots, fsync, pin, provider,
+   * slowBy, only)
    * need nothing: cap() and host() read the config in use.
    */
   reconfigure(next: SshConfig, packing: boolean): SshReconfig {

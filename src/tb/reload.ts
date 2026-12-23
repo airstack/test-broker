@@ -64,7 +64,7 @@ function sshHostChanges(a: SshConfig, b: SshConfig, packing: boolean): string[] 
     if (!o) out.push(`ssh host ${name} added (${login(h)}, ${h.cpus} CPUs, ${h.memGb} GB, ${c.slots} slot(s))`)
     else if (o.host !== h.host || (o.user ?? null) !== (h.user ?? null)) out.push(`ssh host ${name}: ${login(o)} → ${login(h)} (the new host takes shards once the old one is free)`)
     else {
-      const keys = ['cpus', 'memGb', 'slots', 'fsync', 'pin', 'provider'] as (keyof SshHostConfig)[]
+      const keys = ['cpus', 'memGb', 'slots', 'fsync', 'pin', 'provider', 'slowBy', 'only'] as (keyof SshHostConfig)[]
       for (const k of keys) if (!same(o[k], h[k])) out.push(`ssh host ${name}: ${k} ${show(o[k])} → ${show(h[k])}`)
     }
   }
