@@ -100,7 +100,7 @@ export type UsageShard = {
   waitGaveUp?: boolean
   /** CPU steal (%) on its box while it ran there (steal.ts); none: not measured */
   steal?: number
-  /** it ran again after a box fault: its first try. `box`, `secs`, `steal` and the rest are the last try's */
+  /** it ran again after a box fault: its first try. `box`, `how`, `code`, `secs` and `steal` are the last try's; `log` covers both */
   rerun?: ShardRerun
   /** what its output held, summed up as it came in: kept when the log file is compressed or deleted */
   log?: LogSummary

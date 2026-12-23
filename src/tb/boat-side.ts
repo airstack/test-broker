@@ -122,6 +122,9 @@ type ShardRun = {
   rerun: ShardRerun | null
 }
 
+/** how long a killed shard waits for its first kill's output (the steal line), once the second kill has answered */
+const KILL_OUT_MS = 5_000
+
 /** how long a box Boat said was not ready (updating, #26) gets no new shards */
 export const NOT_READY_HOLD_MS = 10 * 60_000
 /** a second not-ready hold of a box within this long charges it (Boat's updates are rare and short) */
@@ -2471,8 +2474,11 @@ export class BoatRuns implements BoatSide, Runs {
           // the exec, or the kill after it, found the sandbox not ready (Boat updates it, #26): a retry on this box fails
           // at once, so not on this box, and the box is not charged
           unready ??= killed?.notReady
-          // a killed shard's steal (a cancel, maxSec, a hang): the first kill's line over the run so far
-          const seen = (sig.aborted ? parseStealLine((await (killOut as Promise<string> | null)) ?? '') : null) ?? (st as ReturnType<typeof parseStealLine>)
+          // a killed shard's steal (a cancel, maxSec, a hang) over the run so far: the kill that got the slot's lock
+          // first printed it. That kill is done by now, or its answer is stuck: a short wait only
+          let seen = parseStealLine(killed?.out ?? '')
+          if (!seen && sig.aborted && killOut) seen = parseStealLine(await Promise.race([killOut as Promise<string>, new Promise<string>((r) => setTimeout(r, KILL_OUT_MS, '').unref())]))
+          seen ??= st as ReturnType<typeof parseStealLine>
           s.steal = seen?.pct ?? null
           if (!sig.aborted && !signedOut && unready) return notReady(unready)
           if (!sig.aborted) this.pool.charge(s.box, code === 255 ? 'connection lost (exit 255)' : 'no exit status')

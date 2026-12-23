@@ -2648,6 +2648,28 @@ test('steal: a cancelled shard keeps its steal in runs.db (the kill\'s line), wi
   assert.deepEqual([sh.steal, sh.rerun], [41, undefined])
 })
 
+test('steal: a cancelled shard: the steal line of either kill counts, and a first kill that never answers does not hold the run', async () => {
+  const usage = new RunsDb(':memory:')
+  const t = setup({ usage, shards: [{ name: 'a', units: 2, args: ['x'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large'] } })
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  hangShards(t, () => true)
+  const inner = t.boat.onCommand!
+  let kills = 0
+  t.boat.onCommand = (id, cmd, o) => {
+    if (!cmd.includes('cib-wrap.sh" --kill')) return inner(id, cmd, o)
+    return ++kills === 1 ? new Promise<number>(() => {}) : { code: 0, out: stealLine(37) }
+  }
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  while (!t.runs.status().runs[0].shards[0].started) await new Promise((r) => setTimeout(r, 20))
+  const t0 = Date.now()
+  t.runs.cancel(a.run, 'cancelled')
+  await runToEnd(t, a.run)
+  assert.ok(Date.now() - t0 < 4000, 'no wait for the stuck kill')
+  assert.equal(usage.runsSince(0)[0].shards![0].steal, 37)
+})
+
 test('hang: a second hang that ended on another box drains the box; a hang on both boxes is the tests (no box charged)', async () => {
   const t = hangSetup()
   const bad = largeBox(t)
