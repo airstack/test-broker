@@ -21,7 +21,7 @@ import { buildSnapshot, git } from '../core/snapshot.ts'
 import type { BoatSide, BoatTry } from './broker.ts'
 import type { MachineConfig, SshMode } from './machine-config.ts'
 import { SIZE_UNITS, UNIT_MEM_MB, boxUnits, loadRepoConfig, type BoatShard, type ExtraRepo, type RepoConfig, type Suite } from './repo-config.ts'
-import { argsKey, EtaModel, type EtaKey } from './eta.ts'
+import { argsKey, EtaModel, type Estimate, type EtaKey } from './eta.ts'
 import { dayTarget, repoBoxHours } from './usage.ts'
 import type { RunEvent, Runs } from './server.ts'
 import { boxView, probeUsable, recheckUsable, usable, type BoxCtx, type BoxView } from './boxstate.ts'
@@ -435,7 +435,7 @@ export class BoatRuns implements BoatSide, Runs {
     this.flags = new BoxFlags(join(d.stateDir, 'box-flags.json'), d.log)
     if (this.d.usage)
       try {
-        this.eta.load(this.d.usage, this.d.now() - 48 * 3_600_000)
+        this.eta.load(this.d.usage, this.d.now() - 7 * 86_400_000)
         this.loadSshEta(this.d.usage, this.d.now() - 7 * 86_400_000)
       } catch (e) {
         d.log(`eta: could not read runs.db: ${(e as Error).message}`)
@@ -957,6 +957,24 @@ export class BoatRuns implements BoatSide, Runs {
     if (!m) this.sshEta.set(box, (m = new EtaModel()))
     return m
   }
+  /** the shard's time on an ssh host: with its own args there, else theirs on Boat times the host's usual ratio to Boat;
+   *  null: not known (all args of the shard are no guide: they differ by up to 40x) */
+  private hostTime(box: string, k: EtaKey): Estimate | null {
+    const m = this.sshEtaOf(box)
+    const own = m.own(k)
+    if (own) return own
+    const boat = this.eta.own(k)
+    const r = boat && m.ratioTo(this.eta, k)
+    return boat && r ? { p75: boat.p75 * r, p90: boat.p90 * r } : null
+  }
+  /** the shard's p75 on Boat: with its own args there, else theirs on this ssh host over its ratio; null: not known */
+  private boatTime(box: string, k: EtaKey): number | null {
+    const own = this.eta.own(k)
+    if (own) return own.p75
+    const host = this.sshEtaOf(box).own(k)
+    const r = host && this.sshEtaOf(box).ratioTo(this.eta, k)
+    return host && r ? host.p75 / r : null
+  }
   /** learn the hosts' times from runs.db */
   private loadSshEta(db: RunsDb, since: number) {
     for (const r of db.runsSince(since))
@@ -977,31 +995,32 @@ export class BoatRuns implements BoatSide, Runs {
   /**
    * The ssh host to wait for (#82), no claim taken: with ssh.maxWaitSec, the busy host that should end `s` first, when
    * that is no later than Boat would (its own time there, and a box start when no box is idle). Both times come from
-   * runs that passed: with no history of either there is no wait. One shard waits per host. Null: no wait.
+   * passes with the same args (hostTime, boatTime): with none on either side there is no wait. One shard waits per
+   * host. Null: no wait.
    */
   private bestSshWait(repo: string, suite: Suite, s: BoatShard, key: EtaKey, env: string, taken: Set<string> = new Set()): { box: string; t: number; boatSecs: number; runSecs: number } | null {
     const max = this.ssh.cfg.maxWaitSec
     // a wait that gives up is placed by pack(): boat.packing only
     if (max <= 0 || !this.boatOn || !this.d.cfg.boat.packing) return null
-    const boat = this.eta.estimate(key)
     const sizes = this.d.cfg.boat.sizes as string[]
-    if (!boat || !sizeFor(boxUnits(s), sizes)) return null
+    if (!sizeFor(boxUnits(s), sizes)) return null
     // an idle box Boat could really use for it (the pool's filter as the last ask got it)
     const gate = this.lastGate.get(env)
     const idle = this.pool.boxes().some((b) => b.env === env && b.state === 'idle' && sizes.includes(b.size) && (!gate || gate.allow(b)) && (SIZE_UNITS[b.size] ?? 0) >= boxUnits(s) && usable(b, this.boxCtx()) && !this.isNotReady(b.name) && !this.stealHigh(b.name) && !this.isSlow(b.name))
-    const boatSecs = boat.p75 + (idle ? 0 : this.eta.startCost(key))
-    let best: { box: string; t: number; end: number } | null = null
+    const start = idle ? 0 : this.eta.startCost(key)
+    let best: { box: string; t: number; end: number; boatSecs: number } | null = null
     for (const b of this.pool.boxes()) {
       if (!isSshRow(b) || b.state !== 'busy' || !this.occ.has(b.name) || this.claims.has(b.name) || taken.has(b.name)) continue
       // a slow host is no host to wait for
       if (!this.sshTakes(b, repo, suite.name, true)) continue
-      const est = this.etaOf(b.name).estimate(key)
+      const est = this.hostTime(b.name, key)
+      const boat = this.boatTime(b.name, key)
       const t = this.freeAt(b.name, s)
-      if (!est || t == null || t > max) continue
+      if (!est || boat == null || t == null || t > max) continue
       const end = t + est.p75
-      if (end <= boatSecs && (!best || end < best.end)) best = { box: b.name, t, end }
+      if (end <= boat + start && (!best || end < best.end)) best = { box: b.name, t, end, boatSecs: boat + start }
     }
-    return best && { box: best.box, t: best.t, boatSecs, runSecs: best.end - best.t }
+    return best && { box: best.box, t: best.t, boatSecs: best.boatSecs, runSecs: best.end - best.t }
   }
 
   /** A pick that waits for an ssh host, with a claim on it (bestSshWait); null: no wait. */
@@ -1123,7 +1142,8 @@ export class BoatRuns implements BoatSide, Runs {
     const run = this.runs.get(holder.slice(0, i))
     const s = run?.shards.find((x) => x.shard.name === holder.slice(i + 1))
     if (!s || s.left) return null
-    return this.etaOf(s.box).remaining(s.etaKey, (this.d.now() - s.t0) / 1000)
+    const ran = (this.d.now() - s.t0) / 1000
+    return this.isSsh(s.box) ? this.sshEtaOf(s.box).remaining(s.etaKey, ran, this.hostTime(s.box, s.etaKey)) : this.eta.remaining(s.etaKey, ran)
   }
 
   /**

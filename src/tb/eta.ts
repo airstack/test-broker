@@ -12,10 +12,13 @@ export function argsKey(args: string[]): string {
   return args.length ? createHash('sha1').update(JSON.stringify(args)).digest('hex').slice(0, 10) : '-'
 }
 
-/** samples kept per key, and the fewest that make an estimate */
+/** samples kept per key and per shard; the fewest warm ones that tell a start's cost */
 const KEEP = 20
 const KEEP_ALL = 60
 const MIN_SAMPLES = 5
+/** the fewest args keys that ran on both sides for a speed ratio (ratioTo) */
+const MIN_RATIO_KEYS = 3
+export type Estimate = { p75: number; p90: number }
 /** what a box start costs a shard with no history (measured 2026-11-19: about 40 s) */
 export const DEFAULT_START_COST_SEC = 40
 const WARM = new Set(['reused', 'shared'])
@@ -58,23 +61,41 @@ export class EtaModel {
     else if (COLD.has(how)) EtaModel.push(this.cold, sk, secs, KEEP)
   }
 
-  /** p75 and p90 of the key's passing times: its own args if it has enough, else over all args; null: no history */
-  estimate(k: EtaKey): { p75: number; p90: number } | null {
-    let a = this.byKey.get(EtaModel.full(k))
-    if (!a || a.length < MIN_SAMPLES) {
-      const all = this.byShard.get(EtaModel.shardOf(k))
-      if (all && (all.length >= MIN_SAMPLES || !a?.length)) a = all
+  /** p75 and p90 of the passing times with the key's own args; null: none */
+  own(k: EtaKey): Estimate | null {
+    const a = this.byKey.get(EtaModel.full(k))
+    return a?.length ? { p75: q(a, 0.75), p90: q(a, 0.9) } : null
+  }
+
+  /**
+   * The key's own args if they passed even once, else all args of the shard; null: no history. One run with the same
+   * args says more than many with others: a narrowed suite takes 13 s or 500 s by its args. Over a week of runs
+   * (2026-12-23) 1-4 own samples were within 2x of the real time for 85% of Boat shards and 100% of ssh shards; all
+   * args, for 72% and 73%.
+   */
+  estimate(k: EtaKey): Estimate | null {
+    const own = this.own(k)
+    if (own) return own
+    const a = this.byShard.get(EtaModel.shardOf(k))
+    return a?.length ? { p75: q(a, 0.75), p90: q(a, 0.9) } : null
+  }
+
+  /** this model's time over the other's for the shard: the median over the args that passed on both; null: too few */
+  ratioTo(other: EtaModel, k: Omit<EtaKey, 'argsKey'>): number | null {
+    const at = `${EtaModel.shardOf(k)}|`
+    const r: number[] = []
+    for (const [key, a] of this.byKey) {
+      const b = key.startsWith(at) ? other.byKey.get(key) : undefined
+      if (b?.length) r.push(q(a, 0.5) / q(b, 0.5))
     }
-    if (!a?.length) return null
-    return { p75: q(a, 0.75), p90: q(a, 0.9) }
+    return r.length >= MIN_RATIO_KEYS ? q(r, 0.5) : null
   }
 
   /**
    * Seconds until a holder that started `elapsed` s ago is done: its p75 less the time it ran (at least 5 s). Past its
    * p90 it may be stuck: 1.5 × p75 less elapsed, at least 15 s. Null: no history (do not wait for it).
    */
-  remaining(k: EtaKey, elapsed: number): number | null {
-    const e = this.estimate(k)
+  remaining(k: EtaKey, elapsed: number, e: Estimate | null = this.estimate(k)): number | null {
     if (!e) return null
     if (elapsed > e.p90) return Math.max(15, e.p75 * 1.5 - elapsed)
     return Math.max(5, e.p75 - elapsed)
