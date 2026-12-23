@@ -1055,9 +1055,11 @@ async function stealSetup(o: { steal: number[]; cfg?: (c: MachineConfig) => void
   }
   const ids: string[] = []
   const checks: number[] = []
+  const reads = { n: 0 }
   const ticks = new Map<string, { busy: number; steal: number }>()
   t.boat.onCommand = (id, cmd, x) => {
     if (cmd.includes('cib-ticks')) {
+      reads.n++
       const n = ids.indexOf(id)
       const k = ticks.get(id) ?? { busy: 1000, steal: 0 }
       if (ticks.has(id)) {
@@ -1077,7 +1079,7 @@ async function stealSetup(o: { steal: number[]; cfg?: (c: MachineConfig) => void
     const own = o.boatRun?.(n, () => checks[n])
     return own ? Promise.race([killed, own.then((r) => (x.onData?.(r.text), r.code))]) : killed
   }
-  return { ...t, usage, free, ids, checks, held: () => inner.occ.has('ssh-h1'), shard: () => usage.runsSince(0)[0].shards![0] }
+  return { ...t, usage, free, ids, checks, reads, held: () => inner.occ.has('ssh-h1'), shard: () => usage.runsSince(0)[0].shards![0] }
 }
 /** resolves once `n` steal checks were answered */
 const after = async (checks: () => number, n: number, r: { text: string; code: number }) => {
@@ -1128,7 +1130,7 @@ test('steal while it runs (#99): stealMovePct 0 or speed.mode off reads no ticks
     await until(() => t.ids.length === 1, 'the shard on Boat')
     t.free()
     assert.equal((await done).code, 0)
-    assert.deepEqual([t.checks[0], t.shard().rerun], [0, undefined])
+    assert.deepEqual([t.reads.n, t.shard().rerun], [0, undefined], 'not even the first reading')
   }
   // the host is free only after the window
   const t = await stealSetup({ steal: [90], cfg: (c) => { c.boat.speed.stealMoveWithinMin = 0.3 / 60 }, boatRun: () => new Promise((r) => setTimeout(r, 1000, { text: 'ok\n', code: 0 })) })
@@ -1174,11 +1176,52 @@ test('steal while it runs (#99): a cancel while the shard is being stopped ends 
   await until(() => kills > 0, 'the stop')
   assert.equal(t.held(), true, 'its place is claimed before the stop')
   t.runs.cancel(t.runs.status().runs[0].id, 'cancelled by the caller')
+  assert.equal(t.held(), false, 'given back at once, not when the kill returns')
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
   letGo()
   const r = await done
   assert.equal(r.code, 1)
   assert.match(r.receipt, /cancelled by the caller/)
   assert.equal(t.held(), false)
   assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  assert.equal(t.shard().rerun, undefined)
+})
+
+test('steal while it runs (#99): once the wrapper printed its steal line the result counts: a test failure is not run again', async () => {
+  const line = 'cib-wrap: cpu steal 80.0% of the CPU time the box wanted over 40s (steal 3200 of 4000 ticks)\n'
+  let atLine = 0
+  const t = await stealSetup({ steal: [80], boatRun: () => new Promise((r) => setTimeout(r, 700, { text: '', code: 1 })) })
+  const inner = t.boat.onCommand!
+  t.boat.onCommand = (id, cmd, x) => {
+    const r = inner(id, cmd, x)
+    // the tests failed; the wrapper is still cleaning up
+    if (cmd.includes('cib-wrap.sh" ') && !cmd.includes('--kill'))
+      setTimeout(() => {
+        x.onData?.(`expected 1 to be 2\n${line}`)
+        atLine = t.checks[0]
+        t.free()
+      }, 200)
+    return r
+  }
+  const r = await t.run()
+  assert.equal(r.code, 1, r.out + r.receipt)
+  assert.ok(atLine >= 2, 'steal was high before the line')
+  assert.ok(t.checks[0] <= atLine + 1, 'the checks ended with it')
+  assert.equal(t.shard().rerun, undefined)
+  assert.doesNotMatch(r.out, /stopped on box/)
+})
+
+test('steal while it runs (#99): a retry after a lost connection does not start the time window again', async () => {
+  let n = 0
+  const t = await stealSetup({
+    steal: [90], cfg: (c) => { c.boat.speed.stealMoveWithinMin = 0.4 / 60 },
+    boatRun: () => new Promise((r) => setTimeout(r, 500, n++ === 0 ? { text: '', code: 255 } : { text: 'ok\n', code: 0 })),
+  })
+  const done = t.run()
+  await until(() => n === 2, 'the retry on the same box')
+  t.free()
+  const r = await done
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.equal(new Set(t.ids).size, 1)
   assert.equal(t.shard().rerun, undefined)
 })

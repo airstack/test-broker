@@ -1503,6 +1503,7 @@ export class BoatRuns implements BoatSide, Runs {
       this.d.log(`run ${run.id}: ${(e as Error).stack ?? e}`)
       for (const s of run.shards) {
         s.stop ??= 'test-broker error'
+        this.dropStealMove(run, s, 'test-broker error')
         if (!s.ac.signal.aborted) s.ac.abort()
         this.leave(s, o.repo, false)
       }
@@ -1522,6 +1523,7 @@ export class BoatRuns implements BoatSide, Runs {
       for (const s of run.shards) {
         s.cut = !s.stop
         s.stop ??= why
+        this.dropStealMove(run, s, why)
         if (!s.ac.signal.aborted) {
           s.why = why
           s.ac.abort()
@@ -1932,24 +1934,14 @@ export class BoatRuns implements BoatSide, Runs {
    * the repo), once more on another box. The receipt says why.
    */
   private async shard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; env?: Record<string, string>; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
-    let first: ShardResult
-    try {
-      first = await this.shardOn(run, s, o, snap, silentSec)
-    } finally {
-      // cancelled while it was stopped for steal: the place claimed for it goes back
-      if (s.stop) this.dropStealMove(s, o.repo)
-    }
+    let first = await this.shardOn(run, s, o, snap, silentSec)
     // its box did not start: placed again, and the try there is its first (#31)
     let startNote: string | null = null
     if (s.startFault) {
       const moved = await this.startAgain(run, s, o, first)
       if (typeof moved !== 'string') return moved
       startNote = moved
-      try {
-        first = await this.shardOn(run, s, o, snap, silentSec)
-      } finally {
-        if (s.stop) this.dropStealMove(s, o.repo)
-      }
+      first = await this.shardOn(run, s, o, snap, silentSec)
     }
     const fault = s.boxFault
     if (!fault) return startNote && first.code === 0 && !first.reason ? { ...first, reason: startNote } : first
@@ -2181,11 +2173,14 @@ export class BoatRuns implements BoatSide, Runs {
     return st ? `; the box's newest CPU steal: ${st.pct}% (${st.src}, ${Math.round((this.d.now() - st.t) / 60_000)} min ago)` : ''
   }
 
-  /** give back the place claimed for a shard stopped for steal, when it will not run there */
-  private dropStealMove(s: ShardRun, repo: string) {
+  /** A run ends (a cancel, a run-wide kill) while a shard is being stopped for steal: the place claimed for it goes
+   *  back now, not when its kill returns (the daemon may be gone by then), and the shard ends for the run's reason. */
+  private dropStealMove(run: Run, s: ShardRun, why: string) {
     const p = s.stealMove
+    if (!p) return
     s.stealMove = null
-    if (p) this.undoSsh([p], repo)
+    s.why = why
+    this.undoSsh([p], run.repo)
   }
 
   /**
@@ -2194,9 +2189,10 @@ export class BoatRuns implements BoatSide, Runs {
    * its own, so the shard's output, and with it the hang timer, is not touched. Two checks in a row at or above
    * stealMovePct in the shard's first stealMoveWithinMin: its place on an ssh host is claimed, then the shard is
    * stopped and runs again there (shard()). With no free host that is not slow it stays, and is checked again. Never a
-   * Boat box: that could start one. Once per shard: not one that already ran again. Returns the end of the watch.
+   * Boat box: that could start one. Once per shard: not one that already ran again.
+   * t0: when the shard began on this box (a retry after a lost connection does not start the time again). Returns the end of the watch.
    */
-  private watchSteal(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, id: string): () => void {
+  private watchSteal(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, id: string, t0: number): () => void {
     const suite = o.cfg.suites[run.suite]
     const on = () => {
       const c = this.d.cfg.boat.speed
@@ -2204,7 +2200,6 @@ export class BoatRuns implements BoatSide, Runs {
     }
     if (!on() || this.isSsh(s.box) || s.rerun || !run.ssh || !suite || !this.sshAllowed(o.cfg, suite)) return () => {}
     const from = s.box
-    const t0 = Date.now()
     const w = new StealWatch()
     let timer: NodeJS.Timeout | null = null
     let ended = false
@@ -2450,6 +2445,7 @@ export class BoatRuns implements BoatSide, Runs {
       s.started = true
       ran = true
       state('running')
+      const ranFrom = Date.now()
       for (let attempt = 1; ; attempt++) {
         let silent: NodeJS.Timeout | null = null
         const arm = () => {
@@ -2502,7 +2498,7 @@ export class BoatRuns implements BoatSide, Runs {
         let signedOut = false
         // Boat's error that the sandbox is not ready (updating, #26)
         let unready: string | undefined
-        const endWatch = this.watchSteal(run, s, o, boxId)
+        const endWatch = this.watchSteal(run, s, o, boxId, ranFrom)
         try {
           const ex = await this.d.boat.exec(id, cmd, {
             signal: sig,
@@ -2530,6 +2526,8 @@ export class BoatRuns implements BoatSide, Runs {
                 const lines = buf.slice(0, end)
                 timeoutLine ??= findTimeout(lines)
                 st = parseStealLine(lines) ?? st
+                // the wrapper's line: the script has ended, and its result counts (no stop while the wrapper cleans up)
+                if (st) endWatch()
                 oomLines.feed(lines)
                 installLines.feed(lines)
               }
@@ -2593,9 +2591,8 @@ export class BoatRuns implements BoatSide, Runs {
             this.emit(run, { t: 'log', shard: name, data: say })
           }
           // stopped for CPU steal (#99): it runs again on the ssh host claimed for it (shard()). The box is not charged:
-          // no test failed for it, and it gets no new shards while its steal is high. A cancel meanwhile ends it
+          // no test failed for it, and it gets no new shards while its steal is high. (A cancel meanwhile: dropStealMove)
           if (s.stealMove) {
-            if (s.stop) return result(null, s.stop)
             s.boxFault = s.why!
             const say = `test-broker: stopped on box ${s.box}: ${s.boxFault}: the shard runs again there\n`
             s.log += `\n${say}`
@@ -2916,6 +2913,7 @@ export class BoatRuns implements BoatSide, Runs {
     for (const s of run.shards) {
       s.fetch.abort()
       s.stop ??= why
+      this.dropStealMove(run, s, why)
       if (!s.ac.signal.aborted) {
         s.why = why
         s.ac.abort()
