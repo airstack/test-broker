@@ -930,7 +930,8 @@ and `ssh.scpBin` need a restart).
 - **Wait for a busy host** (#82, `ssh.maxWaitSec`, needs `boat.packing`). A shard with no room on the hosts waits for
   one only when that host should still end it before Boat would: the time until the host has room, plus the shard's
   time there, against its time on Boat, plus a box start when no Boat box is idle. The times are the p75 of runs that
-  passed, kept per host (`runs.db`, 7 days); with no history of either there is no wait. One shard waits per host.
+  passed with the same args, kept per host (`runs.db`, 7 days). With passes on one side only, the other side's time
+  comes from the host's usual speed ratio to Boat for that shard; with none, there is no wait. One shard waits per host.
   Another shard may still start there when the waiting one gets its place as soon. A wait that takes 1.5× its estimate
   (at least 15 s more), or `maxWaitSec`, gives up, and the shard goes to Boat. A replay of a week of runs
   (2026-12-23): a wait with no such rule made the mean shard slower; with it, 300 s saved about 10% of the Boat hours at

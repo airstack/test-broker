@@ -12,13 +12,16 @@ test('argsKey: a short stable hash; no args is "-"', () => {
   assert.match(argsKey(['x']), /^[0-9a-f]{10}$/)
 })
 
-test('estimate: p75 and p90 of the key; under 5 samples it falls back to all args; none: null', () => {
+test('estimate: p75 and p90 of the key, from its first pass on; none of its own: all args; none at all: null', () => {
   const m = new EtaModel()
   assert.equal(m.estimate(K), null)
   for (const s of [100, 110, 120, 130, 140, 150]) m.add({ ...K, argsKey: argsKey(['services/big']) }, s, 'reused')
   // the key has no samples of its own: all args
   assert.deepEqual(m.estimate(K), { p75: 140, p90: 150 })
-  for (const s of [20, 21, 22, 23, 24]) m.add(K, s, 'shared')
+  assert.equal(m.own(K), null)
+  m.add(K, 20, 'shared')
+  assert.deepEqual([m.estimate(K), m.own(K)], [{ p75: 20, p90: 20 }, { p75: 20, p90: 20 }], 'one pass with the same args beats many with others')
+  for (const s of [21, 22, 23, 24]) m.add(K, s, 'shared')
   assert.deepEqual(m.estimate(K), { p75: 23, p90: 24 })
 })
 
@@ -52,8 +55,8 @@ test('load: passing Boat shards from runs.db; an old narrowed row (no argsKey) c
   db.startRun({ id: 'failed', repo: 'o/r', root: '/w', suite: 'int', shape: 'narrowed', argsN: 1, whereRan: 'boat', boatWhy: null, startedAt: 1000, cpus: 4, shards: [shard({ secs: 999, code: 1, argsKey: K.argsKey })] as never })
   const m = new EtaModel()
   m.load(db, 0)
-  // one sample of its own (under 5): all args, which hold the old rows too
-  assert.deepEqual(m.estimate(K), { p75: 200, p90: 200 })
+  // its own sample; the old rows count for other args only
+  assert.deepEqual(m.estimate(K), { p75: 50, p90: 50 })
   assert.equal(m.estimate({ ...K, argsKey: argsKey(['nothing']) })!.p75, 200)
 })
 
@@ -68,4 +71,22 @@ test('load: ssh shards (#42) are not Boat times: neither an ssh run nor an ssh s
   const m = new EtaModel()
   m.load(db, 0)
   assert.deepEqual(m.estimate(K), { p75: 100, p90: 100 })
+})
+
+test('ratioTo: the median time ratio over the args that passed on both sides; under 3 such args, or another shard: null', () => {
+  const host = new EtaModel()
+  const boat = new EtaModel()
+  const add = (a: string, h: number | null, b: number | null) => {
+    if (h) host.add({ ...K, argsKey: a }, h, 'reused')
+    if (b) boat.add({ ...K, argsKey: a }, b, 'reused')
+  }
+  add('a', 10, 20)
+  add('b', 100, 250)
+  add('only-host', 5, null)
+  add('only-boat', null, 5)
+  assert.equal(host.ratioTo(boat, K), null)
+  add('c', 30, 90)
+  assert.equal(host.ratioTo(boat, K), 0.4)
+  assert.equal(boat.ratioTo(host, K), 2.5)
+  assert.equal(host.ratioTo(boat, { ...K, shard: 'other' }), null)
 })

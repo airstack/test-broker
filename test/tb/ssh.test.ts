@@ -1575,3 +1575,29 @@ test('ssh wait (#82): a wait that gives up when no Boat size holds the shard any
   assert.equal(t.boat.startsUsed, 0)
   assert.equal((await one).code, 0)
 })
+
+test('ssh wait (#82): times go by the same args: another args\' long runs do not count, one side is scaled to the other, unknown args never wait', async () => {
+  const t = await waitSetup({ host: null, boat: null })
+  const x = t.runs as unknown as { bestSshWait(r: string, su: unknown, s: unknown, k: object, env: string): { t: number; boatSecs: number; runSecs: number } | null; runs: Map<string, unknown> }
+  const key = (argsKey: string) => ({ repo: 'me/app', suite: 'all', shape: 'narrowed', shard: 'a', argsKey })
+  const host = (a: string, s: number) => inside(t).etaOf('ssh-h1').add(key(a), s, 'reused')
+  const boat = (a: string, s: number) => t.runs.eta.add(key(a), s, 'reused')
+  // the host takes half of Boat's time; most runs there are long ones with other args
+  for (const [a, s] of [['p', 500], ['q', 480], ['r', 520]] as const) for (let i = 0; i < 3; i++) { host(a, s); boat(a, s * 2) }
+  // the holder: one pass of 15 s with its args
+  host('short', 15)
+  x.runs.set('r1', { shards: [{ shard: { name: 'a' }, box: 'ssh-h1', etaKey: key('short'), t0: Date.now(), left: false }] })
+  t.runs.pool.setState('ssh-h1', 'busy')
+  inside(t).occupy('ssh-h1', 0, 2, 'r1/a', 8 * 1024)
+  const ask = (a: string) => x.bestSshWait('me/app', t.cfg.suites.all, t.cfg.suites.all.boat!.shards[0], key(a), 'tbx-h1-shared')
+  boat('w', 200)
+  const w = ask('w')!
+  assert.deepEqual([Math.round(w.t), w.runSecs], [15, 100], 'known on Boat only: half of it on the host')
+  host('v', 60)
+  assert.equal(Math.round(ask('v')!.boatSecs), 120 + 40, 'known on the host only: twice that on Boat, and a box start')
+  assert.equal(ask('never-ran'), null)
+  // a holder whose args never passed: when it ends is not known
+  x.runs.set('r1', { shards: [{ shard: { name: 'a' }, box: 'ssh-h1', etaKey: key('new'), t0: Date.now(), left: false }] })
+  assert.equal(ask('w'), null)
+  x.runs.delete('r1')
+})
