@@ -957,23 +957,22 @@ export class BoatRuns implements BoatSide, Runs {
     if (!m) this.sshEta.set(box, (m = new EtaModel()))
     return m
   }
-  /** the shard's time on an ssh host: with its own args there, else theirs on Boat times the host's usual ratio to Boat;
-   *  null: not known (all args of the shard are no guide: they differ by up to 40x) */
+  /**
+   * A shard's time on an ssh host and its p75 on Boat; null: not known. What says most comes first: passes with its own
+   * args on that side, else on the other side by the host's usual ratio to Boat; then the same with all args of the
+   * shard, when their times are close together (EtaModel.known).
+   */
   private hostTime(box: string, k: EtaKey): Estimate | null {
     const m = this.sshEtaOf(box)
-    const own = m.own(k)
-    if (own) return own
-    const boat = this.eta.own(k)
-    const r = boat && m.ratioTo(this.eta, k)
-    return boat && r ? { p75: boat.p75 * r, p90: boat.p90 * r } : null
+    const r = m.ratioTo(this.eta, k)
+    const scaled = (e: Estimate | null) => (e && r ? { p75: e.p75 * r, p90: e.p90 * r } : null)
+    return m.own(k) ?? scaled(this.eta.own(k)) ?? m.known(k) ?? scaled(this.eta.known(k))
   }
-  /** the shard's p75 on Boat: with its own args there, else theirs on this ssh host over its ratio; null: not known */
   private boatTime(box: string, k: EtaKey): number | null {
-    const own = this.eta.own(k)
-    if (own) return own.p75
-    const host = this.sshEtaOf(box).own(k)
-    const r = host && this.sshEtaOf(box).ratioTo(this.eta, k)
-    return host && r ? host.p75 / r : null
+    const m = this.sshEtaOf(box)
+    const r = m.ratioTo(this.eta, k)
+    const scaled = (e: Estimate | null) => (e && r ? e.p75 / r : null)
+    return this.eta.own(k)?.p75 ?? scaled(m.own(k)) ?? this.eta.known(k)?.p75 ?? scaled(m.known(k))
   }
   /** learn the hosts' times from runs.db */
   private loadSshEta(db: RunsDb, since: number) {
@@ -995,7 +994,7 @@ export class BoatRuns implements BoatSide, Runs {
   /**
    * The ssh host to wait for (#82), no claim taken: with ssh.maxWaitSec, the busy host that should end `s` first, when
    * that is no later than Boat would (its own time there, and a box start when no box is idle). Both times come from
-   * passes with the same args (hostTime, boatTime): with none on either side there is no wait. One shard waits per
+   * passes of the shard (hostTime, boatTime): not known on either side, there is no wait. One shard waits per
    * host. Null: no wait.
    */
   private bestSshWait(repo: string, suite: Suite, s: BoatShard, key: EtaKey, env: string, taken: Set<string> = new Set()): { box: string; t: number; boatSecs: number; runSecs: number } | null {
@@ -1008,7 +1007,7 @@ export class BoatRuns implements BoatSide, Runs {
     const gate = this.lastGate.get(env)
     const idle = this.pool.boxes().some((b) => b.env === env && b.state === 'idle' && sizes.includes(b.size) && (!gate || gate.allow(b)) && (SIZE_UNITS[b.size] ?? 0) >= boxUnits(s) && usable(b, this.boxCtx()) && !this.isNotReady(b.name) && !this.stealHigh(b.name) && !this.isSlow(b.name))
     const start = idle ? 0 : this.eta.startCost(key)
-    let best: { box: string; t: number; end: number; boatSecs: number } | null = null
+    let best: { box: string; t: number; end: number; boatSecs: number; runSecs: number } | null = null
     for (const b of this.pool.boxes()) {
       if (!isSshRow(b) || b.state !== 'busy' || !this.occ.has(b.name) || this.claims.has(b.name) || taken.has(b.name)) continue
       // a slow host is no host to wait for
@@ -1018,9 +1017,9 @@ export class BoatRuns implements BoatSide, Runs {
       const t = this.freeAt(b.name, s)
       if (!est || boat == null || t == null || t > max) continue
       const end = t + est.p75
-      if (end <= boat + start && (!best || end < best.end)) best = { box: b.name, t, end, boatSecs: boat + start }
+      if (end <= boat + start && (!best || end < best.end)) best = { box: b.name, t, end, boatSecs: boat + start, runSecs: est.p75 }
     }
-    return best && { box: best.box, t: best.t, boatSecs: best.boatSecs, runSecs: best.end - best.t }
+    return best && { box: best.box, t: best.t, boatSecs: best.boatSecs, runSecs: best.runSecs }
   }
 
   /** A pick that waits for an ssh host, with a claim on it (bestSshWait); null: no wait. */

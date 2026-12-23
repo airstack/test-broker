@@ -90,3 +90,17 @@ test('ratioTo: the median time ratio over the args that passed on both sides; un
   assert.equal(boat.ratioTo(host, K), 2.5)
   assert.equal(host.ratioTo(boat, { ...K, shard: 'other' }), null)
 })
+
+test('known: own args, else all args when their times are close together (5 or more, p90 at most 2 x p25); else null', () => {
+  const m = new EtaModel()
+  const add = (a: string, ...secs: number[]) => secs.forEach((s) => m.add({ ...K, argsKey: a }, s, 'reused'))
+  add('a', 100, 110)
+  add('b', 120, 190)
+  assert.equal(m.known(K), null, '4 passes')
+  add('c', 200)
+  assert.deepEqual(m.known(K), { p75: 190, p90: 200 }, 'p25 110, p90 200')
+  add('d', 13, 500)
+  assert.equal(m.known(K), null, 'too far apart')
+  assert.deepEqual(m.known({ ...K, argsKey: 'd' }), { p75: 500, p90: 500 }, 'its own args count all the same')
+  assert.ok(m.estimate(K), 'estimate still gives its best guess')
+})
