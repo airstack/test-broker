@@ -49,6 +49,12 @@ export type SpeedConfig = {
   stealAgeMin: number
   /** the fewest busy + steal ticks (1/100 s of one CPU) that make a sample: an idle box shows no steal */
   stealMinTicks: number
+  /** a shard on a Boat box with CPU steal at or above this % in 2 checks in a row moves to a free ssh host (#99); 0: never */
+  stealMovePct: number
+  /** only in the shard's first minutes: later, starting again costs more than it saves */
+  stealMoveWithinMin: number
+  /** seconds between two checks */
+  stealCheckSec: number
   /** slow disk (#53): a probe disk score at or above this (the median of the box's last 3 probes ÷ its peers'), over 2
    *  probes or more, with IO pressure at or above diskIoPct, makes a box slow */
   diskSlowAt: number
@@ -62,7 +68,7 @@ export type SpeedConfig = {
   timeoutFails: number
   timeoutWindowMin: number
 }
-export const SPEED_DEFAULTS: SpeedConfig = { mode: 'retire', slowAt: 1.4, clearAt: 1.25, minSamples: 10, window: 40, ageHours: 24, nearHours: 12, minSecs: 20, retireAfterMin: 120, maxRetirePerDay: 2, probeEveryMin: 30, probeIdleSec: 60, probeCpuMb: 2048, probeDiskMb: 256, probeTimeoutSec: 90, probeMinFreeGb: 3, stealSlowPct: 15, stealClearPct: 8, stealAgeMin: 60, stealMinTicks: 300, diskSlowAt: 2, diskClearAt: 1.5, diskIoPct: 5, timeoutFails: 3, timeoutWindowMin: 120 }
+export const SPEED_DEFAULTS: SpeedConfig = { mode: 'retire', slowAt: 1.4, clearAt: 1.25, minSamples: 10, window: 40, ageHours: 24, nearHours: 12, minSecs: 20, retireAfterMin: 120, maxRetirePerDay: 2, probeEveryMin: 30, probeIdleSec: 60, probeCpuMb: 2048, probeDiskMb: 256, probeTimeoutSec: 90, probeMinFreeGb: 3, stealSlowPct: 15, stealClearPct: 8, stealAgeMin: 60, stealMinTicks: 300, stealMovePct: 40, stealMoveWithinMin: 10, stealCheckSec: 60, diskSlowAt: 2, diskClearAt: 1.5, diskIoPct: 5, timeoutFails: 3, timeoutWindowMin: 120 }
 
 /** last: the start time of its newest scored shard */
 export type BoxScore = { score: number; samples: number; last: number }

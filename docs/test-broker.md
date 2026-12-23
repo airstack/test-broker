@@ -623,7 +623,16 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   over the shard, and a timeout in its output (<line>)`, and the shard runs again on another box (the receipt names
   it). Packed shards that fail this way within `boat.infraFailWindowSec` (30 s) count as one charge (#38). A
   failure with no timeout, or a timeout at low steal, stays the tests'. `test-broker box list` shows each box's newest
-  steal. `speed.mode` `off` ignores steal. Samples live in memory: a daemon restart forgets them.
+  steal.
+  **While a shard runs on a Boat box** (issue 99) the broker reads the box's ticks every `stealCheckSec` (60) s, with
+  an exec of its own (the shard's output and its hang timer are not touched). At `stealMovePct` (40) % or more in 2
+  checks in a row, in the shard's first `stealMoveWithinMin` (10) min, and with room for it on an ssh host that is not
+  slow, the broker claims that place, stops the shard and runs it again there. It never starts or uses a Boat box for
+  this, moves a shard at most once (not one that already ran again), and gives the time on the first box back to the
+  suite's `maxSec`. With no room it checks again until the time is over. The box is not charged, but gets no new
+  shards while its steal is high. The receipt and `usage --runs --json` (`rerun`) say why. `stealMovePct` `0` turns
+  it off. Seen 2026-12-22: shards at 48% steal ran 850-880 s to a timeout, then passed on an ssh host in 200 s.
+  `speed.mode` `off` ignores steal. Samples live in memory: a daemon restart forgets them.
 - **Slow disk and repeated timeouts** (issue 53): a box's disk got slow under load for hours (disk 3-6× its peers,
   IO pressure 9-37%). Its whole-tree scan tests timed out on 4 runs in a row, and the run score stayed normal: it
   counts only passing shards. Two more signals make a box **slow** (placement takes it last; `avoidSlow` suites never

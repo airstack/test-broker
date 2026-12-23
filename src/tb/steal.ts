@@ -8,6 +8,8 @@
 // speed.stealSlowPct the box is slow (placement takes it last; retire may drain it); once slow, it clears below
 // speed.stealClearPct. A shard that failed with a timeout in its output while its own steal was at or above
 // stealSlowPct is a box fault: the box is charged and the shard runs again on another box.
+// While a shard runs on a Boat box its steal is read too (#99, StealWatch): high in 2 checks in a row early in the
+// shard, and an ssh host free, it is stopped and runs again there.
 
 /** the wrapper's steal line (the last one in the output); not anchored at the start: a background process may have
  *  left a partial line before it */
@@ -24,6 +26,37 @@ export function parseStealLine(out: string): { pct: number; ticks: number; secs:
   const ticks = Number(last[4])
   if (!Number.isFinite(pct) || !Number.isFinite(ticks)) return null
   return { pct, ticks, secs: Number(last[2]) }
+}
+
+/** Prints the box's CPU ticks so far, `cib-ticks <busy> <steal>` (busy as in cib-wrap.sh's cpu_ticks). */
+export const TICKS_COMMAND = `awk '$1 == "cpu" { printf "cib-ticks %.0f %.0f\\n", $2 + $3 + $4 + $7 + $8, $9; exit }' /proc/stat`
+
+export type Ticks = { busy: number; steal: number }
+export function parseTicks(out: string): Ticks | null {
+  const m = /^cib-ticks (\d+) (\d+)$/m.exec(out)
+  return m ? { busy: Number(m[1]), steal: Number(m[2]) } : null
+}
+
+/**
+ * Steal while a shard runs (#99): each reading is compared with the one before it. `high` counts the checks in a row
+ * at or above `pct`; a check with fewer than `minTicks` ticks, or a failed reading, starts the count again.
+ */
+export class StealWatch {
+  private last: Ticks | null = null
+  /** the steal (%) of each check in the present row of high ones, oldest first */
+  high: number[] = []
+  /** the newest check's ticks */
+  ticks = 0
+
+  feed(t: Ticks | null, pct: number, minTicks: number): void {
+    const was = this.last
+    this.last = t
+    const busy = t && was ? t.busy - was.busy : -1
+    const steal = t && was ? t.steal - was.steal : -1
+    this.ticks = busy + steal
+    if (busy < 0 || steal < 0 || this.ticks < Math.max(1, minTicks) || (100 * steal) / this.ticks < pct) this.high = []
+    else this.high.push(Math.round((1000 * steal) / this.ticks) / 10)
+  }
 }
 
 /** A timeout in test output: a hook or test that ran out of time ("Hook timed out in 10000ms", "Timeout of 2000ms",

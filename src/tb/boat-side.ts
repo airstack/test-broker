@@ -30,7 +30,7 @@ import { LogSummer } from './logsum.ts'
 import { pruneSeeds, readRunLog, tidyRuns } from './housekeep.ts'
 import { OutagePause } from './outage.ts'
 import { BoatAuth, isUnauthorized } from './boat-auth.ts'
-import { StealTracker, parseStealLine, timeoutLine as findTimeout } from './steal.ts'
+import { StealTracker, StealWatch, TICKS_COMMAND, parseStealLine, parseTicks, timeoutLine as findTimeout } from './steal.ts'
 import { OomLines, oomFault } from './oom.ts'
 import { InstallLines } from './install-fault.ts'
 import { FileTotals } from './file-totals.ts'
@@ -120,6 +120,9 @@ type ShardRun = {
   steal: number | null
   /** its try on a box that failed under it, once it was placed on another box (runs.db and `usage --runs` keep it) */
   rerun: ShardRerun | null
+  /** stopped for CPU steal while it ran (#99): the place on an ssh host already claimed for it. shard() uses it or gives
+   *  it back */
+  stealMove: Pick | null
 }
 
 /** how long a killed shard waits for its first kill's output (the steal line), once the second kill has answered */
@@ -772,7 +775,7 @@ export class BoatRuns implements BoatSide, Runs {
       givenBackSecs: 0,
       shards: shards.map((x) => ({
         shard: x.shard, box: x.box, size: x.size, slot: x.slot, how: x.how, ac: new AbortController(), fetch: new AbortController(), why: null, ready: false, started: false, t0: this.d.now(), log: '', artifacts: null, left: false,
-        etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null, moves: 0, steal: null, rerun: null,
+        etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null, moves: 0, steal: null, rerun: null, stealMove: null,
       })),
     }
     // the units are the run's from now on (a claim served while the run was placed holds its units under the pending name)
@@ -1929,22 +1932,32 @@ export class BoatRuns implements BoatSide, Runs {
    * the repo), once more on another box. The receipt says why.
    */
   private async shard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig; args: string[]; env?: Record<string, string>; maxSec: number }, snap: Promise<{ sha: string; base: string | null; bundle: string | null; branch: string | null; extras: Extra[]; dirty: boolean }>, silentSec: number): Promise<ShardResult> {
-    let first = await this.shardOn(run, s, o, snap, silentSec)
+    let first: ShardResult
+    try {
+      first = await this.shardOn(run, s, o, snap, silentSec)
+    } finally {
+      // cancelled while it was stopped for steal: the place claimed for it goes back
+      if (s.stop) this.dropStealMove(s, o.repo)
+    }
     // its box did not start: placed again, and the try there is its first (#31)
     let startNote: string | null = null
     if (s.startFault) {
       const moved = await this.startAgain(run, s, o, first)
       if (typeof moved !== 'string') return moved
       startNote = moved
-      first = await this.shardOn(run, s, o, snap, silentSec)
+      try {
+        first = await this.shardOn(run, s, o, snap, silentSec)
+      } finally {
+        if (s.stop) this.dropStealMove(s, o.repo)
+      }
     }
     const fault = s.boxFault
     if (!fault) return startNote && first.code === 0 && !first.reason ? { ...first, reason: startNote } : first
     const hung = s.hung
     if (s.ac.signal.aborted) {
-      // a hang is the one killed shard that runs again: a new signal for the new box (a cancel or a run-wide kill sets
-      // s.stop, here or later, and ends it)
-      if (!hung || s.stop) return first
+      // a hang, or a stop for CPU steal, is a killed shard that runs again: a new signal for the new box (a cancel or a
+      // run-wide kill sets s.stop, here or later, and ends it)
+      if (!(hung || s.stealMove) || s.stop) return first
       s.ac = new AbortController()
       s.why = null
       s.hung = false
@@ -2168,10 +2181,77 @@ export class BoatRuns implements BoatSide, Runs {
     return st ? `; the box's newest CPU steal: ${st.pct}% (${st.src}, ${Math.round((this.d.now() - st.t) / 60_000)} min ago)` : ''
   }
 
+  /** give back the place claimed for a shard stopped for steal, when it will not run there */
+  private dropStealMove(s: ShardRun, repo: string) {
+    const p = s.stealMove
+    s.stealMove = null
+    if (p) this.undoSsh([p], repo)
+  }
+
+  /**
+   * CPU steal while a shard runs on a Boat box (#99): judged only at its end, a shard stayed on a bad box until its
+   * tests timed out (852 s, then 198 s on another box). The box's ticks are read every stealCheckSec with an exec of
+   * its own, so the shard's output, and with it the hang timer, is not touched. Two checks in a row at or above
+   * stealMovePct in the shard's first stealMoveWithinMin: its place on an ssh host is claimed, then the shard is
+   * stopped and runs again there (shard()). With no free host that is not slow it stays, and is checked again. Never a
+   * Boat box: that could start one. Once per shard: not one that already ran again. Returns the end of the watch.
+   */
+  private watchSteal(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, id: string): () => void {
+    const suite = o.cfg.suites[run.suite]
+    const on = () => {
+      const c = this.d.cfg.boat.speed
+      return c.mode !== 'off' && c.stealMovePct > 0
+    }
+    if (!on() || this.isSsh(s.box) || s.rerun || !run.ssh || !suite || !this.sshAllowed(o.cfg, suite)) return () => {}
+    const from = s.box
+    const t0 = Date.now()
+    const w = new StealWatch()
+    let timer: NodeJS.Timeout | null = null
+    let ended = false
+    const over = () => ended || s.ac.signal.aborted || !on() || Date.now() - t0 > this.d.cfg.boat.speed.stealMoveWithinMin * 60_000
+    const check = async () => {
+      if (over()) return
+      const r = await this.d.boat.exec(id, TICKS_COMMAND, { timeoutSec: 20 }).catch(() => null)
+      if (over()) return
+      const c = this.d.cfg.boat.speed
+      w.feed(r?.code === 0 ? parseTicks(r.out) : null, c.stealMovePct, c.stealMinTicks)
+      if (w.high.length >= 2) {
+        const [p] = this.placeSsh(o.repo, [s.shard], true, new Set([from, ...run.badStarts]))
+        if (p) {
+          const pct = w.high.at(-1)!
+          s.stealMove = p
+          // the box gets no new shards until a newer sample clears it
+          this.steal.record(from, { pct, ticks: w.ticks, t: this.d.now(), src: 'shard' }, c)
+          s.why = `CPU steal ${w.high.slice(-2).map((x) => `${x}%`).join(' and ')} in 2 checks in a row while the shard ran (${c.stealMovePct}% or more), and ${sshHostName(p.box)} was free`
+          s.ac.abort()
+          return
+        }
+      }
+      next()
+    }
+    const next = () => {
+      timer = setTimeout(() => void check().catch((e) => this.d.log(`run ${run.id}: ${s.shard.name}: steal check: ${(e as Error).message}`)), this.d.cfg.boat.speed.stealCheckSec * 1000)
+      timer.unref?.()
+    }
+    void check().catch((e) => this.d.log(`run ${run.id}: ${s.shard.name}: steal check: ${(e as Error).message}`))
+    return () => {
+      ended = true
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   /** Place a shard again on a box other than `from` (and none that did not start for this run); with `wait` (packing),
    *  a wait for a busy box may be its place (s.wait). Null when it has one, else why not. */
   private async moveShard(run: Run, s: ShardRun, o: { repo: string; cfg: RepoConfig }, from: string, wait?: WaitCtx): Promise<string | null> {
     const suite = o.cfg.suites[run.suite]
+    // stopped for CPU steal (#99): the place claimed before the stop
+    const got = s.stealMove
+    if (got) {
+      s.stealMove = null
+      Object.assign(s, { box: got.box, size: got.size, slot: got.slot, how: got.how, left: false, t0: this.d.now(), moves: s.moves + 1 })
+      this.occupy(got.box, got.slot, s.shard.units, `${run.id}/${s.shard.name}`, s.shard.memMb)
+      return null
+    }
     // a run on ssh hosts: another host first (#42), then Boat
     if (run.ssh && suite && this.sshAllowed(o.cfg, suite)) {
       const [p] = this.placeSsh(o.repo, [s.shard], !!suite.boat?.avoidSlow, new Set([from, ...run.badStarts]))
@@ -2375,6 +2455,8 @@ export class BoatRuns implements BoatSide, Runs {
         const arm = () => {
           if (silent) clearTimeout(silent)
           silent = setTimeout(() => {
+            // already killed (a cancel, a stop for steal): not a hang
+            if (sig.aborted) return
             s.why = `no output for ${silentSec}s`
             s.hung = true
             s.ac.abort()
@@ -2420,6 +2502,7 @@ export class BoatRuns implements BoatSide, Runs {
         let signedOut = false
         // Boat's error that the sandbox is not ready (updating, #26)
         let unready: string | undefined
+        const endWatch = this.watchSteal(run, s, o, boxId)
         try {
           const ex = await this.d.boat.exec(id, cmd, {
             signal: sig,
@@ -2463,6 +2546,7 @@ export class BoatRuns implements BoatSide, Runs {
           code = null
           s.why ??= `exec failed: ${(e as Error).message}`
         } finally {
+          endWatch()
           if (silent) clearTimeout(silent)
           sig.removeEventListener('abort', onAbort)
         }
@@ -2507,6 +2591,16 @@ export class BoatRuns implements BoatSide, Runs {
             const say = `test-broker: ${s.boxFault} on box ${s.box}: the shard runs again on another box, to tell the box from the tests\n`
             s.log += `\n${say}`
             this.emit(run, { t: 'log', shard: name, data: say })
+          }
+          // stopped for CPU steal (#99): it runs again on the ssh host claimed for it (shard()). The box is not charged:
+          // no test failed for it, and it gets no new shards while its steal is high. A cancel meanwhile ends it
+          if (s.stealMove) {
+            if (s.stop) return result(null, s.stop)
+            s.boxFault = s.why!
+            const say = `test-broker: stopped on box ${s.box}: ${s.boxFault}: the shard runs again there\n`
+            s.log += `\n${say}`
+            this.emit(run, { t: 'log', shard: name, data: say })
+            return result(null, s.boxFault)
           }
           // a killed shard (deadline, silence, maxSec) still left its files; a lost box answers nothing, so don't wait on it
           // (a cancel aborts s.fetch: no one is left to read them)

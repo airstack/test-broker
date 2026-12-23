@@ -1,6 +1,7 @@
+import { execFileSync } from 'node:child_process'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { parseStealLine, StealTracker, TIMEOUT_RE, timeoutLine } from '../../src/tb/steal.ts'
+import { parseStealLine, StealTracker, TIMEOUT_RE, timeoutLine, StealWatch, TICKS_COMMAND, parseTicks } from '../../src/tb/steal.ts'
 import { SPEED_DEFAULTS } from '../../src/tb/boxspeed.ts'
 import { parseProbe } from '../../src/tb/probe.ts'
 
@@ -52,4 +53,32 @@ test('parseProbe: probe.steal and probe.stealTicks', () => {
   const r = parseProbe('probe.cpu1 1.2\nprobe.cpuN 1.7\nprobe.steal 23.5\nprobe.stealTicks 800\nprobe.git 1\n')
   assert.equal(r.steal, 23.5)
   assert.equal(r.stealTicks, 800)
+})
+
+test('StealWatch (#99): counts the high checks in a row; a low, tiny, failed or backward reading starts again', () => {
+  const w = new StealWatch()
+  const feed = (busy: number, steal: number) => w.feed({ busy, steal }, 40, 300)
+  feed(1000, 1000)
+  assert.deepEqual(w.high, [], 'the first reading has nothing to compare with')
+  feed(1500, 1500)
+  feed(2100, 1900)
+  assert.deepEqual([w.high, w.ticks], [[50, 40], 1000])
+  feed(3000, 1950)
+  assert.deepEqual(w.high, [], 'low')
+  feed(3500, 2450)
+  feed(3510, 2550)
+  assert.deepEqual(w.high, [], 'too few ticks')
+  feed(4010, 3050)
+  w.feed(null, 40, 300)
+  assert.deepEqual(w.high, [], 'a failed reading')
+  feed(5000, 9000)
+  assert.deepEqual(w.high, [], 'nothing to compare with after it')
+  feed(10, 10)
+  assert.deepEqual(w.high, [], 'the box restarted')
+})
+
+test('TICKS_COMMAND prints this machine\'s ticks; parseTicks reads them, and nothing else', () => {
+  const t = parseTicks(execFileSync('bash', ['-c', TICKS_COMMAND], { encoding: 'utf8' }))
+  assert.ok(t && t.busy > 0 && t.steal >= 0)
+  assert.equal(parseTicks('bash: awk: not found'), null)
 })
