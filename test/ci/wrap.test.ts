@@ -491,6 +491,10 @@ test('--stop (#99): a running script is stopped, said so with its steal, and its
   const g = Number(readFileSync(join(d, 'run.pid'), 'utf8'))
   assert.equal(stopIt(d, home, 'r0.a.1'), 'cib-wrap: not running\n')
   assert.equal(alive(g), true)
+  // a mark left by another attempt does not make the slot's run its own
+  writeFileSync(join(d, 'run.live.r0.a.1'), '')
+  assert.equal(stopIt(d, home, 'r0.a.1'), 'cib-wrap: not running\n')
+  assert.equal(alive(g), true)
   spawnSync('bash', ['-c', 'head -c 50M /dev/zero | sha256sum >/dev/null'])
   assert.match(stopIt(d, home), /^cib-wrap: stopped\ncib-wrap: cpu steal /)
   await ended

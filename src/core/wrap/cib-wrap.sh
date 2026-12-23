@@ -257,7 +257,8 @@ fi
 if [ "${1:-}" = --stop ]; then
   exec 7>"$lockf"
   flock -w 30 7 || exit 1
-  if lf=$(live_file "${2:-}") && [ -e "$lf" ]; then
+  # run.attempt too: kill_group ends what run.pid names, which must be this attempt's
+  if lf=$(live_file "${2:-}") && [ -e "$lf" ] && [ "$(cat "$attf" 2>/dev/null)" = "$2" ]; then
     echo "cib-wrap: stopped"
     if [ -f "$here/run.ticks" ] && read -r b0 s0 at0 < "$here/run.ticks"; then steal_line "$b0 $s0" "$(cpu_ticks)" $(($(date +%s) - at0)); fi
     fence_add "$2"
