@@ -13,6 +13,8 @@ function slot(home: string, n: number, script: string): string {
   writeFileSync(join(d, 'remote.sh'), script)
   return d
 }
+/** run.pid holds its number: the file exists, empty, for a moment before (0 would name this test's own group) */
+const hasPid = (d: string) => existsSync(join(d, 'run.pid')) && Number(readFileSync(join(d, 'run.pid'), 'utf8')) > 0
 const alive = (pgid: number) => {
   try {
     process.kill(-pgid, 0)
@@ -46,7 +48,7 @@ test('--kill on one slot kills only that slot\'s process group (children include
   const w0 = spawn('bash', [join(d0, 'cib-wrap.sh'), 's'], { stdio: 'ignore' })
   const w1 = spawn('bash', [join(d1, 'cib-wrap.sh'), 's'], { stdio: 'ignore' })
   const ended0 = new Promise<number | null>((r) => w0.on('close', r))
-  await until(() => existsSync(join(d0, 'run.pid')) && existsSync(join(d1, 'run.pid')), 'both pid files')
+  await until(() => hasPid(d0) && hasPid(d1), 'both pid files')
   const g0 = Number(readFileSync(join(d0, 'run.pid'), 'utf8'))
   const g1 = Number(readFileSync(join(d1, 'run.pid'), 'utf8'))
   assert.ok(alive(g0) && alive(g1))
@@ -63,7 +65,7 @@ test('a new run first kills the group a lost run left in the slot', async () => 
   const home = tmp()
   const d = slot(home, 0, 'sleep 300 & wait\n')
   const lost = spawn('bash', [join(d, 'cib-wrap.sh'), 's'], { stdio: 'ignore' })
-  await until(() => existsSync(join(d, 'run.pid')), 'pid file')
+  await until(() => hasPid(d), 'pid file')
   const g = Number(readFileSync(join(d, 'run.pid'), 'utf8'))
   writeFileSync(join(d, 'remote.sh'), 'echo second\n')
   const r = spawnSync('bash', [join(d, 'cib-wrap.sh'), 's'], { encoding: 'utf8' })
@@ -129,7 +131,7 @@ test('a wrapper that ends after a new run took the slot leaves the new run and i
   const d = slot(home, 0, `until [ -e "${'$'}{0%/*}/go" ] || [ ! -d "${'$'}{0%/*}" ]; do sleep 0.1; done; exit 0\n`)
   const w = spawn('bash', [join(d, 'cib-wrap.sh'), 'x'], { stdio: 'ignore' })
   const ended = new Promise((res) => w.on('close', res))
-  await until(() => existsSync(join(d, 'run.pid')) && existsSync(join(d, 'run.tok')), 'the run')
+  await until(() => hasPid(d) && existsSync(join(d, 'run.tok')), 'the run')
   // A new run (the retry of a run the broker lost) owns the slot now: its group and token are in run.pid and run.tok.
   // Under load, the lost run's wrapper can reach its end only after that.
   const tok = 'a1b2c3d4e5f60718'
@@ -487,7 +489,7 @@ test('--stop (#99): a running script is stopped, said so with its steal, and its
   const d = slot(home, 0, 'head -c 50M /dev/zero | sha256sum >/dev/null; sleep 300\n')
   const w = spawn('bash', [join(d, 'cib-wrap.sh'), 's'], { stdio: 'ignore', env: wrapEnv(home) })
   const ended = new Promise<number | null>((r) => w.on('close', r))
-  await until(() => existsSync(join(d, 'run.pid')) && existsSync(join(d, 'run.live.r1.a.1')), 'the script to run')
+  await until(() => hasPid(d) && existsSync(join(d, 'run.live.r1.a.1')), 'the script to run')
   const g = Number(readFileSync(join(d, 'run.pid'), 'utf8'))
   assert.equal(stopIt(d, home, 'r0.a.1'), 'cib-wrap: not running\n')
   assert.equal(alive(g), true)
