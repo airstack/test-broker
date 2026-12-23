@@ -1037,3 +1037,280 @@ test('infra exit codes (#100): a host left idle with 2 blocks (a restart before 
   assert.equal(row(t, 'ssh-h1')!.state, 'quarantined')
   assert.match(row(t, 'ssh-h1')!.reason ?? '', /blocked for 2 repos \(a\/app, b\/app\): the host, not the repos/)
 })
+
+// ---- CPU steal while a shard runs on a Boat box (#99)
+
+/** Every host unit is held at the ask, so the shard starts on Boat; `free()` gives the host back. On Boat box n (0: the
+ *  first) the shard runs until it is killed or `boatRun(n)` ends it, and each steal check answers the next of `steal(n)`
+ *  (%; the last one repeats). `checks`: how many checks were answered per box. */
+async function stealSetup(o: { steal: number[]; silentSec?: number; cfg?: (c: MachineConfig) => void; boatRun?: (n: number, checks: () => number) => Promise<{ text: string; code: number }> | null }) {
+  const usage = new RunsDb(':memory:')
+  const t = await setup({ usage, cfg: (c) => { c.boat.speed.stealCheckSec = 0.03; o.cfg?.(c) } })
+  if (o.silentSec) t.cfg.suites.all.boat!.silentSec = o.silentSec
+  const inner = t.runs as unknown as { occupy(box: string, slot: number, units: number, who: string | null, memMb?: number): void; occ: Map<string, unknown> }
+  t.runs.pool.setState('ssh-h1', 'busy')
+  inner.occupy('ssh-h1', 0, 2, 'other/x', 1024)
+  const free = () => {
+    inner.occupy('ssh-h1', 0, 2, null)
+    t.runs.pool.release('ssh-h1', 'me/app')
+  }
+  const ids: string[] = []
+  const checks: number[] = []
+  const reads = { n: 0 }
+  /** box → ends the script that runs there */
+  const running = new Map<string, (code: number) => void>()
+  const ticks = new Map<string, { busy: number; steal: number }>()
+  t.boat.onCommand = (id, cmd, x) => {
+    if (cmd.includes('cib-ticks')) {
+      reads.n++
+      const n = ids.indexOf(id)
+      const k = ticks.get(id) ?? { busy: 1000, steal: 0 }
+      if (ticks.has(id)) {
+        const pct = o.steal[Math.min(checks[n], o.steal.length - 1)]
+        k.steal += pct * 10
+        k.busy += 1000 - pct * 10
+        checks[n]++
+      }
+      ticks.set(id, k)
+      return { code: 0, out: `cib-ticks ${k.busy} ${k.steal}\n` }
+    }
+    if (/cib-wrap\.sh" --(kill|stop)/.test(cmd)) {
+      // as the wrapper: it stops a running script and prints its steal; --stop also says whether it did
+      const end = running.get(id)
+      running.delete(id)
+      end?.(143)
+      const said = !cmd.includes('--stop') ? '' : end ? 'cib-wrap: stopped\n' : 'cib-wrap: not running\n'
+      return { code: 0, out: said + (end ? 'cib-wrap: cpu steal 66.0% of the CPU time the box wanted over 40s (steal 2640 of 4000 ticks)\n' : '') }
+    }
+    if (!cmd.includes('cib-wrap.sh" ')) return undefined
+    const n = ids.push(id) - 1
+    checks.push(0)
+    x.onData?.('started\n')
+    const killed = new Promise<number>((res) => {
+      running.set(id, res)
+      if (x.signal?.aborted) res(143)
+      else x.signal?.addEventListener('abort', () => res(143), { once: true })
+    })
+    const own = o.boatRun?.(n, () => checks[n])
+    return own ? Promise.race([killed, own.then((r) => (x.onData?.(r.text), r.code))]) : killed
+  }
+  return { ...t, usage, free, ids, checks, reads, running, held: () => inner.occ.has('ssh-h1'), shard: () => usage.runsSince(0)[0].shards![0] }
+}
+/** resolves once `n` steal checks were answered */
+const after = async (checks: () => number, n: number, r: { text: string; code: number }) => {
+  await until(() => checks() >= n, `${n} steal checks`)
+  return r
+}
+
+test('steal while it runs (#99): high in 2 checks, no room on the host: it stays; once the host is free it is stopped and passes there', async () => {
+  const t = await stealSetup({ steal: [52, 55] })
+  const done = t.run()
+  await until(() => (t.checks[0] ?? 0) >= 5, 'checks with no free host')
+  assert.equal(t.runs.status().runs[0].shards[0].box, t.runs.pool.boxes().find((b) => b.name !== 'ssh-h1')!.name, 'still on its box')
+  t.free()
+  const r = await done
+  assert.equal(r.code, 0, r.out + r.receipt)
+  const from = t.runs.pool.boxes().find((b) => b.name !== 'ssh-h1')!
+  assert.match(r.receipt, new RegExp(`ran again on ssh-h1 after a box fault on ${from.name}: CPU steal 55% and 55% in 2 checks in a row while the shard ran \\(40% or more\\), and h1 was free`))
+  assert.match(r.out, /on=h1/)
+  const sh = t.shard()
+  assert.deepEqual([sh.box, sh.rerun?.box], ['ssh-h1', from.name])
+  assert.match(sh.rerun!.reason, /^CPU steal 55% and 55%/)
+  assert.equal(sh.rerun!.steal, 66, 'the steal of the whole try, from the kill')
+  assert.equal(from.infraFails, 0, 'the box is not charged')
+  assert.equal(t.runs.stealHigh(from.name), true, 'but it gets no new shards')
+  assert.equal(t.boat.startsUsed, 1, 'no Boat start for the move')
+  assert.equal(t.held(), false, 'the host is free again')
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+})
+
+test('steal while it runs (#99): one high check, or steal under stealMovePct, moves nothing; a test failure there stays one', async () => {
+  for (const steal of [[60, 10], [39]]) {
+    // high, low, high, low … : never 2 in a row
+    const seq = steal.length === 2 ? Array.from({ length: 200 }, (_, i) => steal[i % 2]) : steal
+    const t = await stealSetup({ steal: seq, boatRun: (_n, checks) => after(checks, 6, { text: 'expected 1 to be 2\n', code: 1 }) })
+    const done = t.run()
+    await until(() => t.ids.length === 1, 'the shard on Boat')
+    t.free()
+    const r = await done
+    assert.equal(r.code, 1)
+    assert.doesNotMatch(r.receipt + r.out, /box fault|CPU steal/)
+    assert.equal(t.shard().rerun, undefined)
+  }
+})
+
+test('steal while it runs (#99): stealMovePct 0 or speed.mode off reads no ticks; after stealMoveWithinMin nothing moves', async () => {
+  for (const off of [(c: MachineConfig) => { c.boat.speed.stealMovePct = 0 }, (c: MachineConfig) => { c.boat.speed.mode = 'off' }]) {
+    const t = await stealSetup({ steal: [90], cfg: off, boatRun: () => new Promise((r) => setTimeout(r, 300, { text: 'ok\n', code: 0 })) })
+    const done = t.run()
+    await until(() => t.ids.length === 1, 'the shard on Boat')
+    t.free()
+    assert.equal((await done).code, 0)
+    assert.deepEqual([t.reads.n, t.shard().rerun], [0, undefined], 'not even the first reading')
+  }
+  // the host is free only after the window
+  const t = await stealSetup({ steal: [90], cfg: (c) => { c.boat.speed.stealMoveWithinMin = 0.3 / 60 }, boatRun: () => new Promise((r) => setTimeout(r, 1000, { text: 'ok\n', code: 0 })) })
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  await new Promise((r) => setTimeout(r, 500))
+  t.free()
+  assert.equal((await done).code, 0)
+  assert.ok(t.checks[0] >= 2, 'it was high')
+  assert.equal(t.shard().rerun, undefined)
+})
+
+test('steal while it runs (#99): a shard that already ran again is not moved a second time', async () => {
+  const t = await stealSetup({
+    steal: [90],
+    boatRun: (n) => (n === 0 ? Promise.resolve({ text: 'EIO: i/o error, read\n', code: 1 }) : new Promise((r) => setTimeout(r, 500, { text: 'ok\n', code: 0 }))),
+  })
+  const done = t.run()
+  await until(() => t.ids.length === 2, 'the rerun on a second Boat box')
+  t.free()
+  const r = await done
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.equal(t.checks[1], 0, 'no steal checks on the rerun')
+  assert.match(t.shard().rerun!.reason, /^I\/O fault/)
+  assert.notEqual(t.shard().box, 'ssh-h1')
+})
+
+test('steal while it runs (#99): a cancel while the shard is being stopped ends it, and gives the claimed place back', async () => {
+  const t = await stealSetup({ steal: [70] })
+  const inner = t.boat.onCommand!
+  let kills = 0
+  let letGo!: () => void
+  const gate = new Promise<void>((r) => (letGo = r))
+  t.boat.onCommand = async (id, cmd, x) => {
+    if (!/--(kill|stop)/.test(cmd)) return inner(id, cmd, x)
+    kills++
+    await gate
+    return 0
+  }
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  await until(() => kills > 0, 'the stop')
+  assert.equal(t.held(), true, 'its place is claimed before the stop')
+  t.runs.cancel(t.runs.status().runs[0].id, 'cancelled by the caller')
+  assert.equal(t.held(), false, 'given back at once, not when the kill returns')
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  letGo()
+  const r = await done
+  assert.equal(r.code, 1)
+  assert.match(r.receipt, /cancelled by the caller/)
+  assert.equal(t.held(), false)
+  assert.equal(row(t, 'ssh-h1')!.state, 'idle')
+  assert.equal(t.shard().rerun, undefined)
+})
+
+test('steal while it runs (#99): once the wrapper printed its steal line the result counts: a test failure is not run again', async () => {
+  const line = 'cib-wrap: cpu steal 80.0% of the CPU time the box wanted over 40s (steal 3200 of 4000 ticks)\n'
+  let atLine = 0
+  const t = await stealSetup({ steal: [80], boatRun: () => new Promise((r) => setTimeout(r, 700, { text: '', code: 1 })) })
+  const inner = t.boat.onCommand!
+  t.boat.onCommand = (id, cmd, x) => {
+    const r = inner(id, cmd, x)
+    // the tests failed; the wrapper is still cleaning up
+    if (cmd.includes('cib-wrap.sh" ') && !/--(kill|stop)/.test(cmd))
+      setTimeout(() => {
+        x.onData?.(`expected 1 to be 2\n${line}`)
+        atLine = t.checks[0]
+        t.free()
+      }, 200)
+    return r
+  }
+  const r = await t.run()
+  assert.equal(r.code, 1, r.out + r.receipt)
+  assert.ok(atLine >= 2, 'steal was high before the line')
+  assert.ok(t.checks[0] <= atLine + 1, 'the checks ended with it')
+  assert.equal(t.shard().rerun, undefined)
+  assert.doesNotMatch(r.out, /stopped on box/)
+})
+
+test('steal while it runs (#99): a retry after a lost connection does not start the time window again', async () => {
+  let n = 0
+  const t = await stealSetup({
+    steal: [90], cfg: (c) => { c.boat.speed.stealMoveWithinMin = 0.4 / 60 },
+    boatRun: () => new Promise((r) => setTimeout(r, 500, n++ === 0 ? { text: '', code: 255 } : { text: 'ok\n', code: 0 })),
+  })
+  const done = t.run()
+  await until(() => n === 2, 'the retry on the same box')
+  t.free()
+  const r = await done
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.equal(new Set(t.ids).size, 1)
+  assert.equal(t.shard().rerun, undefined)
+})
+
+test('steal while it runs (#99): the script ended just before the stop reached the box: its failure counts, and the claimed place goes back', async () => {
+  let end!: (r: { text: string; code: number }) => void
+  const t = await stealSetup({ steal: [80], boatRun: () => new Promise((r) => (end = r)) })
+  const inner = t.boat.onCommand!
+  let kills = 0
+  t.boat.onCommand = (id, cmd, x) => {
+    if (cmd.includes('--stop') && ++kills === 1) {
+      assert.equal(t.held(), true, 'claimed first')
+      // the script has ended: the kill finds nothing to stop; the wrapper's exec returns a little later
+      t.running.delete(id)
+      setTimeout(() => end({ text: 'expected 1 to be 2\n', code: 1 }), 100)
+    }
+    return inner(id, cmd, x)
+  }
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  const r = await done
+  assert.ok(kills >= 1, 'a stop was tried')
+  assert.equal(r.code, 1, r.out + r.receipt)
+  assert.match(r.out, /expected 1 to be 2/)
+  assert.doesNotMatch(r.out + r.receipt, /stopped on box|box fault/)
+  assert.deepEqual([t.shard().rerun, t.ids.length, t.held(), row(t, 'ssh-h1')!.state], [undefined, 1, false, 'idle'])
+})
+
+test('steal while it runs (#99): a stop that found the script not started yet changes nothing; the next check stops it', async () => {
+  const t = await stealSetup({ steal: [80] })
+  const inner = t.boat.onCommand!
+  let stops = 0
+  t.boat.onCommand = (id, cmd, x) => (cmd.includes('--stop') && ++stops === 1 ? { code: 0, out: 'cib-wrap: not running\n' } : inner(id, cmd, x))
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  const r = await done
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.equal(stops, 2)
+  assert.match(r.out, /on=h1/)
+  assert.equal(t.held(), false)
+})
+
+test('steal while it runs (#99): a stop with no answer moves the shard: its result would say nothing', async () => {
+  const t = await stealSetup({ steal: [80] })
+  const inner = t.boat.onCommand!
+  t.boat.onCommand = (id, cmd, x) => (cmd.includes('--stop') ? { code: 255, out: '' } : inner(id, cmd, x))
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  const r = await done
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.out, /on=h1/)
+  assert.equal(t.held(), false)
+})
+
+test('steal while it runs (#99): silence that runs out during a stop that changes nothing is still a hang', async () => {
+  // only the first two checks see high steal: one stop is tried
+  const t = await stealSetup({ steal: [80, 80, 1], silentSec: 4 })
+  const inner = t.boat.onCommand!
+  let stops = 0
+  t.boat.onCommand = async (id, cmd, x) => {
+    if (!cmd.includes('--stop')) return inner(id, cmd, x)
+    stops++
+    await new Promise((r) => setTimeout(r, 4600))
+    return { code: 0, out: 'cib-wrap: not running\n' }
+  }
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  const r = await done
+  assert.equal(stops, 1)
+  assert.match(r.receipt, /no output for 4s \(a hang\)/)
+  assert.equal(r.code, 0, r.out + r.receipt)
+})

@@ -32,3 +32,19 @@ test('file totals: a file that failed to load (no "k failed" part) is a failed f
   assert.deepEqual(f.result(), { files: 3, failedFiles: ['src/broken.test.ts'], tests: { passed: 4, failed: 0, skipped: 0 } })
   assert.match(f.summary()!, /: 0 failed, 4 passed, 0 skipped; failed in: src\/broken\.test\.ts\./)
 })
+
+test('file totals (#97): the remote script\'s `cib: test files: <n>` gives how many files did not run; the newest line counts', () => {
+  const f = new FileTotals()
+  f.feed('cib: test files: 9\n\x1b[2mcib: test fi')
+  f.feed('les: 240\x1b[22m\r\n')
+  assert.equal(f.summary(), '0 test file(s) finished before the cut (of 240; 240 not run). The files not yet finished did not run to the end')
+  f.feed(' ✓ src/a.test.ts (6 tests) 5ms\n ❯ src/b.test.ts (3 tests | 1 failed) 5ms\n')
+  assert.match(f.summary()!, /^2 test file\(s\) finished before the cut \(of 240; 238 not run\): 1 failed, 8 passed, 0 skipped; failed in: src\/b\.test\.ts\./)
+  // a total under the files that finished is not the shard's: the text as with no total
+  f.feed('cib: test files: 1\n')
+  assert.match(f.summary()!, /^2 test file\(s\) finished before the cut: 1 failed/)
+  // only the line itself, not text that has it
+  const g = new FileTotals()
+  g.feed('echo "cib: test files: 5"\ncib: test files: many\ncib: test files: 0\n')
+  assert.equal(g.summary(), null)
+})

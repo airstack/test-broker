@@ -54,6 +54,10 @@ export type SlotShare = { units: number; cpus: number; cpuset: string; memMb: nu
 export const killCommand = (slot: number, fence?: string) =>
   `[ -f "$HOME/cib/${slot}/cib-wrap.sh" ] && bash "$HOME/cib/${slot}/cib-wrap.sh" --kill${fence ? ` --fence ${q(fence)}` : ''}; true`
 
+/** Stop an attempt only while its script runs (cib-wrap.sh --stop): prints `cib-wrap: stopped`, or `cib-wrap: not
+ *  running` when it changed nothing. */
+export const stopCommand = (slot: number, attempt: string) => `bash "$HOME/cib/${slot}/cib-wrap.sh" --stop ${q(attempt)}`
+
 /** Tar the profile's artifact paths that exist in the slot's worktree; prints the archive size, exit 3 = none. An
  *  earlier job's tarball is removed first, so it can never be downloaded as this one's. tar's exit 1 ("file changed
  *  as we read it") still made an archive: it is kept. */
