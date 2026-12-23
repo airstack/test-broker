@@ -221,7 +221,12 @@ export type UsageReport = {
 export type ShardView = {
   name: string; code: number | null; provider: string; host: string | null; box: string; size: string; units: number; memMb: number
   secs: number | null; peakRamMb: number | null; cpuMean: number | null; cpuP95: number | null; how: string | null
-  waitSecs: number | null; waitGaveUp: boolean; log: LogSummary | null
+  waitSecs: number | null; waitGaveUp: boolean
+  /** CPU steal (%) on `box` while the shard ran there; null: not measured */
+  cpuSteal: number | null
+  /** the shard ran again after a box fault: its first try; null: it did not. The other fields are the last try's */
+  rerun: { box: string; provider: string; host: string; how: string; secs: number | null; cpuSteal: number | null; reason: string } | null
+  log: LogSummary | null
 }
 /** one run as `test-broker usage --runs --json` gives it */
 export type UsageRunView = {
@@ -252,8 +257,8 @@ function hostProvider(cfg: MachineConfig, host: string): string {
   const h = cfg.ssh.hosts.find((x) => x.name === host)
   return h ? sshProviderId(h) : host
 }
-const shardHost = (s: UsageShard) => (s.kind === 'ssh' ? (s.host ?? sshHostName(s.box) ?? s.box) : null)
-const shardProvider = (cfg: MachineConfig, s: UsageShard) => (s.kind === 'ssh' ? hostProvider(cfg, shardHost(s)!) : 'boat')
+const shardHost = (s: Pick<UsageShard, 'box' | 'kind' | 'host'>) => (s.kind === 'ssh' ? (s.host ?? sshHostName(s.box) ?? s.box) : null)
+const shardProvider = (cfg: MachineConfig, s: Pick<UsageShard, 'box' | 'kind' | 'host'>) => (s.kind === 'ssh' ? hostProvider(cfg, shardHost(s)!) : 'boat')
 const eventProvider = (cfg: MachineConfig, e: BoxEventRow) => (isSshRow(e) ? hostProvider(cfg, sshHostName(e.box) ?? e.box) : 'boat')
 
 /** why a run went where it did, as a code (open enum); null on a remote run */
@@ -300,7 +305,9 @@ export function runView(r: UsageRun, cfg: MachineConfig = MACHINE_DEFAULTS): Usa
     shards: (r.shards ?? []).map((x) => ({
       name: x.name, code: x.code, provider: shardProvider(cfg, x), host: shardHost(x) ?? x.box, box: x.box, size: x.size, units: x.units, memMb: x.memMb,
       secs: x.secs, peakRamMb: x.peakRamMb ?? null, cpuMean: x.cpuMean ?? null, cpuP95: x.cpuP95 ?? null, how: x.how ?? null,
-      waitSecs: x.waitSecs ?? null, waitGaveUp: !!x.waitGaveUp, log: x.log ?? null,
+      waitSecs: x.waitSecs ?? null, waitGaveUp: !!x.waitGaveUp, cpuSteal: x.steal ?? null,
+      rerun: x.rerun ? { box: x.rerun.box, provider: shardProvider(cfg, x.rerun), host: shardHost(x.rerun) ?? x.rerun.box, how: x.rerun.how, secs: x.rerun.secs, cpuSteal: x.rerun.steal ?? null, reason: x.rerun.reason } : null,
+      log: x.log ?? null,
     })),
   }
 }

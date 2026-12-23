@@ -118,7 +118,12 @@ and to are inclusive UTC days, a window's end is exclusive; details objects are 
     checks[] { name, mode (log | advise), message }, advised, confirm
     providers[] { id, shards, busyHours, billedUnits } (a run split over providers lists each)
     shards[] { name, code, provider, host, box, size, units, memMb, secs, peakRamMb, cpuMean, cpuP95, how (reused |
-      shared | resumed | created | ssh | wait), waitSecs (it waited for a busy box), waitGaveUp, log }
+      shared | resumed | created | ssh | wait), waitSecs (it waited for a busy box), waitGaveUp,
+      cpuSteal (% of the CPU time the box wanted that its VM host gave to others while the shard ran; null: not
+      measured), rerun, log }
+      rerun: null, or the first try of a shard that ran again on another box after a box fault: { box, provider, host,
+        how, secs (on that box, uploads included), cpuSteal, reason }. The shard's box, how, code, secs and
+        cpuSteal, and the run's cpuMin and busyHours, are the last try's only; log covers both tries
       log: its output in short, kept after the log file is compressed or deleted: { bytes, lines, phases[] { name,
         secs } (the remote script's timed steps), tests { passed, failed, skipped } or null, failing[] (test
         names, at most 20), sources[] { source, bytes } (vitest console blocks by file, biggest first, and "(rest)") }

@@ -448,8 +448,11 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
     ran tests, the same for every provider.
   - `runs[]`: `where` (`remote`, `local`, `advised`), `whereReason` (a code) and `whereMessage`, `providers[]` (a run
     split over Boat and an ssh host lists both), `checks[]`, and `shards[]` with `provider`, `host`, `box`, `code`,
-    the `resources:` numbers, `how` (reused, shared, resumed, created, ssh), `waitSecs`, `waitGaveUp` and `log`: its
-    output in short, built as it streams in and kept after the log file is gone: `bytes`, `lines`, `phases` (the
+    the `resources:` numbers, `how` (reused, shared, resumed, created, ssh), `waitSecs`, `waitGaveUp`,
+    `cpuSteal` (% over the shard, a cancelled one too; `null`: not measured, or the run missed its start deadline), `rerun` (`null`, or the first try of a
+    shard that ran again after a box fault: `box`, `provider`, `host`, `how`, `secs`, `cpuSteal`, `reason`; the
+    shard's `box`, `how`, `code`, `secs` and `cpuSteal`, and the run's `cpuMin` and `busyHours`, are the last try's
+    only; `log` covers both tries) and `log`: its output in short, built as it streams in and kept after the log file is gone: `bytes`, `lines`, `phases` (the
     remote script's `=== [Ns] <step>` lines: each step's seconds), `tests` (the last count line of vitest, pytest or
     Playwright), `failing` (up to 20 test names) and `sources` (bytes per vitest console block file, the 5 biggest
     and the rest: a noisy test file shows here).

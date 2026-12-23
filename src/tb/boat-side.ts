@@ -13,7 +13,7 @@ import type { BoxRow } from '../core/boxes-db.ts'
 import { allSlotsInstallResetCommand, artifactsCommand, killCommand, remoteCommand, seedProbeCommand, slotInstallResetCommand, type SlotShare } from '../core/boat-commands.ts'
 import { repoDir } from '../core/mirror.ts'
 import { failReason, summarize, type ShardResult } from '../core/summary.ts'
-import type { RunsDb, UsageRun, UsageShard } from './runs-db.ts'
+import type { RunsDb, UsageRun, ShardRerun, UsageShard } from './runs-db.ts'
 import { parseResources, shardPlanHours } from './usage.ts'
 import { gitInfo } from './broker.ts'
 import { WRAP_SCRIPT_PATH } from './paths.ts'
@@ -116,7 +116,14 @@ type ShardRun = {
   /** how many times it was placed again (a box fault, or a box that did not start); a start deadline armed for one
    *  placement does not judge the next */
   moves: number
+  /** CPU steal (%) on its box while it ran there: the wrapper's line, or the kill's over the run so far; null: none */
+  steal: number | null
+  /** its try on a box that failed under it, once it was placed on another box (runs.db and `usage --runs` keep it) */
+  rerun: ShardRerun | null
 }
+
+/** how long a killed shard waits for its first kill's output (the steal line), once the second kill has answered */
+const KILL_OUT_MS = 5_000
 
 /** how long a box Boat said was not ready (updating, #26) gets no new shards */
 export const NOT_READY_HOLD_MS = 10 * 60_000
@@ -765,7 +772,7 @@ export class BoatRuns implements BoatSide, Runs {
       givenBackSecs: 0,
       shards: shards.map((x) => ({
         shard: x.shard, box: x.box, size: x.size, slot: x.slot, how: x.how, ac: new AbortController(), fetch: new AbortController(), why: null, ready: false, started: false, t0: this.d.now(), log: '', artifacts: null, left: false,
-        etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null, moves: 0,
+        etaKey: key(x.shard), wait: x.wait ?? null, waitedSecs: null, waitGaveUp: false, sum: new LogSummer(), boxFault: null, hung: false, stop: null, moves: 0, steal: null, rerun: null,
       })),
     }
     // the units are the run's from now on (a claim served while the run was placed holds its units under the pending name)
@@ -1607,6 +1614,7 @@ export class BoatRuns implements BoatSide, Runs {
       secs: r ? r.secs : null, code: r ? r.code : null, started: s.started, ...(r ? parseResources(r.log) : {}),
       argsKey: s.etaKey.argsKey, ...(s.waitedSecs != null ? { waitSecs: s.waitedSecs } : {}), ...(s.waitGaveUp ? { waitGaveUp: true } : {}),
       ...(r && s.started ? { log: summary(s.sum) } : {}),
+      ...(s.steal != null ? { steal: s.steal } : {}), ...(s.rerun ? { rerun: s.rerun } : {}),
       ...(this.isSsh(s.box) ? { kind: 'ssh' as const, host: sshHostName(s.box)! } : {}),
     }
   }
@@ -1945,6 +1953,10 @@ export class BoatRuns implements BoatSide, Runs {
     }
     const from = s.box
     const name = s.shard.name
+    const tried: ShardRerun = {
+      box: from, how: s.how, secs: first.secs ?? null, reason: fault, ...(s.steal != null ? { steal: s.steal } : {}),
+      ...(this.isSsh(from) ? { kind: 'ssh' as const, host: sshHostName(from)! } : {}),
+    }
     const why = await this.moveShard(run, s, o, from)
     if (why) {
       // a cancel or a run-wide kill while it was placed again says nothing about the box
@@ -1965,6 +1977,7 @@ export class BoatRuns implements BoatSide, Runs {
     this.emit(run, { t: 'log', shard: name, data: `test-broker: ${say}\n` })
     s.boxFault = null
     s.notReady = false
+    s.rerun = tried
     const second = await this.shardOn(run, s, o, snap, silentSec)
     if (hung) this.hangVerdict(run, from, name, silentSec, second.code !== null && !s.boxFault, !!s.boxFault && s.hung)
     if (s.boxFault) return { ...second, reason: `box fault on ${from} (${fault}), and again on ${s.box} (${s.boxFault})${second.infra ? '' : ': it may be the tests, not the boxes'}` }
@@ -2265,6 +2278,8 @@ export class BoatRuns implements BoatSide, Runs {
     let id: string | null = null
     let ran = false
     let seeded = false
+    // this box's own: never the steal of the box it ran on before
+    s.steal = null
     try {
       if (s.wait) {
         const got = await this.waitForBox(run, s, o)
@@ -2459,6 +2474,12 @@ export class BoatRuns implements BoatSide, Runs {
           // the exec, or the kill after it, found the sandbox not ready (Boat updates it, #26): a retry on this box fails
           // at once, so not on this box, and the box is not charged
           unready ??= killed?.notReady
+          // a killed shard's steal (a cancel, maxSec, a hang) over the run so far: the kill that got the slot's lock
+          // first printed it. That kill is done by now, or its answer is stuck: a short wait only
+          let seen = parseStealLine(killed?.out ?? '')
+          if (!seen && sig.aborted && killOut) seen = parseStealLine(await Promise.race([killOut as Promise<string>, new Promise<string>((r) => setTimeout(r, KILL_OUT_MS, '').unref())]))
+          seen ??= st as ReturnType<typeof parseStealLine>
+          s.steal = seen?.pct ?? null
           if (!sig.aborted && !signedOut && unready) return notReady(unready)
           if (!sig.aborted) this.pool.charge(s.box, code === 255 ? 'connection lost (exit 255)' : 'no exit status')
           // an ssh host's connection went (ssh's exit 255): a box fault, so the shard runs again on another host or on
@@ -2481,7 +2502,6 @@ export class BoatRuns implements BoatSide, Runs {
           // which tells a box that hangs from tests that hang. The kill's steal line (the run so far) is a sample
           if (sig.aborted && s.hung && !s.stop) {
             const sc = this.d.cfg.boat.speed
-            const seen = parseStealLine((await (killOut as Promise<string> | null)) ?? '') ?? (st as ReturnType<typeof parseStealLine>)
             if (seen && sc.mode !== 'off') this.steal.record(s.box, { pct: seen.pct, ticks: seen.ticks, t: this.d.now(), src: 'shard' }, sc)
             s.boxFault = `no output for ${silentSec}s (a hang)${this.stealNote(s.box)}`
             const say = `test-broker: ${s.boxFault} on box ${s.box}: the shard runs again on another box, to tell the box from the tests\n`
@@ -2523,6 +2543,7 @@ export class BoatRuns implements BoatSide, Runs {
         const sc = this.d.cfg.boat.speed
         timeoutLine ??= findTimeout(partial)
         st = parseStealLine(partial) ?? st
+        s.steal = st?.pct ?? null
         const stealKept = !!st && sc.mode !== 'off' && this.steal.record(s.box, { pct: st.pct, ticks: st.ticks, t: this.d.now(), src: 'shard' }, sc)
         const stealHigh = stealKept && st!.pct >= sc.stealSlowPct
         if (stealHigh && this.flags.slowSince(s.box) == null) this.d.log(`box ${s.box}: CPU steal ${st!.pct}% over ${name} of run ${run.id} (the VM's host took that share of the CPU time the box wanted)`)
