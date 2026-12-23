@@ -63,7 +63,10 @@ test('every place that decides whether a box takes a shard, a probe or a recheck
   // the site → how it asks: usable or recheckUsable itself, or the box rules (which ask usable)
   const sites: Record<string, RegExp> = {
     boxRules: /usable\(b, this\.boxCtx\(\), \{ byState: false \}\)/, // Boat placement, and through it the warm pool's replenish
-    placeSsh: /!usable\(b, this\.boxCtx\(\)\)/,
+    sshTakes: /!usable\(b, this\.boxCtx\(\)\)/, // an ssh host, for a shard now or one that waits
+    placeSsh: /!this\.sshTakes\(b, repo, suite\.name, strict\)/,
+    bestSshWait: /!this\.sshTakes\(b, repo, suite\.name, true\)/,
+    waitSsh: /allow: \(b\) => this\.sshTakes\(b, repo, suite\.name, true\)/, // the claim's filter: asked again when it is served
     peek: /this\.boxRules\(gate, o\.suite\)/, // the shared-box test reads the boxes the rules let through
     probeable: /usable\(b, this\.boxCtx\(\)\)/,
     recheckable: /recheckUsable\(b, this\.boxCtx\(\)\)/,

@@ -129,6 +129,26 @@ test('no free box and no room (every other box busy): the answer says why at onc
   assert.deepEqual(t.runs.pool.boxes().map((b) => b.name), [o.name])
 })
 
+test('a server that stops while an ask finds too few boxes makes none for the next ask', async () => {
+  for (const at of ['before', 'during']) {
+    const t = setup()
+    idleBoxes(t, 1)
+    await t.runs.pool.reconcile()
+    const x = t.runs as unknown as { replenish(env: string, repo: string, want: Map<string, number>): void; stopping: boolean }
+    const place = t.runs.pool.place.bind(t.runs.pool)
+    t.runs.pool.place = async (o) => {
+      const p = await place(o)
+      x.stopping = true
+      return p
+    }
+    x.stopping = at === 'before'
+    x.replenish('tbx-h1-shared', 'me/app', new Map([['default', 2]]))
+    await t.runs.idle()
+    assert.equal(t.boat.startsUsed, 0, at)
+    assert.deepEqual(t.runs.pool.boxes().map((b) => b.state), ['idle'], at)
+  }
+})
+
 test('one of two boxes free: the run reuses it and creates only the missing one', async () => {
   const t = setup()
   idleBoxes(t, 1)

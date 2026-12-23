@@ -901,6 +901,7 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `mode` | `off` (default): no host is used. `trial`: only a share of the runs puts its shards on the hosts first; the rest run on Boat as before. `on`: every run puts its shards on the hosts first, then on Boat. |
 | `trialShare` | `trial`: the share of runs (0-1, default 0.2) that use the hosts, spread evenly (0.2: every 5th run). |
 | `minFreeGb` | a shard does not start on a host with less free disk in the home (default 10). It goes to another host or Boat. |
+| `maxWaitSec` | a shard with no room on the hosts waits up to this long for a busy one (default 0: no wait, it goes to Boat at once). See "Wait for a busy host" below. |
 | `recheckFirstMin`, `recheckMaxMin` | a host quarantined for its infra failures, or with an automatic drain (retire, hang, install), is rechecked `recheckFirstMin` (default 2) minutes after its quarantine or drain, then after twice as long each time, up to `recheckMaxMin` (default 30), then every `recheckMaxMin`. `recheckFirstMin` 0: no recheck (only `test-broker box reset <host>` for a quarantine, `box reset <host> --drain` for a drain). |
 | `recheckMaxReturns` | a host brought back by a recheck this many times in 24 h (default 3) and out again is not rechecked any more: `test-broker box reset <host>` (or `--all`) only. 0: no limit. |
 | `sshBin`, `scpBin` | the `ssh` and `scp` commands (default `ssh`, `scp`). |
@@ -911,6 +912,8 @@ Machine config (`~/.config/test-broker/config.json`), key `ssh`:
 | `hosts[].slots` | the most shards at once. Default: as many as fit with `boat.packing` on, else 1. |
 | `hosts[].fsync` | `false`: shards run with fsync off (`CIB_NOFSYNC=1`: the wrapper runs the script under `eatmydata` when it is on the host's PATH), as on Boat. For a host whose disk flushes slowly. Default `true` (fsync on). |
 | `hosts[].provider` | the bill the host is on, for the usage report (`providers.<id>` in the machine config). Default: its name. Several hosts on one bill share one provider. |
+| `hosts[].slowBy` | how long a shard is expected to take there against a Boat box (default 1; `1.5`: half as long again; 0.1-10). Hosts with a lower one are used first. Above 1, the host is judged slow (and drained by `retire`) only past `speed.slowAt` × `slowBy`, and a shard stopped for CPU steal never moves to it. |
+| `hosts[].only` | the repos (`owner/name`) and suites (`owner/name:suite`) the host runs. Default: all. For a slow host: leave out suites whose tests have tight time limits. |
 | `hosts[].pin` | `false`: a shard is not pinned to its slot's CPUs (no `taskset`, no `CIB_CPUSET`) and may use every CPU of the host; units still count for placement. For shards that wait more than they compute. Default `true`. |
 
 A repo opts out with `.test-broker.json` `remote.ssh: false`; a suite with its own `remote.ssh: false`. Both then run on
@@ -920,10 +923,18 @@ and `ssh.scpBin` need a restart).
 ### What happens
 
 - **Placement.** At an ask, the run's shards go to the hosts first: biggest first, each to the host where it leaves
-  the fewest units spare (a host that is not slow first). A host takes a shard while it has the shard's units in a
+  the fewest units spare (a host that is not slow first, then the lowest `slowBy`). A host takes a shard while it has the shard's units in a
   row, its RAM (`memGb`), and a free slot. The shards that do not fit go to Boat as before (packing, waits, starts).
   With `slots: 2`, 8 CPUs / 14 GB takes 2 shards of `units: 2, memGb: 5` (but see the RAM note in host setup), or one
   e2e shard of `memGb` 11. A shard bigger than every host goes to Boat.
+- **Wait for a busy host** (#82, `ssh.maxWaitSec`, needs `boat.packing`). A shard with no room on the hosts waits for
+  one only when that host should still end it before Boat would: the time until the host has room, plus the shard's
+  time there, against its time on Boat, plus a box start when no Boat box is idle. The times are the p75 of runs that
+  passed, kept per host (`runs.db`, 7 days); with no history of either there is no wait. One shard waits per host.
+  Another shard may still start there when the waiting one gets its place as soon. A wait that takes 1.5× its estimate
+  (at least 15 s more), or `maxWaitSec`, gives up, and the shard goes to Boat. A replay of a week of runs
+  (2026-12-23): a wait with no such rule made the mean shard slower; with it, 300 s saved about 10% of the Boat hours at
+  about the same speed.
 - **Slots.** Each shard on a host gets its own slot dir (`~/cib/<slot>`, slot = its first unit), its own CPUs
   (`taskset`, `CIB_CPUSET`; none with `pin: false`) and `CIB_SLOT`, `CIB_UNITS`, `CIB_CPUS`, `CIB_MEM_MB`, as with
   `boat.packing`, also when the host runs one shard at a time. More than one slot needs a remote script that keeps its
