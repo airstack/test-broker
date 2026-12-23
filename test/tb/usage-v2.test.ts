@@ -97,7 +97,7 @@ test('usage v2: every object keeps its exact key set (the stable interface)', ()
     assert.deepEqual(keys(r), ['advised', 'argsN', 'branch', 'checks', 'confirm', 'cpuMin', 'cpus', 'endedAt', 'endedHow', 'exitCode', 'head', 'heavy', 'id', 'machine', 'providers', 'repo', 'secs', 'shape', 'shards', 'startedAt', 'suite', 'tree', 'where', 'whereMessage', 'whereReason', 'worktree'])
     for (const c of r.checks) assert.deepEqual(keys(c), ['message', 'mode', 'name'])
     for (const p of r.providers) assert.deepEqual(keys(p), ['billedUnits', 'busyHours', 'id', 'shards'])
-    for (const s of r.shards) assert.deepEqual(keys(s), ['box', 'code', 'cpuMean', 'cpuP95', 'host', 'how', 'log', 'memMb', 'name', 'peakRamMb', 'provider', 'secs', 'size', 'units', 'waitGaveUp', 'waitSecs'])
+    for (const s of r.shards) assert.deepEqual(keys(s), ['box', 'code', 'cpuMean', 'cpuP95', 'cpuSteal', 'host', 'how', 'log', 'memMb', 'name', 'peakRamMb', 'provider', 'rerun', 'secs', 'size', 'units', 'waitGaveUp', 'waitSecs'])
   }
   // without --runs: no runs key (the one documented exception)
   assert.equal('runs' in report({ runs: false }), false)
@@ -253,4 +253,20 @@ test('usage v2: two repos busy back to back on one host each keep their own hour
   db.boxEvent({ t: T0 + 3 * H, box: 'ssh-h1', size: 'ssh', state: 'idle', repo: 'o/b' })
   const u = usageReport(db, { days: 1, now: T0 + 4 * H, cfg: config(), brokerVersion: null })
   assert.deepEqual(u.days[0].repos.map((r) => [r.repo, r.providers[0].busyHours]), [['o/a', 1], ['o/b', 1]])
+})
+
+test('usage v2: a shard gives its CPU steal, and its first try when it ran again; null on rows without them', () => {
+  const db = new RunsDb(':memory:')
+  const run = (id: string, s: UsageShard) => {
+    db.startRun({ id, repo: 'o/a', root: '/w/a', suite: 't', shape: 'whole', argsN: 0, whereRan: 'boat', boatWhy: null, startedAt: T0 + H, cpus: 4, shards: null })
+    db.endRun(id, { endedAt: T0 + 2 * H, exitCode: 0, endedHow: 'done', cpuMin: 1, planHours: 0, shards: [s] })
+  }
+  run('old', shard({ name: 'a', box: 'b1' }))
+  run('toSsh', shard({ name: 'a', box: 'ssh-h1', kind: 'ssh', host: 'h1', steal: 0, rerun: { box: 'b1', how: 'resumed', secs: 852, steal: 48.2, reason: 'box under CPU steal' } }))
+  run('fromSsh', shard({ name: 'a', box: 'b1', rerun: { box: 'ssh-h1', how: 'reused', secs: null, reason: 'connection lost', kind: 'ssh', host: 'h1' } }))
+  const got = Object.fromEntries(usageReport(db, { days: 1, now: T0 + 10 * H, runs: true, cfg: config(), brokerVersion: null }).runs!.map((r) => [r.id, r.shards[0]]))
+  assert.deepEqual([got.old.cpuSteal, got.old.rerun], [null, null])
+  assert.equal(got.toSsh.cpuSteal, 0, 'a measured 0 is not null')
+  assert.deepEqual(got.toSsh.rerun, { box: 'b1', provider: 'boat', host: 'b1', how: 'resumed', secs: 852, cpuSteal: 48.2, reason: 'box under CPU steal' })
+  assert.deepEqual(got.fromSsh.rerun, { box: 'ssh-h1', provider: 'vps1', host: 'h1', how: 'reused', secs: null, cpuSteal: null, reason: 'connection lost' })
 })

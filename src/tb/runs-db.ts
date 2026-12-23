@@ -84,6 +84,9 @@ CREATE TABLE IF NOT EXISTS plan (
 );
 `
 
+/** a shard's try on a box that failed under it, before it ran again on another box: `secs` there (uploads included),
+ *  `steal` the CPU steal (%) of its run there, `reason` the box fault */
+export type ShardRerun = { box: string; how: string; secs: number | null; reason: string; steal?: number; kind?: 'ssh'; host?: string }
 /** one shard of a Boat run, as stored (JSON) in runs.shards */
 export type UsageShard = {
   name: string; box: string; size: string; slot: number; how: string; units: number; memMb: number
@@ -95,6 +98,10 @@ export type UsageShard = {
   waitSecs?: number
   /** its wait gave up (the holders were slower than their estimate): it was placed again, with no wait */
   waitGaveUp?: boolean
+  /** CPU steal (%) on its box while it ran there (steal.ts); none: not measured */
+  steal?: number
+  /** it ran again after a box fault: its first try. `box`, `secs`, `steal` and the rest are the last try's */
+  rerun?: ShardRerun
   /** what its output held, summed up as it came in: kept when the log file is compressed or deleted */
   log?: LogSummary
   /** it ran on an ssh host (#42), `host` (box is `ssh-<host>`); none: on a Boat box */

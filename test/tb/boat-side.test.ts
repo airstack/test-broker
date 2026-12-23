@@ -2045,6 +2045,32 @@ test('steal: a shard that failed with a timeout under high CPU steal is a box fa
   assert.deepEqual(v.steal && [v.steal.pct, v.steal.src], [32, 'shard'])
 })
 
+test('steal: runs.db keeps each shard\'s steal, and the first try of one that ran again', async () => {
+  const usage = new RunsDb(':memory:')
+  const t = setup({ remote: IO_REMOTE, usage, shards: [{ name: 'a', units: 2, args: ['x'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large'] } })
+  largeBox(t)
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  let hot: string | null = null
+  fakeShards(t, (id) => ((hot ??= id) === id ? { text: `Error: Hook timed out in 10000ms.\n${stealLine(32)}`, code: 1 } : { text: `passed\n${stealLine(2)}`, code: 0 }))
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  const first = t.runs.status().runs[0].shards[0].box
+  assert.equal((await runToEnd(t, a.run)).code, 0)
+  const sh = usage.runsSince(0)[0].shards![0]
+  assert.notEqual(sh.box, first)
+  assert.equal(sh.steal, 2, 'the last box\'s own')
+  assert.deepEqual([sh.rerun!.box, sh.rerun!.steal, sh.rerun!.how], [first, 32, 'reused'])
+  assert.equal(typeof sh.rerun!.secs, 'number')
+  assert.match(sh.rerun!.reason, /^box under CPU steal: 32%/)
+  // a shard that passes on its first box has no rerun
+  const b = await t.ask()
+  assert.ok('run' in b, JSON.stringify(b))
+  await runToEnd(t, b.run)
+  const sb = usage.runsSince(0).find((r) => r.id === b.run)!.shards![0]
+  assert.deepEqual([sb.steal, sb.rerun], [2, undefined])
+})
+
 test('steal: no timeout, or a timeout with low steal, is the tests\' failure (no rerun); high steal still makes the box slow', async () => {
   const t = faultSetup(['x'])
   largeBox(t)
@@ -2605,6 +2631,21 @@ test('hang: under high CPU steal (the kill\'s steal line over the run so far), t
   assert.match(r.receipt, new RegExp(`box fault on ${first}: no output for 0.4s \\(a hang\\); the box's newest CPU steal: 25% \\(shard, 0 min ago\\)`))
   assert.ok(t.logs.some((l) => l.startsWith(`box ${first}: drained (a of run ${a.run} hung (no output for 0.4s) and ended on another box, under CPU steal`)), t.logs.join('\n'))
   assert.equal(t.runs.status().boxes.find((b) => b.name === first)?.drained, 'hang')
+})
+
+test('steal: a cancelled shard keeps its steal in runs.db (the kill\'s line), with no rerun', async () => {
+  const usage = new RunsDb(':memory:')
+  const t = setup({ usage, shards: [{ name: 'a', units: 2, args: ['x'] }], cfg: (c) => { c.boat.packing = true; c.boat.sizes = ['large'] } })
+  largeBox(t)
+  await t.runs.pool.reconcile()
+  hangShards(t, () => true, () => 41)
+  const a = await t.ask()
+  assert.ok('run' in a, JSON.stringify(a))
+  while (!t.runs.status().runs[0].shards[0].started) await new Promise((r) => setTimeout(r, 20))
+  t.runs.cancel(a.run, 'cancelled: the caller went away')
+  await runToEnd(t, a.run)
+  const sh = usage.runsSince(0)[0].shards![0]
+  assert.deepEqual([sh.steal, sh.rerun], [41, undefined])
 })
 
 test('hang: a second hang that ended on another box drains the box; a hang on both boxes is the tests (no box charged)', async () => {
