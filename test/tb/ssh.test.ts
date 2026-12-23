@@ -1043,9 +1043,10 @@ test('infra exit codes (#100): a host left idle with 2 blocks (a restart before 
 /** Every host unit is held at the ask, so the shard starts on Boat; `free()` gives the host back. On Boat box n (0: the
  *  first) the shard runs until it is killed or `boatRun(n)` ends it, and each steal check answers the next of `steal(n)`
  *  (%; the last one repeats). `checks`: how many checks were answered per box. */
-async function stealSetup(o: { steal: number[]; cfg?: (c: MachineConfig) => void; boatRun?: (n: number, checks: () => number) => Promise<{ text: string; code: number }> | null }) {
+async function stealSetup(o: { steal: number[]; silentSec?: number; cfg?: (c: MachineConfig) => void; boatRun?: (n: number, checks: () => number) => Promise<{ text: string; code: number }> | null }) {
   const usage = new RunsDb(':memory:')
   const t = await setup({ usage, cfg: (c) => { c.boat.speed.stealCheckSec = 0.03; o.cfg?.(c) } })
+  if (o.silentSec) t.cfg.suites.all.boat!.silentSec = o.silentSec
   const inner = t.runs as unknown as { occupy(box: string, slot: number, units: number, who: string | null, memMb?: number): void; occ: Map<string, unknown> }
   t.runs.pool.setState('ssh-h1', 'busy')
   inner.occupy('ssh-h1', 0, 2, 'other/x', 1024)
@@ -1292,4 +1293,24 @@ test('steal while it runs (#99): a stop with no answer moves the shard: its resu
   assert.equal(r.code, 0, r.out + r.receipt)
   assert.match(r.out, /on=h1/)
   assert.equal(t.held(), false)
+})
+
+test('steal while it runs (#99): silence that runs out during a stop that changes nothing is still a hang', async () => {
+  // only the first two checks see high steal: one stop is tried
+  const t = await stealSetup({ steal: [80, 80, 1], silentSec: 4 })
+  const inner = t.boat.onCommand!
+  let stops = 0
+  t.boat.onCommand = async (id, cmd, x) => {
+    if (!cmd.includes('--stop')) return inner(id, cmd, x)
+    stops++
+    await new Promise((r) => setTimeout(r, 4600))
+    return { code: 0, out: 'cib-wrap: not running\n' }
+  }
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  const r = await done
+  assert.equal(stops, 1)
+  assert.match(r.receipt, /no output for 4s \(a hang\)/)
+  assert.equal(r.code, 0, r.out + r.receipt)
 })

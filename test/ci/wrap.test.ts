@@ -487,7 +487,7 @@ test('--stop (#99): a running script is stopped, said so with its steal, and its
   const d = slot(home, 0, 'head -c 50M /dev/zero | sha256sum >/dev/null; sleep 300\n')
   const w = spawn('bash', [join(d, 'cib-wrap.sh'), 's'], { stdio: 'ignore', env: wrapEnv(home) })
   const ended = new Promise<number | null>((r) => w.on('close', r))
-  await until(() => existsSync(join(d, 'run.pid')) && existsSync(join(d, 'run.live')), 'the script to run')
+  await until(() => existsSync(join(d, 'run.pid')) && existsSync(join(d, 'run.live.r1.a.1')), 'the script to run')
   const g = Number(readFileSync(join(d, 'run.pid'), 'utf8'))
   assert.equal(stopIt(d, home, 'r0.a.1'), 'cib-wrap: not running\n')
   assert.equal(alive(g), true)
@@ -496,7 +496,7 @@ test('--stop (#99): a running script is stopped, said so with its steal, and its
   await ended
   assert.equal(alive(g), false)
   assert.match(readFileSync(join(d, 'fenced'), 'utf8'), /^r1\.a\.1$/m)
-  assert.equal(existsSync(join(d, 'run.live')), false)
+  assert.equal(existsSync(join(d, 'run.live.r1.a.1')), false)
 })
 
 test('--stop (#99): the script has ended and the wrapper still works: nothing changes (its token stays for the tree check), and its exit code counts', async () => {
@@ -509,12 +509,16 @@ test('--stop (#99): the script has ended and the wrapper still works: nothing ch
   writeFileSync(join(bin, 'awk'), `#!/bin/bash\nif [ -e "${home}/slow" ]; then touch "${home}/held"; while [ ! -e "${home}/go" ]; do sleep 0.05; done; fi\nexec ${awk} "$@"\n`, { mode: 0o755 })
   const w = spawn('bash', [join(d, 'cib-wrap.sh'), 's'], { stdio: 'ignore', env: wrapEnv(home, { PATH: `${bin}:${process.env.PATH}` }) })
   const ended = new Promise<number | null>((r) => w.on('close', r))
-  await until(() => existsSync(join(home, 'held')) && !existsSync(join(d, 'run.live')), 'the script to end')
+  await until(() => existsSync(join(home, 'held')) && !existsSync(join(d, 'run.live.r1.a.1')), 'the script to end')
   assert.equal(stopIt(d, home), 'cib-wrap: not running\n')
   assert.equal(existsSync(join(d, 'run.tok')), true)
   assert.equal(existsSync(join(d, 'fenced')), false)
+  // the next run's mark, made while this wrapper still ends, is not this wrapper's to remove
+  writeFileSync(join(d, 'run.live.r2.a.1'), '')
+  spawnSync('rm', ['-f', join(d, 'run.tok')])
   writeFileSync(join(home, 'go'), '')
   assert.equal(await ended, 3)
+  assert.equal(existsSync(join(d, 'run.live.r2.a.1')), true)
 })
 
 test('--stop (#99): an attempt that did not start its script yet (a long seed) is not fenced: it goes on', async () => {
@@ -527,7 +531,7 @@ test('--stop (#99): an attempt that did not start its script yet (a long seed) i
   const w = spawn('bash', [join(d, 'cib-wrap.sh'), 's'], { stdio: 'ignore', env: wrapEnv(home, { CIB_REPO: 'me/app', CIB_DEFAULT_BRANCH: 'main', CIB_SLOT: '0' }) })
   const ended = new Promise<number | null>((r) => w.on('close', r))
   await new Promise((r) => setTimeout(r, 500))
-  assert.equal(existsSync(join(d, 'run.live')), false)
+  assert.equal(existsSync(join(d, 'run.live.r1.a.1')), false)
   assert.equal(stopIt(d, home), 'cib-wrap: not running\n')
   writeFileSync(join(home, 'go'), '')
   assert.equal(await ended, 0, 'not 97: the attempt was not fenced')

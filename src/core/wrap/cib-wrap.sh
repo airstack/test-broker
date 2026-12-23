@@ -66,8 +66,12 @@ tokf="$here/run.tok"
 fencef="$here/fenced"
 attf="$here/run.attempt"
 lockf="$here/slot.lock"
-# the attempt whose script runs now: from its start until the script ends (not the wrapper's work after it)
-livef="$here/run.live"
+# run.live.<attempt>: that attempt's script runs now, from its start until it ends (not the wrapper's work after it). A
+# file per attempt: an old wrapper that ends late never removes the mark of the next run in the slot
+live_file() {
+  case "$1" in '' | *[!A-Za-z0-9._-]*) return 1 ;; esac
+  echo "$here/run.live.$1"
+}
 
 # add attempt ids to the fence list (the newest 50 are kept)
 fence_add() {
@@ -132,7 +136,7 @@ kill_group() {
     fi
   fi
   # the run is gone: its start ticks too (--kill prints its steal line before this)
-  rm -f "$pidf" "$tokf" "$attf" "$here/run.ticks" "$livef"
+  rm -f "$pidf" "$tokf" "$attf" "$here/run.ticks" "$here"/run.live.*
   clear_scratch
 }
 
@@ -253,7 +257,7 @@ fi
 if [ "${1:-}" = --stop ]; then
   exec 7>"$lockf"
   flock -w 30 7 || exit 1
-  if [ -n "${2:-}" ] && [ "$(cat "$livef" 2>/dev/null)" = "$2" ]; then
+  if lf=$(live_file "${2:-}") && [ -e "$lf" ]; then
     echo "cib-wrap: stopped"
     if [ -f "$here/run.ticks" ] && read -r b0 s0 at0 < "$here/run.ticks"; then steal_line "$b0 $s0" "$(cpu_ticks)" $(($(date +%s) - at0)); fi
     fence_add "$2"
@@ -412,7 +416,8 @@ fi
 rm -f "$here/run.ticks"
 CIB_RUN=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 echo "$CIB_RUN" > "$tokf"
-if [ -n "${CIB_ATTEMPT:-}" ]; then echo "$CIB_ATTEMPT" > "$attf"; echo "$CIB_ATTEMPT" > "$livef"; else rm -f "$attf" "$livef"; fi
+if [ -n "${CIB_ATTEMPT:-}" ]; then echo "$CIB_ATTEMPT" > "$attf"; else rm -f "$attf"; fi
+if lf=$(live_file "${CIB_ATTEMPT:-}"); then : > "$lf"; fi
 export CIB_RUN
 # the run's start, for the stale tree check: a file newer than this, the run wrote
 markf="$here/run.start"
@@ -440,9 +445,8 @@ exec 7>&-
 watcher=$!
 wait "$child"
 rc=$?
-# first: from here the script's result counts, and --stop changes nothing. Only this attempt's mark: a new run in the
-# slot may have its own by now
-[ "$(cat "$livef" 2>/dev/null)" != "${CIB_ATTEMPT:-}" ] || rm -f "$livef"
+# first: from here the script's result counts, and --stop changes nothing
+[ -z "$lf" ] || rm -f "$lf"
 ticks1=$(cpu_ticks)
 rm -f "$here/run.ticks"
 oom1=$(oom_count)

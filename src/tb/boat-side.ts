@@ -2472,13 +2472,20 @@ export class BoatRuns implements BoatSide, Runs {
         let silent: NodeJS.Timeout | null = null
         const arm = () => {
           if (silent) clearTimeout(silent)
-          silent = setTimeout(() => {
-            // already killed (a cancel), or being stopped for steal: not a hang
-            if (sig.aborted || s.stealMove) return
+          const fire = () => {
+            // already killed (a cancel): not a hang
+            if (sig.aborted) return
+            // being stopped for steal: looked at again, as the stop may change nothing
+            if (s.stealMove) {
+              silent = setTimeout(fire, 1000)
+              silent.unref?.()
+              return
+            }
             s.why = `no output for ${silentSec}s`
             s.hung = true
             s.ac.abort()
-          }, silentSec * 1000)
+          }
+          silent = setTimeout(fire, silentSec * 1000)
           silent.unref?.()
         }
         arm()
