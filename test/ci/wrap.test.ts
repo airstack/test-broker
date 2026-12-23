@@ -476,3 +476,60 @@ test('a partial clone is not replaced while another slot runs on a packed box: C
     busy.kill('SIGKILL')
   }
 })
+
+// ---- --stop (#99): a stop that acts only on a script that runs now
+
+const wrapEnv = (home: string, x: Record<string, string> = {}) => ({ ...process.env, HOME: home, CIB_ATTEMPT: 'r1.a.1', ...x })
+const stopIt = (d: string, home: string, attempt = 'r1.a.1') => spawnSync('bash', [join(d, 'cib-wrap.sh'), '--stop', attempt], { encoding: 'utf8', env: { ...process.env, HOME: home } }).stdout
+
+test('--stop (#99): a running script is stopped, said so with its steal, and its attempt fenced; another attempt\'s stop changes nothing', async () => {
+  const home = tmp()
+  const d = slot(home, 0, 'head -c 50M /dev/zero | sha256sum >/dev/null; sleep 300\n')
+  const w = spawn('bash', [join(d, 'cib-wrap.sh'), 's'], { stdio: 'ignore', env: wrapEnv(home) })
+  const ended = new Promise<number | null>((r) => w.on('close', r))
+  await until(() => existsSync(join(d, 'run.pid')) && existsSync(join(d, 'run.live')), 'the script to run')
+  const g = Number(readFileSync(join(d, 'run.pid'), 'utf8'))
+  assert.equal(stopIt(d, home, 'r0.a.1'), 'cib-wrap: not running\n')
+  assert.equal(alive(g), true)
+  spawnSync('bash', ['-c', 'head -c 50M /dev/zero | sha256sum >/dev/null'])
+  assert.match(stopIt(d, home), /^cib-wrap: stopped\ncib-wrap: cpu steal /)
+  await ended
+  assert.equal(alive(g), false)
+  assert.match(readFileSync(join(d, 'fenced'), 'utf8'), /^r1\.a\.1$/m)
+  assert.equal(existsSync(join(d, 'run.live')), false)
+})
+
+test('--stop (#99): the script has ended and the wrapper still works: nothing changes (its token stays for the tree check), and its exit code counts', async () => {
+  const home = tmp()
+  const d = slot(home, 0, `touch "${home}/slow"; exit 3\n`)
+  // the wrapper's first work after the script reads the ticks with awk: held there
+  const bin = join(home, 'bin')
+  mkdirSync(bin)
+  const awk = spawnSync('bash', ['-c', 'command -v awk'], { encoding: 'utf8' }).stdout.trim()
+  writeFileSync(join(bin, 'awk'), `#!/bin/bash\nif [ -e "${home}/slow" ]; then touch "${home}/held"; while [ ! -e "${home}/go" ]; do sleep 0.05; done; fi\nexec ${awk} "$@"\n`, { mode: 0o755 })
+  const w = spawn('bash', [join(d, 'cib-wrap.sh'), 's'], { stdio: 'ignore', env: wrapEnv(home, { PATH: `${bin}:${process.env.PATH}` }) })
+  const ended = new Promise<number | null>((r) => w.on('close', r))
+  await until(() => existsSync(join(home, 'held')) && !existsSync(join(d, 'run.live')), 'the script to end')
+  assert.equal(stopIt(d, home), 'cib-wrap: not running\n')
+  assert.equal(existsSync(join(d, 'run.tok')), true)
+  assert.equal(existsSync(join(d, 'fenced')), false)
+  writeFileSync(join(home, 'go'), '')
+  assert.equal(await ended, 3)
+})
+
+test('--stop (#99): an attempt that did not start its script yet (a long seed) is not fenced: it goes on', async () => {
+  const home = tmp()
+  const d = slot(home, 0, 'exit 0\n')
+  mkdirSync(join(home, 'cib', 'repos'), { recursive: true })
+  // the clone's lock is held: the wrapper waits in its seed
+  const lock = spawn('flock', [join(home, 'cib', 'repos', 'me__app.lock'), 'bash', '-c', `touch "${home}/locked"; while [ ! -e "${home}/go" ]; do sleep 0.05; done`], { stdio: 'ignore' })
+  await until(() => existsSync(join(home, 'locked')), 'the lock')
+  const w = spawn('bash', [join(d, 'cib-wrap.sh'), 's'], { stdio: 'ignore', env: wrapEnv(home, { CIB_REPO: 'me/app', CIB_DEFAULT_BRANCH: 'main', CIB_SLOT: '0' }) })
+  const ended = new Promise<number | null>((r) => w.on('close', r))
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(existsSync(join(d, 'run.live')), false)
+  assert.equal(stopIt(d, home), 'cib-wrap: not running\n')
+  writeFileSync(join(home, 'go'), '')
+  assert.equal(await ended, 0, 'not 97: the attempt was not fenced')
+  lock.kill()
+})

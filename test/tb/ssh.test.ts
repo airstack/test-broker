@@ -1073,12 +1073,13 @@ async function stealSetup(o: { steal: number[]; cfg?: (c: MachineConfig) => void
       ticks.set(id, k)
       return { code: 0, out: `cib-ticks ${k.busy} ${k.steal}\n` }
     }
-    if (cmd.includes('cib-wrap.sh" --kill')) {
-      // as the wrapper: it stops a running script and prints its steal; with none it prints nothing
+    if (/cib-wrap\.sh" --(kill|stop)/.test(cmd)) {
+      // as the wrapper: it stops a running script and prints its steal; --stop also says whether it did
       const end = running.get(id)
       running.delete(id)
       end?.(143)
-      return { code: 0, out: end ? 'cib-wrap: cpu steal 66.0% of the CPU time the box wanted over 40s (steal 2640 of 4000 ticks)\n' : '' }
+      const said = !cmd.includes('--stop') ? '' : end ? 'cib-wrap: stopped\n' : 'cib-wrap: not running\n'
+      return { code: 0, out: said + (end ? 'cib-wrap: cpu steal 66.0% of the CPU time the box wanted over 40s (steal 2640 of 4000 ticks)\n' : '') }
     }
     if (!cmd.includes('cib-wrap.sh" ')) return undefined
     const n = ids.push(id) - 1
@@ -1179,7 +1180,7 @@ test('steal while it runs (#99): a cancel while the shard is being stopped ends 
   let letGo!: () => void
   const gate = new Promise<void>((r) => (letGo = r))
   t.boat.onCommand = async (id, cmd, x) => {
-    if (!cmd.includes('--kill')) return inner(id, cmd, x)
+    if (!/--(kill|stop)/.test(cmd)) return inner(id, cmd, x)
     kills++
     await gate
     return 0
@@ -1209,7 +1210,7 @@ test('steal while it runs (#99): once the wrapper printed its steal line the res
   t.boat.onCommand = (id, cmd, x) => {
     const r = inner(id, cmd, x)
     // the tests failed; the wrapper is still cleaning up
-    if (cmd.includes('cib-wrap.sh" ') && !cmd.includes('--kill'))
+    if (cmd.includes('cib-wrap.sh" ') && !/--(kill|stop)/.test(cmd))
       setTimeout(() => {
         x.onData?.(`expected 1 to be 2\n${line}`)
         atLine = t.checks[0]
@@ -1246,7 +1247,7 @@ test('steal while it runs (#99): the script ended just before the stop reached t
   const inner = t.boat.onCommand!
   let kills = 0
   t.boat.onCommand = (id, cmd, x) => {
-    if (cmd.includes('--kill') && ++kills === 1) {
+    if (cmd.includes('--stop') && ++kills === 1) {
       assert.equal(t.held(), true, 'claimed first')
       // the script has ended: the kill finds nothing to stop; the wrapper's exec returns a little later
       t.running.delete(id)
@@ -1263,4 +1264,32 @@ test('steal while it runs (#99): the script ended just before the stop reached t
   assert.match(r.out, /expected 1 to be 2/)
   assert.doesNotMatch(r.out + r.receipt, /stopped on box|box fault/)
   assert.deepEqual([t.shard().rerun, t.ids.length, t.held(), row(t, 'ssh-h1')!.state], [undefined, 1, false, 'idle'])
+})
+
+test('steal while it runs (#99): a stop that found the script not started yet changes nothing; the next check stops it', async () => {
+  const t = await stealSetup({ steal: [80] })
+  const inner = t.boat.onCommand!
+  let stops = 0
+  t.boat.onCommand = (id, cmd, x) => (cmd.includes('--stop') && ++stops === 1 ? { code: 0, out: 'cib-wrap: not running\n' } : inner(id, cmd, x))
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  const r = await done
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.equal(stops, 2)
+  assert.match(r.out, /on=h1/)
+  assert.equal(t.held(), false)
+})
+
+test('steal while it runs (#99): a stop with no answer moves the shard: its result would say nothing', async () => {
+  const t = await stealSetup({ steal: [80] })
+  const inner = t.boat.onCommand!
+  t.boat.onCommand = (id, cmd, x) => (cmd.includes('--stop') ? { code: 255, out: '' } : inner(id, cmd, x))
+  const done = t.run()
+  await until(() => t.ids.length === 1, 'the shard on Boat')
+  t.free()
+  const r = await done
+  assert.equal(r.code, 0, r.out + r.receipt)
+  assert.match(r.out, /on=h1/)
+  assert.equal(t.held(), false)
 })

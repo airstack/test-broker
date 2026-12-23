@@ -6,6 +6,10 @@
 #                                                   --fence: that attempt (CIB_ATTEMPT) never runs, even if its exec
 #                                                   reaches the box later, and the kill stops only that attempt: a
 #                                                   late kill never stops the next shard in the slot
+#   bash ~/cib/<slot>/cib-wrap.sh --stop <attempt>  stop that attempt only while its script runs (#99): prints `cib-wrap:
+#                                                   stopped`, its steal line, and kills it. Else (it did not start yet,
+#                                                   or its script has ended) prints `cib-wrap: not running` and changes
+#                                                   nothing: the attempt goes on, and its result and tree check count
 # 1. CIB_TOKEN_LINE=1: read exactly one line from stdin into GITHUB_TOKEN; then stdin is closed in every case, so
 #    nothing downstream can read the ssh stdin.
 # 2. Kill the leftover process group recorded in run.pid (a run the broker lost), then start the profile script
@@ -62,6 +66,8 @@ tokf="$here/run.tok"
 fencef="$here/fenced"
 attf="$here/run.attempt"
 lockf="$here/slot.lock"
+# the attempt whose script runs now: from its start until the script ends (not the wrapper's work after it)
+livef="$here/run.live"
 
 # add attempt ids to the fence list (the newest 50 are kept)
 fence_add() {
@@ -126,7 +132,7 @@ kill_group() {
     fi
   fi
   # the run is gone: its start ticks too (--kill prints its steal line before this)
-  rm -f "$pidf" "$tokf" "$attf" "$here/run.ticks"
+  rm -f "$pidf" "$tokf" "$attf" "$here/run.ticks" "$livef"
   clear_scratch
 }
 
@@ -241,6 +247,20 @@ if [ "${1:-}" = --kill ]; then
   # the run's steal so far (#22): a killed run never prints its own line
   if [ -f "$here/run.ticks" ] && read -r b0 s0 at0 < "$here/run.ticks"; then steal_line "$b0 $s0" "$(cpu_ticks)" $(($(date +%s) - at0)); fi
   kill_group
+  exit 0
+fi
+
+if [ "${1:-}" = --stop ]; then
+  exec 7>"$lockf"
+  flock -w 30 7 || exit 1
+  if [ -n "${2:-}" ] && [ "$(cat "$livef" 2>/dev/null)" = "$2" ]; then
+    echo "cib-wrap: stopped"
+    if [ -f "$here/run.ticks" ] && read -r b0 s0 at0 < "$here/run.ticks"; then steal_line "$b0 $s0" "$(cpu_ticks)" $(($(date +%s) - at0)); fi
+    fence_add "$2"
+    kill_group
+  else
+    echo "cib-wrap: not running"
+  fi
   exit 0
 fi
 
@@ -392,7 +412,7 @@ fi
 rm -f "$here/run.ticks"
 CIB_RUN=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 echo "$CIB_RUN" > "$tokf"
-if [ -n "${CIB_ATTEMPT:-}" ]; then echo "$CIB_ATTEMPT" > "$attf"; else rm -f "$attf"; fi
+if [ -n "${CIB_ATTEMPT:-}" ]; then echo "$CIB_ATTEMPT" > "$attf"; echo "$CIB_ATTEMPT" > "$livef"; else rm -f "$attf" "$livef"; fi
 export CIB_RUN
 # the run's start, for the stale tree check: a file newer than this, the run wrote
 markf="$here/run.start"
@@ -420,9 +440,11 @@ exec 7>&-
 watcher=$!
 wait "$child"
 rc=$?
-# first: from here a --kill prints no steal line, which tells the broker that the script had ended by itself (#99)
-rm -f "$here/run.ticks"
+# first: from here the script's result counts, and --stop changes nothing. Only this attempt's mark: a new run in the
+# slot may have its own by now
+[ "$(cat "$livef" 2>/dev/null)" != "${CIB_ATTEMPT:-}" ] || rm -f "$livef"
 ticks1=$(cpu_ticks)
+rm -f "$here/run.ticks"
 oom1=$(oom_count)
 kill "$watcher" 2>/dev/null
 wait "$watcher" 2>/dev/null
