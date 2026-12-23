@@ -1348,8 +1348,11 @@ test('ssh wait (#82): a shard with no room waits for the busy host when that end
   const t = await waitSetup({})
   const one = t.run()
   await until(() => row(t, 'ssh-h1')?.state === 'busy', 'the first run on the host')
+  // a peek needs the pool's gate from an ask before
+  await (t.runs as unknown as { poolGate(env: string): Promise<unknown> }).poolGate('tbx-h1-shared')
   const p = await t.runs.peek({ repo: 'me/app', cfg: t.cfg, suite: t.cfg.suites.all, args: [] })
-  assert.ok('why' in p || p.shards[0].how === 'wait')
+  assert.ok(!('why' in p), JSON.stringify(p))
+  assert.deepEqual([p.shards[0].how, p.shards[0].box, p.shards[0].runSec], ['wait', 'ssh-h1', 3], 'its time on the host, not on Boat')
   const two = await t.run()
   assert.equal((await one).code, 0)
   assert.equal(two.code, 0, two.out + two.receipt)
@@ -1451,4 +1454,78 @@ test('ssh config: maxWaitSec, hosts[].slowBy and hosts[].only are checked; `only
   assert.throws(() => parse({}, { maxWaitSec: -1 }), /maxWaitSec/)
   const only = ['Me/App:unit', 'me/lib']
   assert.deepEqual([hostRuns({ only }, 'me/app', 'unit'), hostRuns({ only }, 'me/app', 'e2e'), hostRuns({ only }, 'ME/lib', 'x'), hostRuns({}, 'a/b', 'c')], [true, false, true, true])
+})
+
+test('ssh wait (#82): no claim is served on a host that shrank under its holders, was not cleaned, is blocked for 2 repos, or while the server stops', async () => {
+  const mk = async () => {
+    const t = await setup({ hosts: [{ name: 'h1', host: 'h1', cpus: 8, memGb: 14, slots: 4 }] })
+    const x = t.runs as unknown as { occupy(b: string, slot: number, units: number, who: string | null, memMb?: number): void; claimBox(b: object, s: object, only: object, repo: string): { slot: number | null; done: boolean }; serveClaim(b: string): void; sshTakes(b: unknown, repo: string, suite: string, strict: boolean): boolean; sshClean: Set<string>; stopping: boolean }
+    t.runs.pool.setState('ssh-h1', 'busy')
+    x.occupy('ssh-h1', 0, 2, 'r1/a', 1024)
+    x.occupy('ssh-h1', 2, 2, 'r2/a', 1024)
+    const only = { repo: 'me/app', allow: (b: unknown) => x.sshTakes(b, 'me/app', 'all', true), envs: new Set(), max: 0 }
+    const w = x.claimBox({ box: 'ssh-h1', t: 5, startCost: 50, max: 60 }, { name: 'a', units: 2, memMb: 1024 }, only, 'me/app')
+    return { t, x, w }
+  }
+  // as it should be: the first holder leaves, and the claim gets its units
+  let { t, x, w } = await mk()
+  x.occupy('ssh-h1', 0, 2, null)
+  x.serveClaim('ssh-h1')
+  assert.equal(w.slot, 0)
+  // 8 CPUs become 4 while both holders run: the free half is past what the host has now
+  ;({ t, x, w } = await mk())
+  t.mc.ssh.hosts[0].cpus = 4
+  x.occupy('ssh-h1', 0, 2, null)
+  x.serveClaim('ssh-h1')
+  assert.deepEqual([w.slot, w.done], [null, false], 'it still waits')
+  x.occupy('ssh-h1', 2, 2, null)
+  x.serveClaim('ssh-h1')
+  assert.equal(w.slot, 0)
+  // gives up: too small now; not cleaned; blocked for 2 other repos; stopping
+  const now = Date.now()
+  const bad: ((t: T, x: Awaited<ReturnType<typeof mk>>['x']) => void)[] = [
+    (t) => { t.mc.ssh.hosts[0].cpus = 2 },
+    (_t, x) => { x.sshClean.delete('ssh-h1') },
+    (t) => { for (const r of ['o/a', 'o/b']) (t.runs as unknown as { flags: { setRepoMark(b: string, r: string, m: object): void } }).flags.setRepoMark('ssh-h1', r, { fails: 3, at: now, reason: 'x', blockedAt: now }) },
+    (_t, x) => { x.stopping = true },
+  ]
+  for (const [i, f] of bad.entries()) {
+    ;({ t, x, w } = await mk())
+    f(t, x)
+    x.occupy('ssh-h1', 0, 2, null)
+    x.serveClaim('ssh-h1')
+    assert.deepEqual([w.slot, w.done], [null, true], `case ${i}`)
+  }
+})
+
+test('ssh wait (#82): an idle Boat box too small for the shard does not count as free; a host\'s times from before scoreFrom do not count', async () => {
+  const t = await waitSetup({ host: 20, boat: 30 })
+  const x = t.runs as unknown as { bestSshWait(r: string, su: unknown, s: unknown, k: object, env: string): unknown; sshEta: Map<string, unknown>; loadSshEta(db: RunsDb, since: number): void; etaOf(b: string): { estimate(k: object): unknown }; flags: { setScoreFrom(b: string, at: number): void }; runs: Map<string, unknown> }
+  const key = { repo: 'me/app', suite: 'all', shape: 'whole', shard: 'a', argsKey: '-' }
+  // the host's holder has about 20 s left: 40 s there, against 30 s on Boat, plus 40 s for a box start
+  x.runs.set('r1', { shards: [{ shard: { name: 'a' }, box: 'ssh-h1', etaKey: key, t0: Date.now(), left: false }] })
+  t.runs.pool.setState('ssh-h1', 'busy')
+  inside(t).occupy('ssh-h1', 0, 2, 'r1/a', 8 * 1024)
+  const ask = () => x.bestSshWait('me/app', t.cfg.suites.all, t.cfg.suites.all.boat!.shards[0], key, 'tbx-h1-shared')
+  assert.ok(ask(), 'no idle box')
+  const add = async (size: string) => {
+    t.boat.addBox(boxName('tb', 'tbx-h1-shared', size, `abc${size.slice(0, 3)}`, 'h1'), 'ready', size, { environment: 'tbx-h1-shared', environmentVersion: 1 })
+    await t.runs.pool.reconcile()
+  }
+  await add('small')
+  assert.ok(ask(), 'a small box holds 1 unit, the shard needs 2')
+  await add('default')
+  assert.equal(ask(), null, 'a free box that fits: Boat ends it first')
+  x.runs.delete('r1')
+  // runs.db holds a passing run on the host; then the host is another machine
+  const db = new RunsDb(':memory:')
+  db.startRun({ id: 'o1', repo: 'me/app', root: '/w', suite: 'all', shape: 'whole', argsN: 0, whereRan: 'ssh', boatWhy: null, startedAt: Date.now() - 5000, cpus: 4, shards: null })
+  db.endRun('o1', { endedAt: Date.now(), exitCode: 0, endedHow: 'done', cpuMin: 1, planHours: 0, shards: [{ name: 'a', box: 'ssh-h1', size: 'ssh', slot: 0, how: 'reused', units: 2, memMb: 1, secs: 7, code: 0, started: true, argsKey: '-', kind: 'ssh', host: 'h1' }] })
+  x.sshEta.clear()
+  x.loadSshEta(db, 0)
+  assert.ok(x.etaOf('ssh-h1').estimate(key))
+  x.sshEta.clear()
+  x.flags.setScoreFrom('ssh-h1', Date.now())
+  x.loadSshEta(db, 0)
+  assert.equal(x.etaOf('ssh-h1').estimate(key), null)
 })
