@@ -718,6 +718,10 @@ A command that needs the server exits 69 when it does not answer, and 70 when th
   prints the totals of the test files that finished in that try, in the output and in the shard's reason (#94):
   `<k> test file(s) finished before the cut: <f> failed, <p> passed, <s> skipped; failed in: <files>`. It reads
   vitest's line per file (` ✓ |project| src/a.test.ts (12 tests | 1 skipped) 345ms`); other runners give no such line.
+  To say how many files did **not** run, the repo's remote script prints the shard's number of test files on a line of
+  its own before the tests start (#97): `cib: test files: <n>`. The text is then `<k> test file(s) finished before the
+  cut (of <n>; <n-k> not run): …`. The newest such line counts. With no line, or a total under `<k>`, that part is left
+  out.
 - **Pauses and drains:** to keep a box out, pause it: `test-broker box pause <box> [--for 2h] [--reason "<why>"]`
   (see CLI, Pause); `test-broker box resume <box>` puts it back. A pause never deletes a box. The automatic drains
   (retire's, an install's and a hang's) take a Boat box out for good: no new shards, deleted once free (at once when
